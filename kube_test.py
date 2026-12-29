@@ -417,6 +417,51 @@ def who_may_come_in_and_how_much():
 
 
 @test
+def logins_and_limits():
+    p = "pleb-gateway.hyperbyte.cloud/"
+    rules = lambda host: [(host, "/", "Prefix", "one", 80)]
+    portal = e2e.Portal(host=PODS[4])
+    label = {p + "passwords": "true"}
+    users = lambda text, name="users", labels=label: {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": name, "namespace": "default", "labels": labels}, "data": {"auth": base64.b64encode(text.encode()).decode()}}
+    portal_at = lambda space, name="portal": [service(name, ("web", 80), space=space), {"apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4", "metadata": {"name": f"{name}-1", "namespace": space,
+        "labels": {"kubernetes.io/service-name": name}}, "ports": [{"name": "web", "port": portal.port, "protocol": "TCP"}], "endpoints": [{"addresses": [PODS[4]], "conditions": {"ready": True}}]}]
+    if C.kubectl("get", "namespace", "auth", check=False).returncode:
+        C.kubectl("create", "namespace", "auth")
+    login = {p + "login-path": "/verify", p + "login-headers": "Remote-User, Remote-Groups"}
+    C.apply(users(e2e.user("ann", "open sesame")), users(e2e.user("ann", "x"), "unmarked", {}), users("nonsense", "nonsense"), *portal_at("default"), *portal_at("auth"))
+    C.apply(ingress("pw", rules("pw.test"), notes={p + "password-secret": "users", p + "password-realm": "Staff"}), ingress("pw-unmarked", rules("unmarked.test"), notes={p + "password-secret": "unmarked"}),
+            ingress("pw-nonsense", rules("nonsense.test"), notes={p + "password-secret": "nonsense"}), ingress("pw-realm", rules("realm.test"), notes={p + "password-secret": "users", p + "password-realm": 'a"b'}),
+            ingress("login", rules("login.test"), notes=login | {p + "login-service": "portal:web"}), ingress("login-far", rules("far.test"), notes=login | {p + "login-service": "auth/portal:80"}),
+            ingress("login-none", rules("none.test"), notes=login | {p + "login-service": "portal:81"}), ingress("login-bad", rules("bad.test"), notes={p + "login-service": "portal:web", p + "login-path": "verify"}),
+            ingress("rate", rules("rate.test"), notes={p + "rate-per-minute": "2", p + "rate-burst": "1"}), ingress("rate-both", rules("both.test"), notes={p + "rate-per-minute": "2", p + "rate-per-second": "1"}),
+            ingress("rate-bad", rules("many.test"), notes={p + "rate-per-second": "lots"}))
+    soon(lambda: GW.ask("pw.test")[0] == 401 and GW.ask("login.test")[0] == 401 and GW.ask("many.test")[0] == 503)
+    assert GW.ask("pw.test")[1]["WWW-Authenticate"].startswith('Basic realm="Staff"')
+    assert GW.ask("pw.test", headers=e2e.basic("ann", "open sesame"))[0] == 200 and GW.ask("pw.test", headers=e2e.basic("ann", "x"))[0] == 401
+    assert GW.ask("login.test", headers={"Cookie": "session=good"})[0] == 200 and portal.seen[-1][0] == "/verify"
+    closed = {h: GW.ask(h, headers={"Cookie": "session=good"} | e2e.basic("ann", "x"))[0] for h in ("unmarked.test", "nonsense.test", "realm.test", "far.test", "none.test", "bad.test", "both.test", "many.test")}
+    assert set(closed.values()) == {503}, closed
+    log = GW.log()
+    for why in ("no secret unmarked with the label", "secret nonsense: line 1", "password-realm: must not have quotes", "auth/portal is in another namespace", "no service default/portal with a port 81",
+                "login-service: path: want a path", "set this or rate-per-minute", "rate-per-second: want a number"):
+        assert why in log, (why, log[-3000:])
+    assert [GW.ask("rate.test")[0] for _ in range(4)] == [200, 200, 429, 429]
+    # A changed secret counts at once, and one that is gone lets nobody in.
+    C.apply(users(e2e.user("ann", "changed")))
+    soon(lambda: GW.ask("pw.test", headers=e2e.basic("ann", "changed"))[0] == 200 and GW.ask("pw.test", headers=e2e.basic("ann", "open sesame"))[0] == 401)
+    C.delete("secret", "users")
+    soon(lambda: GW.ask("pw.test", headers=e2e.basic("ann", "changed"))[0] == 503)
+    g = Gateway("--login-services", "auth/portal")
+    try:
+        soon(g.ready)
+        assert g.ask("far.test")[0] == 401 and g.ask("far.test", headers={"Cookie": "session=good"})[0] == 200
+    finally:
+        g.stop()
+    for name in ("pw", "pw-unmarked", "pw-nonsense", "pw-realm", "login", "login-far", "login-none", "login-bad", "rate", "rate-both", "rate-bad"):
+        C.delete("ingress", name)
+
+
+@test
 def tls_to_backends_and_services_outside():
     p = "pleb-gateway.hyperbyte.cloud/"
     ca = lambda name, file: secret(name, "a") | {"data": secret(name, "a")["data"] | {"ca.crt": base64.b64encode((DATA / file).read_bytes()).decode()}}

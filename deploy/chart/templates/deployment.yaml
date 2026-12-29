@@ -103,6 +103,9 @@ spec:
         {{- with .Values.proxies }}
         - --proxies={{ join "," . }}
         {{- end }}
+        {{- with .Values.loginServices }}
+        - --login-services={{ join "," . }}
+        {{- end }}
         {{- if .Values.proxyProtocol }}
         - --proxy-protocol
         {{- end }}

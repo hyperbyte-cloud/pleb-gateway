@@ -10,6 +10,7 @@ import std/strconv
 
 import ascii
 import change
+import gate
 # The configuration: a TOML file, or JSON of the same shape. See example.toml.
 
 import http1
@@ -67,6 +68,16 @@ struct Target {
     weight:  int,
 }
 
+# A service that is asked whether a request may come in.
+struct Login {
+    service: int,
+    path:    list<byte>,
+    # What of its answer goes on to the backend, by names in lower case.
+    headers: list<list<byte>>,
+    # Where clients have to sign in, up to where their own address goes, or nothing.
+    signin: list<byte>,
+}
+
 struct Rule {
     # The place of its route in route_names.
     route:   int,
@@ -83,10 +94,14 @@ struct Rule {
     # Milliseconds for the whole request and for each attempt, or 0 for no limit.
     request_limit: int,
     attempt_limit: int,
-    # Who may come in: everybody if allow is empty, but for those in deny. guarded says that there is something in either.
-    guarded: bool,
-    allow:   list<nets::Net>,
-    deny:    list<nets::Net>,
+    # Who may come in: everybody if allow is empty, but for those in deny. Then there is one of each of the others, or
+    # nothing. guarded says that there is any of this.
+    guarded:  bool,
+    allow:    list<nets::Net>,
+    deny:     list<nets::Net>,
+    rate:     list<gate::Rate>,
+    password: list<gate::Password>,
+    login:    list<Login>,
     # The largest body, or 0 for any.
     body_limit: int,
 }
@@ -127,7 +142,8 @@ func no_rule() Rule {
     return Rule{route: 0, targets: [], weights: [], request: http1::no_changes(),
             response: http1::no_changes(), rewrite: change::no_rewrite(),
             redirect: change::no_redirect(), retries: 0, retry_on: [], request_limit: 0,
-            attempt_limit: 0, guarded: false, allow: [], deny: [], body_limit: 0}
+            attempt_limit: 0, guarded: false, allow: [], deny: [], rate: [], password: [],
+            login: [], body_limit: 0}
 }
 
 func nothing() Config {
@@ -683,10 +699,101 @@ func read_retry(value: json, where: str) (int, list<int>, err) {
     return attempts, on, noerr
 }
 
-func read_rule(value: json, route: int, services: &map<str, int>, where: str) (Rule, err) {
+# Reads how often a client may ask. name tells this limit from others.
+func read_rate(value: json, name: str, where: str) (list<gate::Rate>, err) {
+    if !json::obj_get(value.clone(), "rate").is_some { return [], noerr }
+    all  := part(value, "rate")
+    here := where + "rate."
+    e1   := only(all.clone(), ["per_second", "per_minute", "burst"], here.clone())
+    if e1 != noerr { return [], e1 }
+    second, e2 := number(all.clone(), "per_second", 0, 1, 1000000, "from 1 to 1000000",
+            here.clone())
+    if e2 != noerr { return [], e2 }
+    minute, e3 := number(all.clone(), "per_minute", 0, 1, 1000000, "from 1 to 1000000",
+            here.clone())
+    if e3 != noerr { return [], e3 }
+    if (second > 0) == (minute > 0) { return [], wrong(here + "per_second", "set this or per_minute, one of them") }
+    each := if second > 0 { second } else { minute.clone() }
+    if each == 0 { return [], noerr }
+    gap := (if minute > 0 { 60000000 } else { 1000000 }) / each
+    burst, e4 := number(all, "burst", each, 0, 1000000, "from 0 to 1000000", here)
+    if e4 != noerr { return [], e4 }
+    return [gate::Rate{name: name, gap: gap, burst: burst}], noerr
+}
+
+func is_quotable(text: str) bool {
+    for b in text.bytes() {
+        n := bits::byte_to_int(b)
+        if n < 32 || n == 127 || n == 34 || n == 92 { return false }
+    }
+    return true
+}
+
+func read_password(value: json, where: str) (list<gate::Password>, err) {
+    if !json::obj_get(value.clone(), "password").is_some { return [], noerr }
+    all  := part(value, "password")
+    here := where + "password."
+    e1   := only(all.clone(), ["file", "realm"], here.clone())
+    if e1 != noerr { return [], e1 }
+    file, e2 := text(all.clone(), "file", "", here.clone())
+    if e2 != noerr { return [], e2 }
+    realm, e3 := text(all, "realm", "restricted", here.clone())
+    if e3 != noerr { return [], e3 }
+    if !is_quotable(realm.clone()) { return [], wrong(here + "realm", "must not have quotes, backslashes or control characters") }
+    lines, e4 := os::read_file(file.clone())
+    if e4 != noerr { return [], wrong(here + "file", "cannot read " + file) }
+    users, why := gate::read_users(lines)
+    if why != "" { return [], wrong(here + "file", file + ": " + why) }
+    quote := "\""
+    ask   := "WWW-Authenticate: Basic realm=" + quote + realm + quote + ", charset=" + quote +
+            "UTF-8" + quote + http1::crlf()
+    return [gate::Password{ask: ask.bytes(), users: users}], noerr
+}
+
+func read_login(value: json, services: &map<str, int>, where: str) (list<Login>, err) {
+    if !json::obj_get(value.clone(), "login").is_some { return [], noerr }
+    all  := part(value, "login")
+    here := where + "login."
+    e1   := only(all.clone(), ["service", "path", "headers", "signin"], here.clone())
+    if e1 != noerr { return [], e1 }
+    name, e2 := text(all.clone(), "service", "", here.clone())
+    if e2 != noerr { return [], e2 }
+    place := place_of(services, name.clone())
+    if place < 0 { return [], wrong(here + "service", "there is no service \"" + name + "\"") }
+    path, e3 := text(all.clone(), "path", "/", here.clone())
+    if e3 != noerr { return [], e3 }
+    if !str::starts_with(path.clone(), "/") || !is_visible(path.clone()) { return [], wrong(here + "path", "want a path that starts with /, without spaces") }
+    given, e4 := texts(all.clone(), "headers", [], here.clone())
+    if e4 != noerr { return [], e4 }
+    words := http1::words()
+    headers: list<list<byte>>
+    for n in given {
+        low, e5 := header_name(n.clone(), here.clone() + "headers", &words)
+        if e5 != noerr { return [], e5 }
+        headers.push(low)
+    }
+    signin, e6 := text(all, "signin", "", here.clone())
+    if e6 != noerr { return [], e6 }
+    if signin != "" {
+        if !(str::starts_with(signin.clone(), "https://") || str::starts_with(signin.clone(), "http://") || str::starts_with(signin.clone(), "/")) || !is_visible(signin.clone()) { return [], wrong(here + "signin", "want an address such as https://login.example.com/?rd=") }
+        if !str::ends_with(signin.clone(), "=") { signin = signin.clone() + (if str::contains(signin, "?") { "&rd=" } else { "?rd=" }) }
+    }
+    return [Login{service: place, path: path.bytes(), headers: headers, signin: signin.bytes()}],
+            noerr
+}
+
+# title is what the limits of this rule are called.
+func read_rule(
+    value:    json,
+    route:    int,
+    title:    str,
+    services: &map<str, int>,
+    where:    str
+) (Rule, err) {
     none := no_rule()
     e1   := only(value.clone(), ["matches", "backends", "request_headers", "response_headers",
-            "rewrite", "redirect", "retry", "timeouts", "allow", "deny", "body_bytes"],
+            "rewrite", "redirect", "retry", "timeouts", "allow", "deny", "body_bytes",
+            "rate", "password", "login"],
             where.clone())
     if e1 != noerr { return none, e1 }
     list, e2 := items(value.clone(), "backends", where.clone())
@@ -724,9 +831,21 @@ func read_rule(value: json, route: int, services: &map<str, int>, where: str) (R
     body_limit, e16 := number(value.clone(), "body_bytes", 0, 1, 1000000000000,
             "from 1 to 1000000000000", where.clone())
     if e16 != noerr { return none, e16 }
-    times := part(value, "timeouts")
-    here  := where.clone() + "timeouts."
-    e11   := only(times.clone(), ["request_ms", "backend_ms"], here.clone())
+    rate, e17 := read_rate(value.clone(), title, where.clone())
+    if e17 != noerr { return none, e17 }
+    password, e18 := read_password(value.clone(), where.clone())
+    if e18 != noerr { return none, e18 }
+    login, e19 := read_login(value.clone(), services, where.clone())
+    if e19 != noerr { return none, e19 }
+    # The password is for us, and what the login service says no client may say.
+    if password.len() > 0 { request.drop.push("authorization".bytes()) }
+    for l in login.clone() {
+        for low in l.headers { request.drop.push(low) }
+    }
+    guarded := allow.len() + deny.len() + rate.len() + password.len() + login.len() > 0
+    times   := part(value, "timeouts")
+    here    := where.clone() + "timeouts."
+    e11     := only(times.clone(), ["request_ms", "backend_ms"], here.clone())
     if e11 != noerr { return none, e11 }
     request_limit, e12 := milliseconds(times.clone(), "request_ms", 0, here.clone())
     if e12 != noerr { return none, e12 }
@@ -737,7 +856,8 @@ func read_rule(value: json, route: int, services: &map<str, int>, where: str) (R
             response: response, rewrite: rewrite, redirect: redirect, retries: retries,
             retry_on: retry_on,
             request_limit: request_limit, attempt_limit: attempt_limit,
-            guarded: allow.len() + deny.len() > 0, allow: allow, deny: deny,
+            guarded: guarded, allow: allow, deny: deny, rate: rate, password: password,
+            login: login,
             body_limit: body_limit}, noerr
 }
 
@@ -756,6 +876,7 @@ func read_route(
     if e2 != noerr { return e2 }
     place, e3 := new_name(names, name.clone(), where.clone() + "name")
     if e3 != noerr { return e3 }
+    title := name.clone()
     c.route_names.push(name)
     given, e4 := texts(value.clone(), "hosts", ["*"], where.clone())
     if e4 != noerr { return e4 }
@@ -784,7 +905,9 @@ func read_route(
     if rules.len() == 0 { return wrong(where + "rules", "want at least one") }
     for i := 0; i < rules.len(); i = i + 1 {
         at := where.clone() + "rules[" + i.to_str() + "]."
-        rule, e7 := read_rule(rules[i.clone()].clone(), place.clone(), services, at.clone())
+        rule, e7 := read_rule(rules[i.clone()].clone(), place.clone(), title.clone() + " " +
+                i.to_str(),
+                services, at.clone())
         if e7 != noerr { return e7 }
         number := c.rules.len()
         c.rules.push(rule)

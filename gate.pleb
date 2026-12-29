@@ -1,0 +1,214 @@
+import std/bytes
+import std/crypto/hmac
+import std/crypto/rand
+import std/encoding/base64
+import std/encoding/hex
+import std/math/bits
+import std/str
+import std/sync
+
+# Who may come in, beyond where they come from: passwords, and how often somebody may ask. All threads share what is
+# here.
+
+import http1
+import nets
+import passwords
+
+# In how many parts the counts of clients are.
+const part_count = 64
+
+# Who may come in with a password. users has a hash for each name.
+struct Password {
+    # The whole line of the header that asks for one.
+    ask:   list<byte>,
+    users: map<str, list<byte>>,
+}
+
+# How often one client may ask: once every gap microseconds, and burst times more before that counts. name tells the
+# limits apart, and stays the same over a reload.
+struct Rate {
+    name:  str,
+    gap:   int,
+    burst: int,
+}
+
+struct Job {
+    password: list<byte>,
+    hash:     list<byte>,
+    # In a list, as a job has to be made without one too.
+    back: list<channel<bool>>,
+}
+
+struct Gate {
+    # For the thread that checks passwords.
+    jobs: channel<Job>,
+    # Always holds what was right before, but for moments, under a keyed hash. key is only ours.
+    known: channel<map<str, bool>>,
+    key:   list<byte>,
+    # When each client will have used up what it asked for, in parts, so that few wait for each other.
+    parts: list<channel<map<str, int>>>,
+}
+
+func yes() int { return 0 }
+func no() int { return 1 }
+func too_busy() int { return 2 }
+
+func most_jobs() int { return 16 }
+func most_clients() int { return 16384 }
+
+func new() (Gate, err) {
+    key, e1 := rand::bytes(32)
+    out := Gate{jobs: sync::channel<Job>(most_jobs()), known: sync::channel<map<str, bool>>(1),
+            key: key,
+            parts: []}
+    if e1 != noerr { return out, e1 }
+    e2 := out.known.send(map<str, bool>{})
+    if e2 != noerr { return out, e2 }
+    for i := 0; i < part_count; i = i + 1 {
+        part := sync::channel<map<str, int>>(1)
+        e3   := part.send(map<str, int>{})
+        if e3 != noerr { return out, e3 }
+        out.parts.push(part)
+    }
+    return out, noerr
+}
+
+# Checks passwords, in a thread of its own: it takes long, and on purpose.
+func check(jobs: channel<Job>) err {
+    from := passwords::start()
+    for {
+        job, e1 := jobs.recv()
+        if e1 != noerr { return e1 }
+        e2 := job.back[0].send(passwords::is_right(&job.password, &job.hash, &from))
+        if e2 != noerr { return e2 }
+    }
+}
+
+# Reads names with hashes, one on a line, as htpasswd writes them. Returns what is wrong with them, if anything.
+func read_users(text: str) (map<str, list<byte>>, str) {
+    out := map<str, list<byte>>{}
+    for raw, n in str::split_lines(text) {
+        line := str::trim(raw)
+        if line == "" || str::starts_with(line.clone(), "#") { continue }
+        at := str::index_of(line.clone(), ":")
+        if at < 1 { return out, "line " + (n + 1).to_str() + ": want a name, a colon and a hash" }
+        name := line.slice(0, at.clone())
+        hash := line.slice(at + 1, line.len()).bytes()
+        if !passwords::is_known(&hash) { return out, "line " + (n + 1).to_str() + ": want a hash as from htpasswd -B, with a cost of 12 at most, or $apr1$" }
+        if !out.get(name.clone()).is_some { out.put(name, hash) }
+    }
+    if out.len() == 0 { return out, "there is nobody in it" }
+    return out, ""
+}
+
+# Finds the credentials in a head: a name and a password, or nothing.
+func credentials(data: &list<byte>, h: &http1::Head, w: &http1::Words) (str, list<byte>, bool) {
+    none: list<byte>
+    pos := h.first.clone()
+    for pos < h.stop {
+        colon, end := http1::line_at(data, pos.clone(), w)
+        if nets::is_called(data, pos.clone(), colon.clone(), "authorization") {
+            from := colon + 1
+            for from < end && http1::blank(data[from.clone()].clone()) { from = from + 1 }
+            for end > from && http1::blank(data[end - 1].clone()) { end = end - 1 }
+            if end - from < 7 || !nets::is_called(data, from.clone(), from + 6, "basic ") { return "", none, false }
+            text, e1 := bytes::to_str(data.slice(from + 6, end))
+            if e1 != noerr { return "", none, false }
+            pair, e2 := base64::decode(str::trim(text))
+            if e2 != noerr { return "", none, false }
+            split := 0
+            for split < pair.len() && pair[split.clone()] != 0x3a { split = split + 1 }
+            if split == pair.len() { return "", none, false }
+            name, e3 := bytes::to_str(pair.slice(0, split.clone()))
+            if e3 != noerr { return "", none, false }
+            return name, pair.slice(split + 1, pair.len()), true
+        }
+        pos = end + 2
+    }
+    return "", none, false
+}
+
+# Whether a request has a name and a password that go together.
+func knows(g: &Gate, p: &Password, data: &list<byte>, h: &http1::Head, w: &http1::Words) int {
+    name, password, given := credentials(data, h, w)
+    if !given || password.len() > 1024 { return no() }
+    found := p.users.get(name)
+    there := false
+    hash: list<byte>
+    if found.is_some {
+        hash = found.value
+        there = true
+    } else {
+        # For a name that there isn't, somebody else's is checked, as an answer at once would say so.
+        for other, theirs in p.users.clone() {
+            hash = theirs
+            break
+        }
+    }
+    both := hash.clone()
+    both.push(0x0a)
+    http1::append_all(&mut both, &password)
+    sum  := hmac::sum_sha256(&g.key, &both)
+    mark := hex::encode(&sum)
+    if there {
+        known, e1 := g.known.recv()
+        if e1 != noerr { return too_busy() }
+        good := known.get(mark.clone()).is_some
+        e2   := g.known.send(known)
+        if e2 != noerr { return too_busy() }
+        if good { return yes() }
+    }
+    if g.jobs.len() >= most_jobs() { return too_busy() }
+    back := sync::channel<bool>(1)
+    e3   := g.jobs.send(Job{password: password, hash: hash, back: [back.clone()]})
+    if e3 != noerr { return too_busy() }
+    right, e4 := back.recv()
+    if e4 != noerr { return too_busy() }
+    if !right || !there { return no() }
+    known, e5 := g.known.recv()
+    if e5 != noerr { return yes() }
+    if known.len() > 4096 { known = map<str, bool>{} }
+    known.put(mark, true)
+    e6 := g.known.send(known)
+    if e6 != noerr { return yes() }
+    return yes()
+}
+
+# Counts a request of a client against a limit, at a time in microseconds. Returns 0, or how many seconds it has to wait.
+func count(g: &Gate, r: &Rate, client: &list<byte>, now: int) int {
+    ip := nets::address(client)
+    # One household or server has 64 bits of IPv6 to itself.
+    if ip.len() == 16 && !(ip[10] == 0xff && ip[11] == 0xff && ip[0] == 0x00) {
+        for i := 8; i < 16; i = i + 1 { ip[i.clone()] = 0x00 }
+    }
+    sum := 0
+    for b in ip.clone() { sum = sum * 31 % 1000003 + bits::byte_to_int(b) }
+    who  := r.name.clone() + " " + hex::encode(&ip)
+    slot := sum % part_count
+    all, e1 := g.parts[slot.clone()].recv()
+    if e1 != noerr { return 0 }
+    found := all.get(who.clone())
+    fresh := true
+    due   := now.clone()
+    if found.is_some {
+        fresh = false
+        if found.value > now { due = found.value }
+    }
+    wait := due - now - r.burst * r.gap
+    if wait <= 0 {
+        if all.len() >= most_clients() && fresh { all = without_old(all, now) }
+        all.put(who, due + r.gap)
+    }
+    e2 := g.parts[slot].send(all)
+    if e2 != noerr { return 0 }
+    return if wait <= 0 { 0 } else { (wait + 999999) / 1000000 }
+}
+
+# Leaves out those who may ask again as if they never had, or everybody if that is not enough.
+func without_old(all: map<str, int>, now: int) map<str, int> {
+    out := map<str, int>{}
+    for who, due in all {
+        if due > now { out.put(who, due) }
+    }
+    return if out.len() * 2 > most_clients() { map<str, int>{} } else { out }
+}

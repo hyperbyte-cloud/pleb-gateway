@@ -30,6 +30,10 @@ proxies: []
 # Whether they start every connection with the PROXY protocol, as load balancers for TCP can. Needs proxies.
 proxyProtocol: false
 
+# Services that Ingresses of every namespace may name as their login service, such as [auth/authelia]. Those of their own
+# namespace they always may.
+loginServices: []
+
 # What goes into the status of Ingresses in place of the addresses of the service, such as [203.0.113.7].
 publishAddresses: []
 

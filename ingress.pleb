@@ -12,6 +12,7 @@ import std/strconv
 
 import ascii
 import config
+import gate
 import keys
 import kubeapi
 import nets
@@ -85,6 +86,8 @@ struct World {
     services:  map<str, Service>,
     slices:    map<str, Slice>,
     pairs:     map<str, Pair>,
+    # What is in the Secrets with passwords.
+    users: map<str, str>,
 }
 
 struct Wishes {
@@ -104,6 +107,8 @@ struct Wishes {
     # Proxies in front of us, and whether they speak the PROXY protocol.
     proxies:    list<str>,
     introduced: bool,
+    # Services that every Ingress may ask about logins, as "namespace/name". Those of its own namespace it always may.
+    logins: list<str>,
     # Where the certificates go.
     folder: str,
 }
@@ -127,6 +132,13 @@ struct Backing {
     broken: bool,
 }
 
+# What the annotations of an Ingress say about who may come in, as settings for its rules. closed says that something is
+# wrong with it, so that nobody may.
+struct Guard {
+    settings: list<(str, json)>,
+    closed:   bool,
+}
+
 func nobody() Ingress {
     return Ingress{space: "", name: "", created: "", class: "", old_class: "", paths: [], rest: [],
             tls: [], notes: map<str, str>{}, addresses: []}
@@ -134,7 +146,18 @@ func nobody() Ingress {
 
 func world_new() World {
     return World{ingresses: map<str, Ingress>{}, classes: map<str, Class>{},
-            services: map<str, Service>{}, slices: map<str, Slice>{}, pairs: map<str, Pair>{}}
+            services: map<str, Service>{}, slices: map<str, Slice>{}, pairs: map<str, Pair>{},
+            users: map<str, str>{}}
+}
+
+func notes_known() list<str> {
+    return ["ssl-redirect", "rewrite-prefix", "request-timeout-ms", "retries", "backend-tls",
+            "backend-tls-name",
+            "backend-tls-secret", "backend-http2", "allow", "deny", "body-bytes", "rate-per-second",
+            "rate-per-minute",
+            "rate-burst", "password-secret", "password-realm", "login-service", "login-path",
+            "login-headers",
+            "login-signin"]
 }
 
 func prefix() str { return "pleb-gateway.hyperbyte.cloud/" }
@@ -272,6 +295,8 @@ func read_pair(value: &json) Pair {
 }
 
 # Whether an Ingress is for us.
+func read_users(value: &json) str { return opened(kubeapi::text_at(value.clone(), ["data", "auth"])) }
+
 func is_ours(w: &World, i: &Ingress, controller: str) bool {
     if i.class != "" {
         found := w.classes.get(i.class.clone())
@@ -503,6 +528,103 @@ func note(i: &Ingress, name: str) str {
     return ""
 }
 
+func complain(g: &mut Guard, out: &mut Built, who: &str, name: str, why: str) {
+    g.closed = true
+    out.problems.push(who.clone() + ": annotation " + prefix() + name + ": " + why +
+            ", so nobody gets in")
+}
+
+func read_guard(
+    w:        &World,
+    i:        &Ingress,
+    wishes:   &Wishes,
+    places:   &map<str, list<str>>,
+    services: &mut map<str, json>,
+    who:      str,
+    out:      &mut Built
+) Guard {
+    g := Guard{settings: [], closed: false}
+    for name in ["allow", "deny"] {
+        list, bad := note_networks(i, name.clone(), who.clone(), &mut out.problems)
+        if bad { g.closed = true }
+        if list.len() > 0 { g.settings.push((name, words(list))) }
+    }
+    # How often a client may ask.
+    rate: list<(str, json)>
+    for item in [("rate-per-second", "per_second"), ("rate-per-minute", "per_minute"),
+            ("rate-burst", "burst")] {
+        if note(i, item.0.clone()) == "" { continue }
+        n := note_number(i, item.0.clone(), if item.1 == "burst" { 0 } else { 1 }, 1000000, who.clone(), &mut out.problems)
+        if n < 0 { g.closed = true } else { rate.push((item.1, json::from_int(n))) }
+    }
+    if rate.len() > 0 {
+        by_second := note(i, "rate-per-second") != ""
+        if by_second == (note(i, "rate-per-minute") != "") { complain(&mut g, out, &who, "rate-per-second", "set this or rate-per-minute, one of them") } else { g.settings.push(("rate", object(rate))) }
+    }
+    secret := note(i, "password-secret")
+    if secret != "" {
+        found := w.users.get(i.space.clone() + "/" + secret.clone())
+        lines := ""
+        if found.is_some { lines = found.value }
+        users, why := gate::read_users(lines.clone())
+        realm := note(i, "password-realm")
+        if realm == "" { realm = "restricted" }
+        if lines == "" { complain(&mut g, out, &who, "password-secret", "there is no secret " + secret + " with the label " + prefix() + "passwords=true and a key auth") } else if why != "" { complain(&mut g, out, &who, "password-secret", "secret " + secret + ": " + why) } else if !config::is_quotable(realm.clone()) { complain(&mut g, out, &who, "password-realm", "must not have quotes, backslashes or control characters") } else {
+            name := sha256::hex_str(lines.clone()).slice(0, 32) + ".htpasswd"
+            out.files.push((name.clone(), lines))
+            g.settings.push(("password", object([("file", json.jstr(wishes.folder.clone() + "/" +
+                    name)), ("realm", json.jstr(realm))])))
+        }
+    }
+    asked := note(i, "login-service")
+    if asked != "" {
+        colon := ascii::find_last(asked.clone(), ":")
+        place := if colon > 0 { asked.slice(0, colon.clone()) } else { asked.clone() }
+        port  := if colon > 0 { asked.slice(colon + 1, asked.len()) } else { "" }
+        if !str::contains(place.clone(), "/") { place = i.space.clone() + "/" + place }
+        allowed := str::starts_with(place.clone(), i.space.clone() + "/")
+        for l in wishes.logins.clone() {
+            if l == place { allowed = true }
+        }
+        # Its ports by name, which is what the endpoints are found by.
+        title := "login " + place.clone() + ":" + port.clone()
+        known := false
+        ports: list<(str, int)>
+        s := w.services.get(place.clone())
+        if s.is_some { ports = s.value.ports }
+        for x in ports {
+            if x.0 != port && x.1.to_str() != port { continue }
+            known = true
+            pods: list<str>
+            there := places.get(place.clone() + " " + x.0)
+            if there.is_some { pods = there.value }
+            list: list<json>
+            for a in sort::strs(pods) { list.push(object([("address", json.jstr(a))])) }
+            services.put(title.clone(), object([("endpoints", json.jarr(list))]))
+            break
+        }
+        login: list<(str, json)> = [("service", json.jstr(title.clone()))]
+        for item in [("login-path", "path"), ("login-signin", "signin")] {
+            text := note(i, item.0)
+            if text != "" { login.push((item.1, json.jstr(text))) }
+        }
+        names: list<str>
+        for part in note(i, "login-headers").split(",") {
+            if str::trim(part.clone()) != "" { names.push(str::trim(part)) }
+        }
+        if names.len() > 0 { login.push(("headers", words(names))) }
+        settings := object(login)
+        one      := map<str, int>{}
+        one.put(title, 0)
+        # The gateway reads it the same way later, and must not stumble over it then.
+        read, e := config::read_login(object([("login", settings.clone())]), &one, "")
+        mistake := ""
+        if e != noerr { mistake = str::trim_prefix(e.to_str(), "config: login.") }
+        if !allowed { complain(&mut g, out, &who, "login-service", place + " is in another namespace, and not among the loginServices of the chart") } else if !known { complain(&mut g, out, &who, "login-service", "there is no service " + place + " with a port " + port) } else if mistake != "" { complain(&mut g, out, &who, "login-service", mistake) } else { g.settings.push(("login", settings)) }
+    }
+    return g
+}
+
 func read_backing(w: &World, i: &Ingress, wishes: &Wishes, who: str, out: &mut Built) Backing {
     b     := Backing{on: false, name: note(i, "backend-tls-name"), ca: "", broken: false}
     asked := note(i, "backend-tls")
@@ -560,11 +682,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         for name in sort::strs(i.notes.keys()) {
             if str::starts_with(name.clone(), prefix()) {
                 short := name.slice(prefix().len(), name.len())
-                if !str::starts_with(short.clone(), "backend-tls") && short != "backend-http2" &&
-                        short != "ssl-redirect" &&
-                        short != "rewrite-prefix" && short !=
-                        "request-timeout-ms" && short != "retries" && short != "allow" &&
-                        short != "deny" && short != "body-bytes" {
+                if !notes_known().contains(short) {
                     out.problems.push(who.clone() + ": there is no annotation " + name)
                 }
             }
@@ -572,12 +690,10 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         limit := note_number(&i, "request-timeout-ms", 1, 86400000, who.clone(), &mut out.problems)
         retries := note_number(&i, "retries", 0, 10, who.clone(), &mut out.problems)
         most := note_number(&i, "body-bytes", 1, 1000000000000, who.clone(), &mut out.problems)
-        # A list that can't be read lets nobody in, rather than everybody.
-        allow, e1 := note_networks(&i, "allow", who.clone(), &mut out.problems)
-        deny, e2 := note_networks(&i, "deny", who.clone(), &mut out.problems)
-        closed := e1 || e2
-        turn   := true
-        asked  := i.notes.get(prefix() + "ssl-redirect")
+        guard := read_guard(w, &i, wishes, &places, &mut services, who.clone(), &mut out)
+        closed := guard.closed.clone()
+        turn := true
+        asked := i.notes.get(prefix() + "ssl-redirect")
         if asked.is_some {
             turn = asked.value != "false"
             if asked.value != "false" && asked.value != "true" { out.problems.push(who.clone() + ": annotation " + prefix() + "ssl-redirect: want true or false") }
@@ -675,8 +791,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             if limit > 0 { rule.push(("timeouts", object([("request_ms", json::from_int(limit.clone()))]))) }
             if retries > 0 { rule.push(("retry", object([("attempts", json::from_int(retries.clone()))]))) }
             if most > 0 { rule.push(("body_bytes", json::from_int(most.clone()))) }
-            if allow.len() > 0 { rule.push(("allow", words(allow.clone()))) }
-            if deny.len() > 0 { rule.push(("deny", words(deny.clone()))) }
+            for item in guard.settings.clone() { rule.push(item) }
             before := rules.get(host.clone())
             list: list<json>
             if before.is_some { list = before.value } else { hosts.push(host.clone()) }

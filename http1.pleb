@@ -488,6 +488,33 @@ func request_head(
     return out
 }
 
+# Writes what a login service gets to see of a request: its lines, and in others where it was to go.
+func question_head(
+    h:      &Head,
+    data:   &list<byte>,
+    path:   &list<byte>,
+    others: &list<byte>,
+    about:  &list<byte>,
+    w:      &Words
+) list<byte> {
+    out := "GET ".bytes()
+    append_all(&mut out, path)
+    rest := (" HTTP/1.1" + crlf()).bytes()
+    append_all(&mut out, &rest)
+    append_all(&mut out, &w.host)
+    if h.host_end > h.host { bytes::append(&mut out, data, h.host.clone(), h.host_end.clone()) }
+    bytes::append(&mut out, &w.end_of_head, 0, 2)
+    ours: list<list<byte>>
+    for name in ["x-original-url", "x-original-method", "x-forwarded-method", "x-forwarded-uri",
+            "x-auth-request-redirect"] { ours.push(name.bytes()) }
+    pass_lines(&mut out, h, data, other, &ours, w)
+    append_all(&mut out, others)
+    append_all(&mut out, about)
+    if h.host_end > h.host { bytes::append(&mut out, data, h.host.clone(), h.host_end.clone()) }
+    append_all(&mut out, &w.end_of_head)
+    return out
+}
+
 # Returns the headers that tell the backend about the client, up to where the host goes.
 func about_client(ip: &list<byte>, tls: bool, w: &Words) list<byte> {
     out: list<byte>

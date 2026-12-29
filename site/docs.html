@@ -105,6 +105,10 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-http2</code></td><td>Whether to speak HTTP/2 to the pods, as gRPC needs</td><td><code>"false"</code></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/allow</code>, <code>pleb-gateway.hyperbyte.cloud/deny</code></td><td>Addresses and networks that may or may not come in, with commas in between. Others get a 403. If the list has a mistake, nobody gets in</td><td>everybody</td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/body-bytes</code></td><td>The largest request body. Larger ones get a 413</td><td>any</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/rate-per-second</code> or <code>pleb-gateway.hyperbyte.cloud/rate-per-minute</code>, <code>pleb-gateway.hyperbyte.cloud/rate-burst</code></td><td>How often one client may ask, and how many more it may ask at once. Past it there is a 429</td><td>any, and the same number again</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/password-secret</code>, <code>pleb-gateway.hyperbyte.cloud/password-realm</code></td><td>A Secret with names and passwords, see <a class="link" href="#access">Passwords</a>, and what browsers show when they ask</td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/login-service</code></td><td>A service that decides who may come in, as <code>service:port</code> or <code>namespace/service:port</code>, see <a class="link" href="#access">Login services</a></td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/login-path</code>, <code>pleb-gateway.hyperbyte.cloud/login-headers</code>, <code>pleb-gateway.hyperbyte.cloud/login-signin</code></td><td>The path to ask for, the headers of its answer that go on to the pods, and where clients sign in</td><td><code>/</code>, none, none</td></tr>
 </tbody></table></div>
 <p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
@@ -115,6 +119,7 @@ spec:
 <tr><td><code>publishAddresses</code></td><td>What to put into the status of Ingresses, if not the addresses of the service</td><td></td></tr>
 <tr><td><code>proxies</code></td><td>Load balancers and CDNs in front, such as <code>{10.0.0.0/8}</code>. See <a class="link" href="#client-address">the client's address</a></td><td></td></tr>
 <tr><td><code>proxyProtocol</code></td><td>Whether these speak the PROXY protocol</td><td><code>false</code></td></tr>
+<tr><td><code>loginServices</code></td><td>Services such as <code>{auth/authelia}</code> that Ingresses of every namespace may name as their login service. Those of its own namespace an Ingress always may</td><td></td></tr>
 <tr><td><code>defaultCertificate</code></td><td><code>namespace/name</code> of a TLS secret, for hosts without a certificate of their own</td><td></td></tr>
 <tr><td><code>accessLog</code></td><td>One line of JSON for each request</td><td><code>false</code></td></tr>
 <tr><td><code>externalNames</code></td><td>Whether services of type ExternalName may be used</td><td><code>false</code></td></tr>
@@ -225,7 +230,31 @@ matches = [{ path = "/upload" }]
 body_bytes = 10000000
 backends = [{ service = "api" }]</code></pre></div>
 <p><code>allow</code> lists the addresses and networks that may use a rule, and <code>deny</code> those that may not. <code>deny</code> wins. Others get a 403.</p>
+<p>A rule can also have a <code>rate</code>, a <code>password</code> and a <code>login</code>, which are explained below. All that are set have to agree. They are looked at in this order: <code>rate</code>, <code>allow</code> and <code>deny</code>, <code>password</code>, <code>login</code>.</p>
 <p><code>body_bytes</code> is the largest request body, and larger ones get a 413. There is no limit unless you set one. Bodies are passed on as they come and never held in memory.</p>
+<h3>How often a client may ask</h3>
+<div class="panel"><pre><code class="toml">rate = { per_second = 10, burst = 20 }     # or per_minute</code></pre></div>
+<p>Each client address may ask that often, and <code>burst</code> times more at once. Without <code>burst</code> it is the same number again. Past it there is a 429 with <code>Retry-After</code>. All addresses of a /64 network of IPv6 count as one client. Several gateways don't share their counts.</p>
+<h3>Passwords</h3>
+<div class="panel"><pre><code class="toml">password = { file = "/etc/pleb-gateway/users", realm = "Staff" }</code></pre></div>
+<p>The file has a name and a hash on each line, as <code>htpasswd -B</code> writes them:</p>
+<div class="panel"><pre><code class="sh">htpasswd -B -c users ann</code></pre></div>
+<p>Hashes can be bcrypt, with a cost of 12 at most, or <code>$apr1$</code>. Checking bcrypt takes long on purpose: at a cost of 10 about a quarter of a second. It happens apart from everything else, and once for each password that is right. Set a <code>rate</code> as well, so that nobody guesses for long. Backends don't get the password.</p>
+<p>In Kubernetes the hashes are in a Secret with the key <code>auth</code> and a label. The gateway looks at no other Secrets but those for TLS:</p>
+<div class="panel"><pre><code class="sh">kubectl create secret generic staff --from-file=auth=users
+kubectl label secret staff pleb-gateway.hyperbyte.cloud/passwords=true</code></pre></div>
+<h3>Login services</h3>
+<p>For Authelia, authentik, oauth2-proxy and the like:</p>
+<div class="panel"><pre><code class="toml">[services.authelia]
+endpoints = [{ address = "10.0.0.7:9091" }]
+
+[[routes.rules]]
+login = { service = "authelia", path = "/api/authz/forward-auth", headers = ["Remote-User", "Remote-Groups"] }
+backends = [{ service = "app" }]</code></pre></div>
+<p>Every request is first shown to that service, with its headers and without its body. If the answer is a 2xx it goes on to the backend, together with the <code>headers</code> of the answer that you name. Clients can't send these themselves. Any other answer goes to the client as it is, such as a redirect to the login page. If the service answers 401 instead, name the page yourself with <code>signin = "https://login.example.com/?rd="</code>. The address that the client wanted is put at the end.</p>
+<p>If the service gives no answer, nobody gets in.</p>
+<h3>Paths that can be read in two ways</h3>
+<p><code>/x/../admin</code> and <code>/%61dmin</code> are <code>/admin</code>, and are treated and passed on as that. Of others, such as <code>/x/..%2fadmin</code>, <code>//admin</code> or <code>/admin;x</code>, it depends on the backend what they are. Where that would make a difference to who may come in, the answer is a 400. Programs that don't tell <code>/Admin</code> from <code>/admin</code> need a rule for all paths.</p>
 <h2 id="client-address">The address of the client</h2>
 <p>Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:</p>
 <div class="panel"><pre><code class="toml">[clients]
@@ -350,7 +379,6 @@ access = "json"           # or "off"</code></pre></div>
 <h2 id="limits">Limits</h2>
 <ul>
 <li><strong>The cryptography has had no independent review.</strong> It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.</li>
-<li>There is no authentication and no rate limiting yet.</li>
 <li>HTTP/2 has no server push and no <code>Upgrade: h2c</code>, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.</li>
 <li>A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.</li>
 <li>Each thread keeps about 1 MB of memory for reuse.</li>

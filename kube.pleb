@@ -33,7 +33,10 @@ func kinds() list<kubeapi::Kind> {
             kubeapi::Kind{name: "endpoint slices", path: "/apis/discovery.k8s.io/v1/endpointslices",
             query: ""},
             kubeapi::Kind{name: "TLS secrets", path: "/api/v1/secrets",
-            query: "&fieldSelector=type%3Dkubernetes.io%2Ftls"}]
+            query: "&fieldSelector=type%3Dkubernetes.io%2Ftls"},
+            # Only those that somebody marked for us.
+            kubeapi::Kind{name: "secrets with passwords", path: "/api/v1/secrets",
+            query: "&labelSelector=pleb-gateway.hyperbyte.cloud%2Fpasswords%3Dtrue"}]
 }
 
 func say(text: str) {
@@ -159,14 +162,15 @@ func learn(w: &mut ingress::World, n: &News) {
         if n.kind == 2 { w.services = map<str, ingress::Service>{} }
         if n.kind == 3 { w.slices = map<str, ingress::Slice>{} }
         if n.kind == 4 { w.pairs = map<str, ingress::Pair>{} }
+        if n.kind == 5 { w.users = map<str, str>{} }
     }
     for item in n.items.clone() {
         key := ingress::key_of(&item)
         if n.what == "drop" {
-            if n.kind == 0 { w.ingresses.delete(key) } else if n.kind == 1 { w.classes.delete(key) } else if n.kind == 2 { w.services.delete(key) } else if n.kind == 3 { w.slices.delete(key) } else { w.pairs.delete(key) }
+            if n.kind == 0 { w.ingresses.delete(key) } else if n.kind == 1 { w.classes.delete(key) } else if n.kind == 2 { w.services.delete(key) } else if n.kind == 3 { w.slices.delete(key) } else if n.kind == 4 { w.pairs.delete(key) } else { w.users.delete(key) }
             continue
         }
-        if n.kind == 0 { w.ingresses.put(key, ingress::read_ingress(&item)) } else if n.kind == 1 { w.classes.put(key, ingress::read_class(&item)) } else if n.kind == 2 { w.services.put(key, ingress::read_service(&item)) } else if n.kind == 3 { w.slices.put(key, ingress::read_slice(&item)) } else { w.pairs.put(key, ingress::read_pair(&item)) }
+        if n.kind == 0 { w.ingresses.put(key, ingress::read_ingress(&item)) } else if n.kind == 1 { w.classes.put(key, ingress::read_class(&item)) } else if n.kind == 2 { w.services.put(key, ingress::read_service(&item)) } else if n.kind == 3 { w.slices.put(key, ingress::read_slice(&item)) } else if n.kind == 4 { w.pairs.put(key, ingress::read_pair(&item)) } else { w.users.put(key, ingress::read_users(&item)) }
     }
 }
 
@@ -199,7 +203,7 @@ func publish(folder: str, b: &ingress::Built, before: &list<str>) (list<str>, er
     if e3 != noerr { return names, e3 }
     for name in there {
         if name == "gateway.json" || wanted.get(name.clone()).is_some { continue }
-        if !str::ends_with(name.clone(), ".crt") && !str::ends_with(name.clone(), ".key") { continue }
+        if !str::ends_with(name.clone(), ".crt") && !str::ends_with(name.clone(), ".key") && !str::ends_with(name.clone(), ".htpasswd") { continue }
         e4 := os::remove(folder.clone() + "/" + name)
         if e4 != noerr { return names, e4 }
     }
@@ -267,6 +271,8 @@ func run(argv: list<str>) err {
             "addresses for that instead, with commas in between")
     flag::define_str(&mut flags, "proxies", "",
             "addresses and networks of proxies to believe about their clients, with commas in between")
+    flag::define_str(&mut flags, "login-services", "",
+            "namespace/name of services that every ingress may ask about logins, with commas in between")
     flag::define_bool(&mut flags, "proxy-protocol", false,
             "those proxies speak the PROXY protocol")
     flag::define_str(&mut flags, "api", "", "for tests: the address of the API")
@@ -276,6 +282,10 @@ func run(argv: list<str>) err {
     api, e2 := kubeapi::inside(flag::get_str(&flags, "api"), flag::get_str(&flags, "api-files"))
     if e2 != noerr { return e2 }
     folder := flag::get_str(&flags, "out")
+    logins: list<str>
+    for part in flag::get_str(&flags, "login-services").split(",") {
+        if str::trim(part.clone()) != "" { logins.push(str::trim(part)) }
+    }
     proxies: list<str>
     for part in flag::get_str(&flags, "proxies").split(",") {
         text    := str::trim(part)
@@ -294,7 +304,7 @@ func run(argv: list<str>) err {
             "connections"), usual_pair: flag::get_str(&flags, "default-certificate"),
             outside: flag::get_bool(&flags, "external-names"), usual: config::usual_authority() !=
             "",
-            proxies: proxies, introduced: flag::get_bool(&flags, "proxy-protocol"),
+            logins: logins, proxies: proxies, introduced: flag::get_bool(&flags, "proxy-protocol"),
             folder: folder.clone()}
     service := flag::get_str(&flags, "publish-service")
     given: list<(str, str)>
@@ -313,7 +323,8 @@ func run(argv: list<str>) err {
     voice   := sync::spawn(tell, api, jobs.clone())
     w       := ingress::world_new()
     checked := map<str, str>{}
-    known: list<bool> = [false, false, false, false, false]
+    known: list<bool>
+    for i := 0; i < kinds().len(); i = i + 1 { known.push(false) }
     last := ""
     names: list<str>
     problems := map<str, bool>{}

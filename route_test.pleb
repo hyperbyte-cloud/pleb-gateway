@@ -139,3 +139,31 @@ func test_weights() err {
     testing::assert_eq_int(&mut t, "all at weight 0", route::order(&none, 5).len(), 0)
     return testing::finish(&t)
 }
+
+func test_paths() err {
+    t := testing::new("route paths")
+    for item in [("/", "/", "/"), ("/a/b", "/a/b", "/a/b"), ("/a/", "/a/", "/a/"), ("/a/../b", "/b",
+            "/b"), ("/../../b", "/b", "/b"),
+            ("/a/b/..", "/a/", "/a/"), ("/a/.", "/a/", "/a/"), ("/./a", "/a", "/a"),
+            ("/a/./b/../c/", "/a/c/", "/a/c/"), ("/..", "/", "/"),
+            ("//a", "//a", "/a"), ("/a//b", "/a//b", "/a/b"), ("/a//../b", "/a/b", "/b"), ("//",
+            "//", "/"), ("/%61%7e%2D", "/a~-", "/a~-"),
+            ("/x/%2e%2E/a", "/a", "/a"), ("/x/..%2fa", "/x/..%2fa", "/a"), ("/a%2Fb", "/a%2Fb",
+            "/a/b"), ("/x%5c..%5Ca", "/x%5c..%5Ca", "/a"),
+            ("/a;b/c;d", "/a;b/c;d", "/a/c"), ("/x/..;/a", "/x/..;/a", "/a"), ("/x/.%3b/a",
+            "/x/.%3b/a", "/x/a"), ("/.well-known/x", "/.well-known/x", "/.well-known/x"), ("/...",
+            "/...", "/..."),
+            ("/a%2", "/a%2", "/a%2"), ("/a%", "/a%", "/a%"), ("/%zz", "/%zz", "/%zz"),
+            ("/%3fa%23%25", "/%3fa%23%25", "/%3fa%23%25"), ("/%C3%A4", "/%C3%A4", "/%C3%A4"),
+            ("/%20", "/%20", "/%20"),
+            ("/%2561", "/%2561", "/%2561"), ("/x/%2e%2e%2fa", "/x/..%2fa", "/a")] {
+        path  := item.0.bytes()
+        plain := item.1.bytes()
+        loose := item.2.bytes()
+        testing::assert_true(&mut t, item.0.clone() + " is " + item.1, route::plain_path(&path) ==
+                plain)
+        testing::assert_true(&mut t, item.0 + " can be " + item.2, route::loose_path(&path) ==
+                loose)
+    }
+    return testing::finish(&t)
+}

@@ -11,6 +11,7 @@ import std/time
 
 import admin
 import config
+import gate
 import health
 import hpack
 import http1
@@ -435,8 +436,12 @@ func main() err {
     pieces  := sync::channel<list<byte>>(log::most_waiting())
     written := sync::channel<bool>(1)
     writer  := sync::spawn(log::write_all, pieces.clone(), written.clone())
+    guard, e29 := gate::new()
+    if e29 != noerr { return e29 }
+    checker := sync::spawn(gate::check, guard.jobs.clone())
     for i := 0; i < os::processors(); i = i + 1 {
-        shared, e6 := proxy::shared_new(words.clone(), going.clone(), pieces.clone(), fixed.clone())
+        shared, e6 := proxy::shared_new(words.clone(), going.clone(), pieces.clone(), fixed.clone(),
+                guard.clone())
         if e6 != noerr { return e6 }
         s.workers.push(shared)
     }

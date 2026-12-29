@@ -3,6 +3,8 @@ import collections
 import concurrent.futures
 import datetime
 import hashlib
+import base64
+import socketserver
 import http.client
 import http.server
 import json
@@ -23,6 +25,7 @@ import threading
 import tempfile
 import time
 import traceback
+import warnings
 
 DIR = pathlib.Path(__file__).parent
 DATA = DIR / "testdata"
@@ -2651,6 +2654,256 @@ def bodies_have_a_limit():
                 got = f.answer(2 * n + 1)
                 assert isinstance(got, tuple) and got[1].startswith(b"413") == bad, (tls, path, pieces, got)
         soon(lambda: any(x["status"] == 413 and x["problem"] == "the request body is too large" for x in log_lines(g)))
+
+
+def basic(name, password):
+    return {"Authorization": "Basic " + base64.b64encode(f"{name}:{password}".encode()).decode()}
+
+
+def user(name, password, cost=5):
+    if not cost:
+        out = subprocess.run(["openssl", "passwd", "-apr1", password], capture_output=True, text=True, check=True).stdout.strip()
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import crypt
+        out = crypt.crypt(password, f"$2b${cost:02}$" + "abcdefghijklmnopqrstu.")
+    return f"{name}:{out}\n"
+
+
+@test("gateway")
+def passwords():
+    a = Backend("a", keep=True)
+    file = DATA / "users"
+    file.write_text("# who may come in\n\n" + user("ann", "open sesame") + user("bob", "p\u00e4ss:w\u00f6rd") + user("carl", "third", 0) + user("ann", "second entry"))
+    rules = [{"matches": [{"path": "/open"}], "backends": to("a")}, {"password": {"file": str(file), "realm": "The back room"}, "backends": to("a")}]
+    with Gateway({"a": [a]}, rules, log={"access": "json"}) as g:
+        for scheme in ("http", "https"):
+            c = g.client(scheme)
+            r = g.ask(c=c)
+            assert r.status == 401 and r.headers["WWW-Authenticate"] == 'Basic realm="The back room", charset="UTF-8"', r.headers
+            for name, word in (("ann", "open sesame"), ("bob", "p\u00e4ss:w\u00f6rd"), ("carl", "third")):
+                for _ in range(2):
+                    r = g.ask(c=c, headers=basic(name, word) | {"X-Mine": "1"})
+                    assert r.status == 200 and "authorization" not in [k.lower() for k, _ in a.seen[-1][2]], (name, r.status)
+            seen = len(a.seen)
+            for name, word in (("ann", "open sesame "), ("ann", ""), ("ann", "second entry"), ("bob", "open sesame"), ("dora", "open sesame"), ("", ""), ("ANN", "open sesame"), ("ann", "x" * 2000)):
+                assert g.ask(c=c, headers=basic(name, word)).status == 401, (name, word)
+            for junk in ("Basic", "Basic ", "Basic !!!!", "Basic YW5u", "Bearer abc", "basic", "", "Basic " + "A" * 3000):
+                assert g.ask(c=c, headers={"Authorization": junk}).status == 401, junk
+            assert len(a.seen) == seen
+            assert g.ask(c=c, path="/open").status == 200
+            assert g.ask(scheme=scheme, method="POST", body=b"x" * 100000).status == 401
+        f = Frames(g)
+        f.ask(1)
+        assert f.answer(1)[1].startswith(b"401")
+        f.ask(3, more=[("authorization", basic("ann", "open sesame")["Authorization"])])
+        assert f.answer(3)[1] == b"a"
+        # A new password counts from the reload on, and the old one no more.
+        file.write_text(user("ann", "changed"))
+        assert g.ask(headers=basic("ann", "open sesame")).status == 200
+        g.reload()
+        assert [g.ask(headers=basic("ann", x)).status for x in ("open sesame", "changed")] == [401, 200]
+        # Guessing keeps nobody else waiting, and is not taken in without end.
+        file.write_text(user("ann", "open sesame", 12))
+        g.reload()
+        got = collections.Counter()
+
+        def guess(n):
+            try:
+                got[g.ask(headers=basic("ann", f"guess {n}")).status] += 1
+            except (OSError, http.client.HTTPException):  # The test is over.
+                pass
+        threads = [threading.Thread(target=guess, args=(n,), daemon=True) for n in range(60)]
+        for t in threads:
+            t.start()
+        time.sleep(0.3)
+        slowest = 0
+        for _ in range(300):
+            start = time.time()
+            assert g.ask(path="/open").status == 200
+            slowest = max(slowest, time.time() - start)
+        assert slowest < 0.25 and got[503] > 10, (slowest, got)
+    for text, why in (("ann", "line 1: want a name"), ("ann:secret", "line 1: want a hash"), ("\n:x", "line 2: want a name"), ("", "there is nobody in it"), ("ann:{SHA}5en6G6MezRroT3XKqkdPOmY/BfQ=", "want a hash"),
+                      (user("a", "b").strip() + "x", "want a hash")):
+        file.write_text(text)
+        g = Gateway({"a": [a]}, rules, start=False)
+        r = g.check()
+        assert r.returncode and why in r.stderr and "rules[1].password.file" in r.stderr, (text, r.stderr)
+
+
+@test("gateway")
+def no_way_around_a_path():
+    a, b = Backend("admin", keep=True), Backend("open", keep=True)
+    (DATA / "users").write_text(user("ann", "open sesame"))
+    guard = {"password": {"file": str(DATA / "users")}}
+    rules = [{"matches": [{"path": "/admin"}], "backends": to("a")} | guard, {"matches": [{"path": "/admin/health"}], "backends": to("b")}, {"backends": to("b")}]
+    ways = ["/admin", "/admin/", "/admin/x", "//admin", "/x/../admin", "/./admin", "/%61dmin", "/%61%64min/x", "/x/%2e%2e/admin", "/x/..%2fadmin", "/x%2f..%2fadmin", "/admin%2f", "/admin;x", "/;x/admin", "/x/..;/admin",
+            "/x\\..\\admin", "/x%5c..%5cadmin", "/%2fadmin", "/%2F%2Fadmin", "/../admin", "/admin/health/../x", "/admin/health/..%2fx", "/admin/health%2f..", "/admin//health", "/admin/%2e", "/admin/..%2fx", "/admin/x/..%2f..%2fy"]
+    with Gateway({"a": [a], "b": [b]}, rules, log={"access": "json"}) as g:
+        for scheme in ("http", "https"):
+            c = g.client(scheme)
+            for path in ways:
+                r = g.ask(path=path, c=c)
+                assert r.status in (400, 401), (path, r.status, r.body)
+            assert not a.seen
+            # What is the same is passed on in the usual form.
+            for path, there in (("/x/../admin/%7eann?q=/../%61", "/admin/~ann?q=/../%61"), ("/admin/./x/", "/admin/x/")):
+                assert g.ask(path=path, c=c, headers=basic("ann", "open sesame")).body == b"admin" and a.seen[-1][1] == there, a.seen[-1]
+            # Everybody else may write what they like, as long as it leads nowhere else.
+            for path in ("/@npm%2fpackage", "/a//b", "/a;v=1/b", "/projects/a%2Fb/files/x%2Fy.txt", "/adminx", "/admin/health", "/caf%C3%A9", "/%", "/a%20b", "/.well-known/x", "/a..b", "/a%5cb"):
+                assert g.ask(path=path, c=c).body == b"open" and b.seen[-1][1] == path, (path, b.seen[-1])
+            a.seen.clear()
+        f = Frames(g)
+        for n, path in enumerate(ways):
+            f.ask(2 * n + 1, path)
+            got = f.answer(2 * n + 1)
+            assert isinstance(got, tuple) and got[1][:3] in (b"400", b"401"), (path, got)
+        assert not a.seen
+        soon(lambda: any(x["problem"] == "the path can be read in two ways" for x in log_lines(g)))
+
+
+class Portal(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    """A login service. mode says how it refuses: as nginx wants it, or with a way to the page as Traefik does."""
+    daemon_threads = True
+
+    def __init__(self, mode="401", host="127.0.0.1"):
+        self.mode, self.seen, self.body = mode, [], b""
+        portal = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if portal.mode == "gone":
+                    self.connection.close()
+                    raise ConnectionError
+                portal.seen.append((self.path, dict(self.headers.items())))
+                cookie = self.headers.get("Cookie", "")
+                if "session=good" in cookie:
+                    self.send_response(200)
+                    self.send_header("Remote-User", "ann")
+                    self.send_header("Remote-Groups", "admins,users")
+                    self.send_header("X-Secret", "for the gateway only")
+                    self.send_header("Set-Cookie", "session=good; renewed")
+                elif portal.mode == "302":
+                    self.send_response(302)
+                    self.send_header("Location", "https://login.test/?rd=there")
+                    self.send_header("Set-Cookie", "state=1")
+                else:
+                    self.send_response(int(portal.mode))
+                    self.send_header("X-Why", "no session")
+                self.send_header("Content-Length", str(len(portal.body)))
+                self.end_headers()
+                self.wfile.write(portal.body)
+
+            def log_message(self, *_):
+                pass
+        super().__init__((host, 0), Handler)
+        self.port = self.server_address[1]
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def handle_error(self, *_):
+        pass
+
+
+@test("gateway")
+def login_services():
+    a, portal = Backend("a", keep=True), Portal()
+    login = {"service": "portal", "path": "/api/verify?x=1", "headers": ["Remote-User", "Remote-Groups"]}
+    rules = [{"login": login, "backends": to("a"), "response_headers": {"set": {"X-Ours": "1"}}}]
+    services = {"a": [a], "portal": {"endpoints": [endpoint(portal.port)]}}
+    good = {"Cookie": "session=good"}
+    with Gateway(services, rules, log={"access": "off"}) as g:
+        for scheme in ("http", "https"):
+            for body in (b"", b"welcome" * 3000):
+                portal.body = body
+                c = g.client(scheme)
+                for method, data in (("GET", None), ("POST", b"y" * 200000), ("HEAD", None), ("GET", None)):
+                    r = g.ask(method, "/x/y?z=%20", c=c, scheme=scheme, body=data, headers=good | {"Remote-User": "root", "remote-groups": "all", "X-Original-URL": "lie", "Other": "2"})
+                    assert r.status in (200, 501) and r.headers["Set-Cookie"] == "session=good; renewed" and r.headers["X-Ours"] == "1", (method, r.status, r.headers)
+                    there = [(k.lower(), v) for k, v in a.seen[-1][2]]
+                    assert [v for k, v in there if k.startswith("remote-")] == ["ann", "admins,users"] and ("other", "2") in there and "x-secret" not in dict(there), there
+                    path, asked = portal.seen[-1]
+                    assert path == "/api/verify?x=1" and asked["X-Original-URL"] == f"{scheme}://localhost/x/y?z=%20" and asked["X-Original-Method"] == asked["X-Forwarded-Method"] == method, asked
+                    assert asked["X-Forwarded-Uri"] == "/x/y?z=%20" and asked["Host"] == asked["X-Forwarded-Host"] == "localhost" and asked["X-Forwarded-Proto"] == scheme and asked["X-Real-IP"] == "127.0.0.1"
+                    assert "Content-Length" not in asked and "Transfer-Encoding" not in asked and asked["Cookie"] == "session=good"
+                seen = len(a.seen)
+                for method, data in (("GET", None), ("HEAD", None), ("GET", None), ("POST", b"y" * 200000)):
+                    r = g.ask(method, "/x", scheme=scheme, body=data, headers={"Cookie": "session=bad"}, c=c)
+                    assert r.status == 401 and r.headers["X-Why"] == "no session" and r.body == (b"" if method == "HEAD" else body), (method, r.status, r.body[:50])
+                assert len(a.seen) == seen
+        portal.body = b"go"
+        portal.mode = "302"
+        r = g.ask()
+        assert r.status == 302 and r.headers["Location"] == "https://login.test/?rd=there" and r.headers["Set-Cookie"] == "state=1" and r.body == b"go"
+        f = Frames(g)
+        f.ask(1, "/x")
+        assert f.answer(1)[1] == b"go"
+        f.ask(3, "/x", more=[("cookie", "session=good")])
+        assert f.answer(3)[1] == b"a"
+        portal.mode = "500"
+        assert g.ask().status == 500
+        # With a page to sign in at, a 401 turns into the way there.
+        portal.mode = "401"
+        g.conf["routes"][0]["rules"][0]["login"] = login | {"signin": "https://login.test/start"}
+        g.reload()
+        r = g.ask(path="/a b".replace(" ", "%20") + "?c=d&e=/")
+        assert r.status == 302 and r.headers["Location"] == "https://login.test/start?rd=http%3A%2F%2Flocalhost%2Fa%2520b%3Fc%3Dd%26e%3D%2F", r.headers
+        portal.mode = "403"
+        assert g.ask().status == 403
+        # A service that is not there lets nobody in.
+        portal.mode = "401"
+        while g.ask(headers=good).status == 200 and len(portal.seen) < 200:
+            pass
+        assert len(portal.seen) >= 200
+        # First it takes connections and says nothing, which goes for those that were kept as well, and then not even that.
+        portal.mode = "gone"
+        for closed in (False, True):
+            if closed:
+                portal.shutdown()
+                portal.server_close()
+            seen, asked, start = len(a.seen), len(portal.seen), time.time()
+            got = [g.ask(headers=good).status for _ in range(30)]
+            assert set(got) <= {502, 503} and len(a.seen) == seen and len(portal.seen) == asked and time.time() - start < 5, got
+    for change, why in (({"service": "nobody"}, "login.service: there is no service"), ({"path": "x"}, "login.path"), ({"headers": ["a b"]}, "login.headers"), ({"headers": ["Host"]}, "writes this header itself"), ({"signin": "login.test"}, "login.signin")):
+        g = Gateway(services, [{"login": login | change, "backends": to("a")}], start=False)
+        r = g.check()
+        assert r.returncode and why in r.stderr, r.stderr
+
+
+@test("gateway")
+def not_too_often():
+    a = Backend("a", keep=True)
+    rules = [{"matches": [{"path": "/few"}], "rate": {"per_second": 5, "burst": 10}, "backends": to("a")}, {"matches": [{"path": "/minute"}], "rate": {"per_minute": 3}, "backends": to("a")}, {"backends": to("a")}]
+    with Gateway({"a": [a]}, rules, log={"access": "json"}, clients={"proxies": ["127.0.0.1"]}) as g:
+        def ask(path, client, c=None):
+            return g.ask(path=path, c=c, headers={"X-Forwarded-For": client})
+        # It counts over all connections, and so over all threads.
+        got = [ask("/few", "203.0.113.1").status for _ in range(40)]
+        assert 11 <= got.count(200) <= 14 and set(got) == {200, 429} and got[:11] == [200] * 11, got
+        assert ask("/few", "203.0.113.2").status == 200 and ask("/", "203.0.113.1").status == 200
+        time.sleep(1)
+        got = [ask("/few", "203.0.113.1").status for _ in range(20)]
+        assert 5 <= got.count(200) <= 8, got
+        c = g.client()
+        got = [ask("/minute", "203.0.113.1", c) for _ in range(6)]
+        assert [r.status for r in got] == [200] * 4 + [429] * 2 and 15 <= int(got[-1].headers["Retry-After"]) <= 20, got[-1].headers
+        # Whoever has one address of IPv6 has them all, up to the network.
+        got = [ask("/minute", f"2001:db8::{n:x}", c).status for n in range(6)]
+        assert got == [200] * 4 + [429] * 2 and ask("/minute", "2001:db8:0:1::1", c).status == 200, got
+        # A reload gives nobody a new start.
+        g.reload()
+        assert ask("/minute", "203.0.113.1").status == 429
+        soon(lambda: any(x["status"] == 429 and x["problem"] == "the client asks too often" for x in log_lines(g)))
+        # Many clients take little memory.
+        for n in range(30000):
+            assert ask("/few", f"10.{n >> 16}.{n >> 8 & 255}.{n & 255}", c).status == 200
+        rss = int(re.search(r"VmRSS:\s+(\d+)", pathlib.Path(f"/proc/{g.proc.pid}/status").read_text())[1])
+        assert rss < 60000, rss
+    for rate, why in (({}, "set this or per_minute"), ({"per_second": 1, "per_minute": 1}, "set this or per_minute"), ({"per_second": 0}, "from 1 to"), ({"per_second": 1, "burst": -1}, "burst")):
+        r = Gateway({"a": [a]}, [{"rate": rate, "backends": to("a")}], start=False).check()
+        assert r.returncode and why in r.stderr, r.stderr
 
 
 @test("http2")

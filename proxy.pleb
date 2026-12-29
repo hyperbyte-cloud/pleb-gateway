@@ -13,6 +13,7 @@ import std/time
 
 import change
 import config
+import gate
 import h2
 import hpack
 import http1
@@ -56,6 +57,15 @@ const refused     = 12
 const hung_up     = 13
 const not_allowed = 14
 const too_large   = 15
+const too_often   = 16
+const no_login    = 17
+const too_many    = 18
+const two_ways    = 19
+
+# What came of a request to a rule that doesn't let everybody in.
+const let_in    = 0
+const may_go_on = 1
+const has_ended = 2
 
 # Everything that is made from one reading of the configuration.
 struct Version {
@@ -110,6 +120,8 @@ struct Shared {
     fixed: list<hpack::Fixed>,
     # How a client with HTTP/2 begins, up to the first empty line.
     preface: list<byte>,
+    # For passwords and limits. All threads have the same.
+    gate: gate::Gate,
 }
 
 # A client's connection. buf holds what it sent and nobody has used yet, decrypted.
@@ -137,6 +149,9 @@ struct Client {
     said:      int,
     # What came together with the introduction by a proxy.
     early: list<byte>,
+    # Lines from the login service, for the backend and for the client.
+    extra:   list<byte>,
+    cookies: list<byte>,
     # It has sent something.
     heard: bool,
 
@@ -196,6 +211,8 @@ struct Carried {
 func start_over(c: &mut Client, logged: bool) {
     if c.failed { c.failed = false }
     if c.problem != 0 { c.problem = 0 }
+    if c.extra.len() > 0 { c.extra = [] }
+    if c.cookies.len() > 0 { c.cookies = [] }
     if logged || c.logged {
         c.logged = logged
         c.received = 0
@@ -238,7 +255,11 @@ func problems() list<list<byte>> {
             "no endpoint takes connections",
             "the backend closed the connection",
             "the client is not allowed",
-            "the request body is too large"] {
+            "the request body is too large",
+            "the client asks too often",
+            "the login service gave no answer",
+            "too many passwords to check",
+            "the path can be read in two ways"] {
         out.push(text.bytes())
     }
     return out
@@ -251,7 +272,8 @@ func shared_new(
     words:  http1::Words,
     going:  channel<bool>,
     pieces: channel<list<byte>>,
-    fixed:  list<hpack::Fixed>
+    fixed:  list<hpack::Fixed>,
+    guard:  gate::Gate
 ) (Shared, err) {
     now := sync::channel<list<Version>>(1)
     none: list<Version>
@@ -259,7 +281,8 @@ func shared_new(
     out  := Shared{words: words, now: now, going: going, spare: sync::channel<int>(most_spare()),
             book: book,
             page: sync::channel<log::Page>(1), parts: log::parts(),
-            problems: problems(), pieces: pieces, fixed: fixed, preface: h2::preface().slice(0, 18)}
+            problems: problems(), pieces: pieces, fixed: fixed, preface: h2::preface().slice(0, 18),
+            gate: guard}
     e1 := out.now.send(none)
     if e1 != noerr { return out, e1 }
     e2 := out.book.send(metrics::book_new())
@@ -483,6 +506,7 @@ func hang_up(c: &mut Client) {
 }
 
 func reason(status: int) str {
+    if status == 401 { return "Unauthorized" }
     if status == 403 { return "Forbidden" }
     if status == 413 { return "Content Too Large" }
     if status == 301 { return "Moved Permanently" }
@@ -493,6 +517,7 @@ func reason(status: int) str {
     if status == 400 { return "Bad Request" }
     if status == 404 { return "Not Found" }
     if status == 408 { return "Request Timeout" }
+    if status == 429 { return "Too Many Requests" }
     if status == 431 { return "Request Header Fields Too Large" }
     if status == 501 { return "Not Implemented" }
     if status == 500 { return "Internal Server Error" }
@@ -1071,6 +1096,42 @@ func cut(c: &mut Client) {
     if e != noerr { return }
 }
 
+# Gives a client an answer that has begun to come. Returns whether the client's connection can go on, and whether the
+# backend's can.
+func hand_over(
+    c:       &mut Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    changes: &http1::Changes,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    end:     int,
+    keep:    bool,
+    wait:    int,
+    until:   int,
+    shared:  &Shared
+) (bool, bool) {
+    # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
+    chunked := answer.framing >= http1::by_chunks() && h.minor == 1 && c.stream.len() == 0
+    if answer.framing >= http1::by_chunks() && !chunked { keep = false }
+    framing := answer.framing.clone()
+    if framing >= http1::by_chunks() { framing = if chunked { http1::by_chunks() } else { http1::until_close() } }
+    note_status(c, answer.status.clone())
+    if c.stream.len() > 0 { note_final(c, backend, answer, data.len() == end) }
+    out := http1::response_head(answer, data, keep.clone(), framing.clone(), changes,
+            &shared.words)
+    whole, clean := download(c, backend, answer, chunked.clone(), out, data.clone(), end,
+            wait.clone(),
+            until.clone())
+    if !whole {
+        c.problem = cut_off
+        # Cut it off, without the close_notify that would make a short body look whole.
+        cut(c)
+        return false, false
+    }
+    return keep, clean
+}
+
 # Passes one request on, and its answer back. Returns whether the client's connection can go on, whether the
 # backend's can, and why the request may be tried again, or 0. retry says that the rule still allows it. head is
 # what the backend gets, and what there is of the body starts at c.buf[from]. used says that the connection to the
@@ -1158,25 +1219,15 @@ func forward(
     }
     # Whatever came after a request for a WebSocket was meant for that, and must not be taken for a request.
     if h.websocket && c.buf.len() > 0 { keep = false }
-    # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
-    chunked := answer.framing >= http1::by_chunks() && h.minor == 1 && c.stream.len() == 0
-    if answer.framing >= http1::by_chunks() && !chunked { keep = false }
-    framing := answer.framing.clone()
-    if framing >= http1::by_chunks() { framing = if chunked { http1::by_chunks() } else { http1::until_close() } }
-    note_status(c, answer.status.clone())
-    if c.stream.len() > 0 { note_final(c, backend, &answer, data.len() == end) }
-    out := http1::response_head(&answer, &data, keep.clone(), framing.clone(), &rule.response,
-            &shared.words)
-    whole, clean := download(c, backend, &answer, chunked.clone(), out, data, end,
-            wait.clone(),
-            until.clone())
-    if !whole {
-        c.problem = cut_off
-        # Cut it off, without the close_notify that would make a short body look whole.
-        cut(c)
-        return false, false, 0
+    if c.cookies.len() > 0 {
+        changes := rule.response.clone()
+        http1::append_all(&mut changes.more, &c.cookies)
+        a, b := hand_over(c, backend, h, &changes, &answer, &data, end, keep, wait, until, shared)
+        return a, b && sent == 0 && answer.keep_alive, 0
     }
-    return keep, clean && sent == 0 && answer.keep_alive, 0
+    more, clean := hand_over(c, backend, h, &rule.response, &answer, &data, end, keep, wait, until,
+            shared)
+    return more, clean && sent == 0 && answer.keep_alive, 0
 }
 
 # Waits for the next request and reads its head into c.buf. Returns where the head ends, -1 if there is none
@@ -1349,6 +1400,44 @@ func hand_in(c: &mut Client, shared: &Shared) {
     if lost > 0 { count(shared, metrics::lost(), lost) }
 }
 
+# Puts another path into a head.
+func with_path(data: &list<byte>, h: &http1::Head, path_end: int, path: &list<byte>) list<byte> {
+    out := data.slice(0, h.target.clone())
+    http1::append_all(&mut out, path)
+    bytes::append(&mut out, data, path_end, data.len())
+    return out
+}
+
+# Whether a backend could take the path for one that has another rule, and one of the two doesn't let everybody in.
+func has_two_readings(
+    c:        &mut Client,
+    h:        &http1::Head,
+    v:        &Version,
+    door:     int,
+    path_end: int,
+    rule:     int,
+    shared:   &Shared
+) bool {
+    path := c.buf.slice(h.target.clone(), path_end.clone())
+    if path.len() == 0 { return false }
+    if path[0] != 0x2f { return false }
+    loose := route::loose_path(&path)
+    if loose == path { return false }
+    data := with_path(&c.buf, h, path_end, &loose)
+    end  := http1::head_end(&data, 0, &shared.words)
+    if end < 0 { return true }
+    seen := http1::parse_request(&data, end, &shared.words)
+    if seen.bad != 0 { return true }
+    other, size := route::find(&v.settings.table, door, &data, &seen, seen.target + loose.len(),
+            &shared.words)
+    if other == rule { return false }
+    if other >= 0 {
+        if v.settings.rules[other].guarded { return true }
+    }
+    if rule < 0 { return false }
+    return v.settings.rules[rule].guarded.clone()
+}
+
 # Answers the request whose head is c.buf[0..end]. Returns whether another may follow.
 func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
     wait := v.settings.waits.progress.clone()
@@ -1366,7 +1455,25 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
     # An unread body would be taken for the next request.
     keep     := h.keep_alive && h.framing == http1::no_body() && shared.going.open() && !c.leaving
     path_end := h.target.clone()
-    for path_end < h.target_end && c.buf[path_end] != 0x3f { path_end = path_end + 1 }
+    # Whether the path could be written in another way too.
+    odd   := false
+    slash := false
+    for path_end < h.target_end && c.buf[path_end] != 0x3f {
+        b := c.buf[path_end.clone()].clone()
+        if (slash && (b == 0x2f || b == 0x2e)) || b == 0x25 || b == 0x3b || b == 0x5c { odd = true }
+        slash = b == 0x2f
+        path_end = path_end + 1
+    }
+    if odd && c.buf[h.target.clone()] == 0x2f {
+        path  := c.buf.slice(h.target.clone(), path_end.clone())
+        clean := route::plain_path(&path)
+        if clean != path {
+            c.buf = with_path(&c.buf, &h, path_end.clone(), &clean)
+            end = end + clean.len() - path.len()
+            path_end = h.target + clean.len()
+            h = http1::parse_request(&c.buf, end.clone(), &shared.words)
+        }
+    }
     door := v.doors[c.door.clone()].clone()
     if v.settings.proxies.len() > 0 || c.renamed {
         meet(c, &h, v, shared)
@@ -1375,7 +1482,14 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
             if other >= 0 { door = other }
         }
     }
-    r, matched := route::find(&v.settings.table, door, &c.buf, &h, path_end.clone(), &shared.words)
+    r, matched := route::find(&v.settings.table, door.clone(), &c.buf, &h, path_end.clone(),
+            &shared.words)
+    if odd && has_two_readings(c, &h, v, door, path_end.clone(), r.clone(), shared) {
+        nowhere_yet(c)
+        c.problem = two_ways
+        c.buf = c.buf.slice(end.clone(), c.buf.len())
+        return refuse(c, 400, h.is_head.clone(), keep.clone(), wait.clone())
+    }
     if c.rule != r { c.rule = r.clone() }
     if c.logged {
         c.words = log::request_part(&c.buf, &h, path_end.clone(), &shared.parts)
@@ -1386,11 +1500,9 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
         c.buf = c.buf.slice(end.clone(), c.buf.len())
         return refuse(c, 404, h.is_head.clone(), keep.clone(), wait.clone())
     }
-    if v.settings.rules[r].guarded && !lets_in(&v.settings.rules[r], &c.ip) {
-        note_endpoint(c, 0, -1)
-        c.problem = not_allowed
-        c.buf = c.buf.slice(end.clone(), c.buf.len())
-        return refuse(c, 403, h.is_head.clone(), keep.clone(), wait.clone())
+    if v.settings.rules[r].guarded {
+        said := admit(c, shared, v, &v.settings.rules[r], &h, end.clone(), keep.clone())
+        if said != let_in { return said == may_go_on }
     }
     if v.settings.rules[r].body_limit > 0 && h.framing == http1::by_length() && h.size >
             v.settings.rules[r].body_limit {
@@ -1450,8 +1562,16 @@ func follow(
         target = change::target(rule.rewrite.kind.clone(), &rule.rewrite.path, matched, &c.buf,
                 h.target.clone(), path_end, h.target_end.clone())
     }
-    head := http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &rule.request, &c.about,
-            &shared.words)
+    head: list<byte>
+    if c.extra.len() > 0 {
+        changes := rule.request.clone()
+        http1::append_all(&mut changes.more, &c.extra)
+        head = http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &changes, &c.about,
+                &shared.words)
+    } else {
+        head = http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &rule.request, &c.about,
+                &shared.words)
+    }
     # The start of a long body can go out from where it is.
     from := if h.framing == http1::by_length() { end.clone() } else { 0 }
     if from == 0 { c.buf = if end == c.buf.len() { [] } else { c.buf.slice(end.clone(), c.buf.len()) } }
@@ -1646,6 +1766,205 @@ func introduce(c: &mut Client, v: &Version, shared: &Shared) bool {
     }
 }
 
+# Answers for ourselves instead of passing a request on.
+func turn_away(
+    c:       &mut Client,
+    h:       &http1::Head,
+    status:  int,
+    more:    list<byte>,
+    problem: int,
+    end:     int,
+    keep:    bool,
+    wait:    int
+) int {
+    note_endpoint(c, 0, -1)
+    c.problem = problem
+    c.buf = c.buf.slice(end, c.buf.len())
+    return if say(c, status, more, h.is_head.clone(), keep, wait) { may_go_on } else { has_ended }
+}
+
+# Sees whether a request may come in, and answers it if not.
+func admit(
+    c:      &mut Client,
+    shared: &Shared,
+    v:      &Version,
+    rule:   &config::Rule,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool
+) int {
+    wait := v.settings.waits.progress.clone()
+    none: list<byte>
+    if rule.rate.len() > 0 {
+        left := gate::count(&shared.gate, &rule.rate[0], &c.ip, c.start.clone())
+        if left > 0 {
+            later := ("Retry-After: " + left.to_str() + http1::crlf()).bytes()
+            return turn_away(c, h, 429, later, too_often, end, keep, wait)
+        }
+    }
+    if !lets_in(rule, &c.ip) { return turn_away(c, h, 403, none, not_allowed, end, keep, wait) }
+    if rule.password.len() > 0 {
+        said := gate::knows(&shared.gate, &rule.password[0], &c.buf, h, &shared.words)
+        if said == gate::too_busy() { return turn_away(c, h, 503, none, too_many, end, keep, wait) }
+        if said != gate::yes() { return turn_away(c, h, 401, rule.password[0].ask.clone(), 0, end, keep, wait) }
+    }
+    if rule.login.len() == 0 { return let_in }
+    return ask_login(c, shared, v, &rule.login[0], h, end, keep)
+}
+
+# The bytes of an address as they can go into the query of another.
+func escaped(data: &list<byte>) list<byte> {
+    digits := "0123456789ABCDEF".bytes()
+    out: list<byte>
+    for b in data.clone() {
+        n := bits::byte_to_int(b.clone())
+        if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 45 || n == 46 || n == 95 || n == 126 { out.push(b) } else {
+            out.push(0x25)
+            out.push(digits[n.clone() / 16].clone())
+            out.push(digits[n % 16].clone())
+        }
+    }
+    return out
+}
+
+# Asks the login service about a request. If it says yes, what it says of the client goes along. Anything else is for the
+# client.
+func ask_login(
+    c:      &mut Client,
+    shared: &Shared,
+    v:      &Version,
+    l:      &config::Login,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool
+) int {
+    wait  := v.settings.waits.progress.clone()
+    until := upstream::now_ms() + (if wait < 10000 { wait.clone() } else { 10000 })
+    nl    := http1::crlf().bytes()
+    url   := (if is_secure(c) { "https://" } else { "http://" }).bytes()
+    if h.host_end > h.host { bytes::append(&mut url, &c.buf, h.host.clone(), h.host_end.clone()) }
+    bytes::append(&mut url, &c.buf, h.target.clone(), h.target_end.clone())
+    target := c.buf.slice(h.target.clone(), h.target_end.clone())
+    method := c.buf.slice(0, h.method_end.clone())
+    others: list<byte>
+    for line in [("X-Original-URL: ", url.clone()), ("X-Original-Method: ", method.clone()),
+            ("X-Forwarded-Method: ", method),
+            ("X-Forwarded-Uri: ", target.clone()), ("X-Auth-Request-Redirect: ", target)] {
+        name := line.0.bytes()
+        http1::append_all(&mut others, &name)
+        http1::append_all(&mut others, &line.1)
+        http1::append_all(&mut others, &nl)
+    }
+    head := http1::question_head(h, &c.buf, &l.path, &others, &c.about, &shared.words)
+    s    := l.service.clone()
+    none: list<byte>
+    order := upstream::order(&v.settings.services[s.clone()].endpoints, &v.pools[s.clone()],
+            roll(c))
+    used := true
+    # The first one a second time, as a connection that was kept may have closed.
+    if order.len() > 0 {
+        again := order[0].clone()
+        order.push(again)
+    }
+    for e in order {
+        conn, ok, was := upstream::connect(&v.pools[s.clone()][e.clone()],
+                &v.settings.services[s.clone()].endpoints[e.clone()],
+                &v.settings.services[s.clone()].tls, &shared.fixed,
+                within(v.settings.waits.connect.clone(), until.clone()), used.clone(), true,
+                upstream::now_ms())
+        slot := v.numbers.endpoint_slots[s.clone()][e.clone()].clone()
+        used = false
+        if !ok {
+            count_attempt(shared, slot, true, false)
+            continue
+        }
+        wire::set_final(&mut conn, true)
+        e1  := wire::put(&mut conn, &head, &none, 0, 0, within(wait.clone(), until.clone()))
+        bad := e1 != noerr
+        if !bad {
+            answer, data, stop, status := read_answer(c, &mut conn, false, false, &shared.words,
+                    wait.clone(), until.clone())
+            if status == 0 {
+                count_attempt(shared, slot.clone(), false, false)
+                return hear_login(c, shared, v, l, h, &mut conn, s, e, &answer, &data, stop, &url,
+                        end, keep)
+            }
+        }
+        count_attempt(shared, slot, true, false)
+        e2 := wire::close(&mut conn)
+        if e2 != noerr { continue }
+    }
+    return turn_away(c, h, 502, none, no_login, end, keep, wait)
+}
+
+func hear_login(
+    c:       &mut Client,
+    shared:  &Shared,
+    v:       &Version,
+    l:       &config::Login,
+    h:       &http1::Head,
+    conn:    &mut wire::Wire,
+    service: int,
+    place:   int,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    stop:    int,
+    url:     &list<byte>,
+    end:     int,
+    keep:    bool
+) int {
+    wait   := v.settings.waits.progress.clone()
+    good   := answer.status >= 200 && answer.status < 300
+    cookie := "set-cookie".bytes()
+    extra: list<byte>
+    cookies: list<byte>
+    pos := answer.first.clone()
+    for pos < answer.stop {
+        colon, last := http1::line_at(data, pos.clone(), &shared.words)
+        for i := 0; i < l.headers.len(); i = i + 1 {
+            if http1::is_word(data, pos.clone(), colon.clone(), &l.headers[i.clone()]) { bytes::append(&mut extra, data, pos.clone(), last + 2) }
+        }
+        if http1::is_word(data, pos.clone(), colon.clone(), &cookie) { bytes::append(&mut cookies, data, pos.clone(), last + 2) }
+        pos = last + 2
+    }
+    turn := answer.status == 401 && l.signin.len() > 0
+    if !good && !turn {
+        # A page that says no, or the way to where one can sign in.
+        note_endpoint(c, 0, -1)
+        c.buf = c.buf.slice(end, c.buf.len())
+        shown := answer.clone()
+        if h.is_head { shown.framing = http1::no_body() }
+        same := http1::no_changes()
+        more, clean := hand_over(c, conn, h, &same, &shown, data, stop, keep, wait, 0, shared)
+        e1 := wire::close(conn)
+        if e1 != noerr { return has_ended }
+        return if more { may_go_on } else { has_ended }
+    }
+    # Nobody needs a body that comes along.
+    whole := answer.framing == http1::no_body() || (answer.framing == http1::by_length() &&
+            data.len() - stop == answer.size)
+    if whole && answer.keep_alive {
+        e2 := upstream::put_back(&v.pools[service][place], conn.clone(), upstream::now_ms())
+        if e2 != noerr { return has_ended }
+    } else {
+        e3 := wire::close(conn)
+        if e3 != noerr { return has_ended }
+    }
+    if good {
+        c.extra = extra
+        c.cookies = cookies
+        return let_in
+    }
+    lines := "Location: ".bytes()
+    there := escaped(url)
+    http1::append_all(&mut lines, &l.signin)
+    http1::append_all(&mut lines, &there)
+    nl := http1::crlf().bytes()
+    http1::append_all(&mut lines, &nl)
+    http1::append_all(&mut lines, &cookies)
+    return turn_away(c, h, 302, lines, 0, end, keep, wait)
+}
+
 # Whether a rule lets the client in.
 func lets_in(rule: &config::Rule, client: &list<byte>) bool {
     ip := nets::address(client)
@@ -1663,7 +1982,7 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (li
     c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
             link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0,
             ip: host.clone(),
-            peer: host, peer_bits: [], renamed: false, said: 0, early: [],
+            peer: host, peer_bits: [], renamed: false, said: 0, early: [], extra: [], cookies: [],
             heard: false,
             unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
             start: 0, status: 0, rule: -1, service: -1, endpoint: -1,

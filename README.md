@@ -80,6 +80,10 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/backend-http2` | Whether to speak HTTP/2 to the pods, as gRPC needs | `"false"` |
 | `pleb-gateway.hyperbyte.cloud/allow`, `pleb-gateway.hyperbyte.cloud/deny` | Addresses and networks that may or may not come in, with commas in between. Others get a 403. If the list has a mistake, nobody gets in | everybody |
 | `pleb-gateway.hyperbyte.cloud/body-bytes` | The largest request body. Larger ones get a 413 | any |
+| `pleb-gateway.hyperbyte.cloud/rate-per-second` or `pleb-gateway.hyperbyte.cloud/rate-per-minute`, `pleb-gateway.hyperbyte.cloud/rate-burst` | How often one client may ask, and how many more it may ask at once. Past it there is a 429 | any, and the same number again |
+| `pleb-gateway.hyperbyte.cloud/password-secret`, `pleb-gateway.hyperbyte.cloud/password-realm` | A Secret with names and passwords, see [Passwords](#passwords), and what browsers show when they ask | |
+| `pleb-gateway.hyperbyte.cloud/login-service` | A service that decides who may come in, as `service:port` or `namespace/service:port`, see [Login services](#login-services) | |
+| `pleb-gateway.hyperbyte.cloud/login-path`, `pleb-gateway.hyperbyte.cloud/login-headers`, `pleb-gateway.hyperbyte.cloud/login-signin` | The path to ask for, the headers of its answer that go on to the pods, and where clients sign in | `/`, none, none |
 
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 
@@ -92,6 +96,7 @@ A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc`
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
 | `proxies` | Load balancers and CDNs in front, such as `{10.0.0.0/8}`. See [the client's address](#the-address-of-the-client) | |
 | `proxyProtocol` | Whether these speak the PROXY protocol | `false` |
+| `loginServices` | Services such as `{auth/authelia}` that Ingresses of every namespace may name as their login service. Those of its own namespace an Ingress always may | |
 | `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
 | `accessLog` | One line of JSON for each request | `false` |
 | `externalNames` | Whether services of type ExternalName may be used | `false` |
@@ -195,8 +200,61 @@ A rule can have:
 | `timeouts` | `request_ms` for everything and `backend_ms` for each attempt. Off by default |
 | `allow`, `deny` | Lists of addresses and networks that may or may not use this rule. `deny` wins. Others get a 403 |
 | `body_bytes` | The largest request body. Larger ones get a 413. There is no limit by default, as bodies are never held in memory |
+| `rate`, `password`, `login` | See [Who may come in](#who-may-come-in) |
 
 The best fit wins: first an exact host, then the longest wildcard, then `*`. Then an exact path, the longest prefix, a method, more headers, more query parameters, and the first in the file.
+
+### Who may come in
+
+Besides `allow` and `deny`, a rule can have a `rate`, a `password` and a `login`. All that are set have to agree. They are looked at in this order: `rate`, `allow` and `deny`, `password`, `login`.
+
+#### How often a client may ask
+
+```toml
+rate = { per_second = 10, burst = 20 }     # or per_minute
+```
+
+Each client address may ask that often, and `burst` times more at once. Without `burst` it is the same number again. Past it there is a 429 with `Retry-After`. All addresses of a /64 network of IPv6 count as one client. Several gateways don't share their counts.
+
+#### Passwords
+
+```toml
+password = { file = "/etc/pleb-gateway/users", realm = "Staff" }
+```
+
+The file has a name and a hash on each line, as `htpasswd -B` writes them:
+
+```sh
+htpasswd -B -c users ann
+```
+
+Hashes can be bcrypt, with a cost of 12 at most, or `$apr1$`. Checking bcrypt takes long on purpose: at a cost of 10 about a quarter of a second. It happens apart from everything else, and once for each password that is right. Set a `rate` as well, so that nobody guesses for long. Backends don't get the password.
+In Kubernetes the hashes are in a Secret with the key `auth` and a label. The gateway looks at no other Secrets but those for TLS:
+
+```sh
+kubectl create secret generic staff --from-file=auth=users
+kubectl label secret staff pleb-gateway.hyperbyte.cloud/passwords=true
+```
+
+#### Login services
+
+For Authelia, authentik, oauth2-proxy and the like:
+
+```toml
+[services.authelia]
+endpoints = [{ address = "10.0.0.7:9091" }]
+
+[[routes.rules]]
+login = { service = "authelia", path = "/api/authz/forward-auth", headers = ["Remote-User", "Remote-Groups"] }
+backends = [{ service = "app" }]
+```
+
+Every request is first shown to that service, with its headers and without its body. If the answer is a 2xx it goes on to the backend, together with the `headers` of the answer that you name. Clients can't send these themselves. Any other answer goes to the client as it is, such as a redirect to the login page. If the service answers 401 instead, name the page yourself with `signin = "https://login.example.com/?rd="`. The address that the client wanted is put at the end.
+If the service gives no answer, nobody gets in.
+
+#### Paths that can be read in two ways
+
+`/x/../admin` and `/%61dmin` are `/admin`, and are treated and passed on as that. Of others, such as `/x/..%2fadmin`, `//admin` or `/admin;x`, it depends on the backend what they are. Where that would make a difference to who may come in, the answer is a 400. Programs that don't tell `/Admin` from `/admin` need a rule for all paths.
 
 ### The address of the client
 
@@ -232,7 +290,6 @@ Load balancers for TCP can use the PROXY protocol, version 1 or 2, instead. Set 
 ## Limits
 
 - Certificates must be RSA of 2048 to 4096 bits or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
-- No authentication or rate limits.
 - HTTP/2 has no server push, no WebSockets (browsers use HTTP/1.1 for those) and no `Upgrade: h2c`. Trailers, which gRPC needs, only get through if both sides speak HTTP/2.
 - Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
 - Every connection has a task of its own, which stays on one thread. Each thread has its own listeners and its own connections to the backends.
@@ -324,6 +381,7 @@ pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names,
 | `kube.pleb`, `ingress.pleb`, `kubeapi.pleb` | Watching a cluster; turning its objects into settings; asking its API |
 | `tlsclient.pleb`, `x509.pleb` | The TLS client, and checking certificates |
 | `wire.pleb` | A connection to a backend, encrypted or not |
+| `gate.pleb`, `passwords.pleb` | Passwords and limits; bcrypt and `$apr1$` |
 | `nets.pleb` | Addresses and networks, and who the client is behind proxies |
 | `dns.pleb`, `names.pleb` | Looking up names, and keeping endpoints up to date with them |
 | [deploy](deploy) | The Helm chart and the image |

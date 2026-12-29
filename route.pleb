@@ -1,6 +1,7 @@
 import std/bytes
 import std/math/bits
 import std/sort
+import std/strconv
 
 # Which rule a request falls under, and which endpoint gets it.
 
@@ -288,6 +289,96 @@ func order(weights: &list<int>, roll: int) list<int> {
         start = start + weight
     }
     return [first] + others
+}
+
+# ---- Paths that can be written in more than one way
+
+# The value of two hexadecimal digits at pos, or -1.
+func coded(path: &list<byte>, pos: int) int {
+    if pos + 1 >= path.len() { return -1 }
+    a := strconv::digit_value(bits::byte_to_int(path[pos.clone()].clone()))
+    b := strconv::digit_value(bits::byte_to_int(path[pos + 1].clone()))
+    if a < 0 || a > 15 || b < 0 || b > 15 { return -1 }
+    return a * 16 + b
+}
+
+# Letters, digits and - . _ ~ mean the same whether they are written as themselves or as %61 (RFC 3986 section 6.2.2.2).
+func is_unreserved(n: int) bool {
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 45 || n ==
+            46 || n == 95 ||
+            n == 126
+}
+
+# Takes out "." and "..", with what the latter goes back over, and empty parts if merge says so.
+func without_dots(path: &list<byte>, merge: bool) list<byte> {
+    parts: list<list<byte>>
+    last := false
+    from := 1
+    for i := 1; i <= path.len(); i = i + 1 {
+        if i < path.len() {
+            if path[i.clone()] != 0x2f { continue }
+        }
+        part := path.slice(from.clone(), i.clone())
+        from = i + 1
+        size := part.len()
+        dots := size > 0 && size < 3 && part[0] == 0x2e
+        if dots && size == 2 { dots = part[1] == 0x2e }
+        # A path that ends with one of these ends with a slash.
+        last = dots || size == 0
+        if dots {
+            if size == 2 && parts.len() > 0 { parts = parts.slice(0, parts.len() - 1) }
+            continue
+        }
+        if size == 0 && (merge || i == path.len()) { continue }
+        parts.push(part)
+    }
+    out: list<byte>
+    for part in parts {
+        out.push(0x2f)
+        http1::append_all(&mut out, &part)
+    }
+    if last || out.len() == 0 { out.push(0x2f) }
+    return out
+}
+
+# The same path as everybody has to understand it.
+func plain_path(path: &list<byte>) list<byte> {
+    out: list<byte>
+    for i := 0; i < path.len(); i = i + 1 {
+        if path[i.clone()] == 0x25 {
+            n := coded(path, i + 1)
+            if is_unreserved(n.clone()) {
+                out.push(bits::low_byte(n))
+                i = i + 2
+                continue
+            }
+        }
+        out.push(path[i.clone()].clone())
+    }
+    return without_dots(&out, false)
+}
+
+# The path as some programs understand it: coded characters are what they stand for, a backslash is a slash, what
+# follows a semicolon doesn't count, and several slashes are one.
+func loose_path(path: &list<byte>) list<byte> {
+    out: list<byte>
+    skipping := false
+    for i := 0; i < path.len(); i = i + 1 {
+        b := path[i.clone()].clone()
+        if b == 0x25 {
+            n := coded(path, i + 1)
+            # Not what would end the path, or start another code.
+            if n > 32 && n < 127 && n != 35 && n != 37 && n != 63 {
+                b = bits::low_byte(n)
+                i = i + 2
+            }
+        }
+        if b == 0x5c { b = 0x2f }
+        if b == 0x3b { skipping = true }
+        if b == 0x2f { skipping = false }
+        if !skipping { out.push(b) }
+    }
+    return without_dots(&out, true)
 }
 
 law weight_zero_is_never_chosen(roll: int, start: int) {
