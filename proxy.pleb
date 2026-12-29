@@ -18,6 +18,7 @@ import hpack
 import http1
 import log
 import metrics
+import nets
 import route
 import sock
 import tls13
@@ -53,6 +54,8 @@ const no_rule     = 10
 const no_backends = 11
 const refused     = 12
 const hung_up     = 13
+const not_allowed = 14
+const too_large   = 15
 
 # Everything that is made from one reading of the configuration.
 struct Version {
@@ -126,6 +129,14 @@ struct Client {
     # For picking backends. Not for secrets.
     dice: int,
     ip:   list<byte>,
+    # Who is at the other end of the connection, as text and as nets.pleb has it. ip is somebody else if that is a proxy
+    # which we trust, for as long as renamed says so, and said is how the client came to the proxy.
+    peer:      list<byte>,
+    peer_bits: list<byte>,
+    renamed:   bool,
+    said:      int,
+    # What came together with the introduction by a proxy.
+    early: list<byte>,
     # It has sent something.
     heard: bool,
 
@@ -174,7 +185,7 @@ struct Client {
     busy: list<channel<Carried>>,
 }
 
-# What a task that carries a request's body leaves behind: 0 if all of it went, and what it wrote with.
+# What a task that carries a request's body leaves behind: 0 if all of it went, 413 if it is too large, and what it wrote with.
 struct Carried {
     code: int,
     wire: wire::Wire,
@@ -225,7 +236,9 @@ func problems() list<list<byte>> {
             "no rule is for this",
             "the rule has no backends",
             "no endpoint takes connections",
-            "the backend closed the connection"] {
+            "the backend closed the connection",
+            "the client is not allowed",
+            "the request body is too large"] {
         out.push(text.bytes())
     }
     return out
@@ -314,11 +327,19 @@ func within(wait: int, until: int) int {
 
 func is_past(until: int) bool { return until > 0 && upstream::now_ms() >= until }
 
+# Reads what a client has sent, starting with what came along with its introduction.
+func receive(c: &mut Client, limit: int) (list<byte>, int) {
+    if c.early.len() == 0 { return sock::receive(&c.conn, limit) }
+    data := c.early.clone()
+    c.early = []
+    return data, ready
+}
+
 # Adds what the client sends next to its buffer, if that comes within limit milliseconds. Answers the TLS
 # handshake along the way.
 func fill(c: &mut Client, limit: int, wait: int) int {
     if !c.tls {
-        data, got := sock::receive(&c.conn, limit.clone())
+        data, got := receive(c, limit.clone())
         if got != ready { return got }
         if c.logged { c.received = c.received + data.len() }
         if c.buf.len() == 0 { c.buf = data } else { http1::append_all(&mut c.buf, &data) }
@@ -328,7 +349,7 @@ func fill(c: &mut Client, limit: int, wait: int) int {
     deadline := upstream::now_ms() + limit
     left     := limit
     for {
-        data, got := sock::receive(&c.conn, left.clone())
+        data, got := receive(c, left.clone())
         if got != ready { return got }
         c.heard = true
         out, plain, problem := tls13::feed(&mut c.link, &mut data)
@@ -462,6 +483,8 @@ func hang_up(c: &mut Client) {
 }
 
 func reason(status: int) str {
+    if status == 403 { return "Forbidden" }
+    if status == 413 { return "Content Too Large" }
     if status == 301 { return "Moved Permanently" }
     if status == 302 { return "Found" }
     if status == 303 { return "See Other" }
@@ -562,10 +585,12 @@ func upload(
     h:       &http1::Head,
     head:    list<byte>,
     from:    int,
+    most:    int,
     wait:    int,
     until:   int
 ) int {
     left := h.size.clone()
+    came := 0
     c_in: list<http1::Chunks>
     out := head
     for {
@@ -589,6 +614,8 @@ func upload(
                 if c_in.len() == 0 { c_in.push(http1::chunks_new()) }
                 plain, used, last, problem := http1::chunk_feed(&mut c_in[0], &c.buf)
                 if problem != noerr { return 400 }
+                came = came + plain.len()
+                if most > 0 && came > most { return 413 }
                 c.buf = c.buf.slice(used.clone(), c.buf.len())
                 # HTTP/2 has no chunks.
                 piece := if backend.two.len() > 0 { plain } else { chunk(&plain) }
@@ -630,12 +657,25 @@ func upload(
 }
 
 # Carries the body of a request on a stream to the backend, while another task waits for the answer.
-func carry(from: h2::Flow, to: wire::Wire, chunked: bool, wait: int, out: channel<Carried>) err {
+func carry(
+    from:    h2::Flow,
+    to:      wire::Wire,
+    chunked: bool,
+    most:    int,
+    wait:    int,
+    out:     channel<Carried>
+) err {
     code := 1
+    came := 0
     none: list<byte>
     for {
         kind, data := h2::recv(&from, wait.clone())
         if kind == h2::got_data() {
+            came = came + data.len()
+            if most > 0 && came > most {
+                code = 413
+                break
+            }
             # HTTP/2 to the backend needs no chunks.
             if chunked && to.two.len() == 0 { data = chunk(&data) }
             e1 := wire::put(&mut to, &data, &none, 0, 0, wait.clone())
@@ -986,6 +1026,7 @@ func send_on(
     backend: &mut wire::Wire,
     h:       &http1::Head,
     head:    &list<byte>,
+    most:    int,
     wait:    int,
     until:   int
 ) int {
@@ -998,13 +1039,25 @@ func send_on(
     if !body { return 0 }
     c.busy.push(sync::channel<Carried>(1))
     t := task::spawn_here(carry, c.stream[0].clone(), wire::half(backend), h.framing ==
-            http1::by_chunks(), wait, c.busy[0].clone())
+            http1::by_chunks(), most, wait, c.busy[0].clone())
     return 0
+}
+
+# Whether the task that carried the body has stopped because there was too much of it.
+func is_too_large(c: &mut Client) bool {
+    if c.busy[0].len() == 0 { return false }
+    left, e1 := c.busy[0].recv()
+    if e1 != noerr { return false }
+    out := left.code == 413
+    e2  := c.busy[0].send(left)
+    if e2 != noerr { return false }
+    return out
 }
 
 # An answer that ends with its head has to say so there: gRPC tells errors that way.
 func note_final(c: &mut Client, backend: &mut wire::Wire, answer: &http1::Head, alone: bool) {
-    empty := answer.framing == http1::no_body() || (answer.framing == http1::by_length() && answer.size == 0)
+    empty := answer.framing == http1::no_body() || (answer.framing == http1::by_length() &&
+            answer.size == 0)
     c.final = alone && (empty || wire::is_over(backend))
 }
 
@@ -1042,7 +1095,13 @@ func forward(
         if e1 != noerr { return false, false, 0 }
     }
     sent := 0
-    if c.stream.len() > 0 { sent = send_on(c, backend, h, &head, wait.clone(), until.clone()) } else { sent = upload(c, backend, h, head, from.clone(), wait.clone(), until.clone()) }
+    if c.stream.len() > 0 {
+        sent = send_on(c, backend, h, &head, rule.body_limit.clone(), wait.clone(),
+                until.clone())
+    } else {
+        sent = upload(c, backend, h, head, from.clone(), rule.body_limit.clone(), wait.clone(),
+                until.clone())
+    }
     if sent < 0 {
         # What nginx says for a client that is gone.
         note_status(c, 499)
@@ -1050,7 +1109,7 @@ func forward(
         return false, false, 0
     }
     if sent > 1 {
-        c.problem = bad_body
+        c.problem = if sent == 413 { too_large } else { bad_body }
         return refuse(c, sent.clone(), h.is_head.clone(), false, wait.clone()), false, 0
     }
     # Without a body, nothing of the request is left to lose or to read, even if the backend hung up.
@@ -1063,6 +1122,12 @@ func forward(
             wait.clone(), until.clone())
     # The program may be about to stop by now.
     if !shared.going.open() { keep = false }
+    if status != 0 && c.busy.len() > 0 {
+        if is_too_large(c) {
+            c.problem = too_large
+            return refuse(c, 413, h.is_head.clone(), false, wait.clone()), false, 0
+        }
+    }
     if status == -1 && backend.two.len() > 0 && wire::is_unused(backend) { return keep, false, untouched }
     if status == -1 && used { return keep, false, stale }
     if status == -1 { status = 502 }
@@ -1289,6 +1354,11 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
     wait := v.settings.waits.progress.clone()
     h    := http1::parse_request(&c.buf, end.clone(), &shared.words)
     if h.bad != 0 {
+        # Nobody knows whose it is.
+        if c.renamed {
+            peer := c.peer.clone()
+            rename(c, peer, nets::said_nothing(), shared)
+        }
         nowhere_yet(c)
         c.problem = malformed
         return refuse(c, h.bad.clone(), false, false, wait.clone())
@@ -1297,8 +1367,15 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
     keep     := h.keep_alive && h.framing == http1::no_body() && shared.going.open() && !c.leaving
     path_end := h.target.clone()
     for path_end < h.target_end && c.buf[path_end] != 0x3f { path_end = path_end + 1 }
-    r, matched := route::find(&v.settings.table, v.doors[c.door.clone()].clone(), &c.buf, &h,
-            path_end.clone(), &shared.words)
+    door := v.doors[c.door.clone()].clone()
+    if v.settings.proxies.len() > 0 || c.renamed {
+        meet(c, &h, v, shared)
+        if c.said != nets::said_nothing() && is_secure(c) != c.tls {
+            other := if is_secure(c) { v.settings.secure.clone() } else { v.settings.plain.clone() }
+            if other >= 0 { door = other }
+        }
+    }
+    r, matched := route::find(&v.settings.table, door, &c.buf, &h, path_end.clone(), &shared.words)
     if c.rule != r { c.rule = r.clone() }
     if c.logged {
         c.words = log::request_part(&c.buf, &h, path_end.clone(), &shared.parts)
@@ -1308,6 +1385,18 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
         c.problem = no_rule
         c.buf = c.buf.slice(end.clone(), c.buf.len())
         return refuse(c, 404, h.is_head.clone(), keep.clone(), wait.clone())
+    }
+    if v.settings.rules[r].guarded && !lets_in(&v.settings.rules[r], &c.ip) {
+        note_endpoint(c, 0, -1)
+        c.problem = not_allowed
+        c.buf = c.buf.slice(end.clone(), c.buf.len())
+        return refuse(c, 403, h.is_head.clone(), keep.clone(), wait.clone())
+    }
+    if v.settings.rules[r].body_limit > 0 && h.framing == http1::by_length() && h.size >
+            v.settings.rules[r].body_limit {
+        note_endpoint(c, 0, -1)
+        c.problem = too_large
+        return refuse(c, 413, h.is_head.clone(), false, wait.clone())
     }
     if v.settings.rules[r].redirect.status > 0 {
         return redirect(c, &v.settings.rules[r].redirect, &h, end, path_end, matched, keep, wait)
@@ -1328,7 +1417,7 @@ func redirect(
     note_endpoint(c, 0, -1)
     # Without a Host, as in HTTP/1.0, there may be nowhere to redirect to.
     if h.host_end <= h.host && to.host.len() == 0 { return refuse(c, 400, h.is_head.clone(), false, wait) }
-    where := change::location(to, c.tls.clone(), matched, &c.buf, h, path_end)
+    where := change::location(to, is_secure(c), matched, &c.buf, h, path_end)
     line  := "Location: ".bytes()
     http1::append_all(&mut line, &where)
     line.push(0x0d)
@@ -1377,7 +1466,8 @@ func follow(
         if picks.len() == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
         s = rule.targets[picks[0]].service.clone()
     } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
-    return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule, &v.settings.services[s].endpoints,
+    return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule,
+            &v.settings.services[s].endpoints,
             &v.pools[s], &v.settings.services[s].tls,
             &v.numbers.endpoint_slots[s], h, head, from, keep)
 }
@@ -1502,6 +1592,67 @@ func deliver(
     }
 }
 
+# Takes a new name for the client, as a proxy has it.
+func rename(c: &mut Client, ip: list<byte>, said: int, shared: &Shared) {
+    if c.ip == ip && c.said == said { return }
+    c.ip = ip
+    c.said = said
+    secure := is_secure(c)
+    c.about = http1::about_client(&c.ip, secure, &shared.words)
+    c.log_start = []
+}
+
+# Whether the client uses HTTPS, with us or with the proxy in front.
+func is_secure(c: &mut Client) bool {
+    return if c.said == nets::said_nothing() { c.tls.clone() } else { c.said == nets::said_https() }
+}
+
+# Finds out who sent the request at hand: whoever is at the other end, or if that is a proxy of ours whom it names.
+func meet(c: &mut Client, h: &http1::Head, v: &Version, shared: &Shared) {
+    if c.peer_bits.len() == 0 { c.peer_bits = nets::address(&c.peer) }
+    ip   := c.peer.clone()
+    said := nets::said_nothing()
+    if nets::holds(&v.settings.proxies, &c.peer_bits) {
+        named, how := nets::behind(&v.settings.proxies, &c.buf, h, &shared.words)
+        if named.len() > 0 { ip = named }
+        said = how
+    }
+    rename(c, ip, said, shared)
+    c.renamed = c.ip != c.peer || c.said != nets::said_nothing()
+}
+
+# Reads what the PROXY protocol says of a new connection. It has to come from a proxy of ours, and in time.
+func introduce(c: &mut Client, v: &Version, shared: &Shared) bool {
+    peer := nets::address(&c.peer)
+    if !nets::holds(&v.settings.proxies, &peer) { return false }
+    until := upstream::now_ms() + v.settings.waits.head
+    data: list<byte>
+    for {
+        size, ip := nets::introduction(&data)
+        if size < 0 { return false }
+        if size > 0 {
+            c.early = data.slice(size, data.len())
+            if ip.len() > 0 {
+                c.peer = ip.clone()
+                rename(c, ip, nets::said_nothing(), shared)
+            }
+            return true
+        }
+        left := until - upstream::now_ms()
+        if left <= 0 { return false }
+        more, got := sock::receive(&c.conn, left)
+        if got != ready { return false }
+        http1::append_all(&mut data, &more)
+    }
+}
+
+# Whether a rule lets the client in.
+func lets_in(rule: &config::Rule, client: &list<byte>) bool {
+    ip := nets::address(client)
+    if nets::holds(&rule.deny, &ip) { return false }
+    return rule.allow.len() == 0 || nets::holds(&rule.allow, &ip)
+}
+
 # Serves a connection that came in at a door until either side is done with it. v is the version that holds.
 func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (list<Client>, err) {
     place := v[0].doors[door.clone()].clone()
@@ -1510,7 +1661,9 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (li
     host  := conn.peer_host.bytes()
     about := http1::about_client(&host, tls.clone(), &shared.words)
     c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
-            link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0, ip: host,
+            link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0,
+            ip: host.clone(),
+            peer: host, peer_bits: [], renamed: false, said: 0, early: [],
             heard: false,
             unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
             start: 0, status: 0, rule: -1, service: -1, endpoint: -1,
@@ -1521,6 +1674,10 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (li
     two := v[0].settings.listeners[place].http2.clone()
     if two && c.tls { c.link.http2 = true }
     count(shared, metrics::connections(), 1)
+    if v[0].settings.listeners[place].introduced && !introduce(&mut c, &v[0], shared) {
+        book(&mut c, shared, true)
+        return [], net::tcp_close(&mut c.conn)
+    }
     first := true
     for {
         start_over(&mut c, v[0].settings.access_log.clone())

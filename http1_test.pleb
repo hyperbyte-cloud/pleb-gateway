@@ -66,7 +66,7 @@ func test_reads_a_request() err {
     testing::assert_true(&mut t, "keep alive", r.keep_alive.clone())
     got := passed_on(&r, &raw, "9.8.7.6", "https")
     testing::assert_eq_str(&mut t, "forwarded", got,
-            "POST /a/b?x=1 HTTP/1.1|Host: a.test:80|X-A: 1|x-a:  2 |X-Empty:|Content-Length: 12|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: https|X-Forwarded-Host: a.test:80||")
+            "POST /a/b?x=1 HTTP/1.1|Host: a.test:80|X-A: 1|x-a:  2 |X-Empty:|Content-Length: 12|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: https|X-Forwarded-Host: a.test:80||")
     return testing::finish(&t)
 }
 
@@ -160,7 +160,7 @@ func test_passes_other_bytes_on() err {
     empty := head(["POST / HTTP/1.1", "Host: a", "Content-Length: 0"])
     e     := request(&empty)
     testing::assert_eq_str(&mut t, "empty body", passed_on(&e, &empty, "9.8.7.6", "http"),
-            "POST / HTTP/1.1|Host: a|Content-Length: 0|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
+            "POST / HTTP/1.1|Host: a|Content-Length: 0|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
     return testing::finish(&t)
 }
 
@@ -176,7 +176,7 @@ func test_drops_what_is_not_for_the_backend() err {
     testing::assert_true(&mut t, "no error", r.bad == 0)
     testing::assert_true(&mut t, "expects 100", r.expects.clone())
     testing::assert_eq_str(&mut t, "head", passed_on(&r, &raw, "9.8.7.6", "http"),
-            "POST / HTTP/1.1|Host: a|Cookie: a=b|Transfer-Encoding: chunked|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
+            "POST / HTTP/1.1|Host: a|Cookie: a=b|Transfer-Encoding: chunked|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
     return testing::finish(&t)
 }
 

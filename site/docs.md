@@ -74,6 +74,8 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
 | `pleb-gateway.hyperbyte.cloud/backend-http2` | Whether to speak HTTP/2 to the pods, as gRPC needs | `"false"` |
+| `pleb-gateway.hyperbyte.cloud/allow`, `pleb-gateway.hyperbyte.cloud/deny` | Addresses and networks that may or may not come in, with commas in between. Others get a 403. If the list has a mistake, nobody gets in | everybody |
+| `pleb-gateway.hyperbyte.cloud/body-bytes` | The largest request body. Larger ones get a 413 | any |
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 | Value of the chart | Meaning | Default |
 |---|---|---|
@@ -82,6 +84,8 @@ A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc`
 | `service.type`, `service.annotations` | How traffic gets in | `LoadBalancer` |
 | `service.externalTrafficPolicy` | `Local` keeps the addresses of clients. `Cluster` takes traffic on every node | `Local` |
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
+| `proxies` | Load balancers and CDNs in front, such as `{10.0.0.0/8}`. See [the client's address](#client-address) | |
+| `proxyProtocol` | Whether these speak the PROXY protocol | `false` |
 | `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
 | `accessLog` | One line of JSON for each request | `false` |
 | `externalNames` | Whether services of type ExternalName may be used | `false` |
@@ -191,6 +195,29 @@ redirect = { host = "docs.example.com", status = 301 }
 - `redirect` takes `scheme`, `host`, `port`, `path` or `prefix`, and a `status` of 301, 302, 303, 307 or 308. The default is 302.
 - `request_headers` and `response_headers` take `set`, `add` and `remove`. They don't apply to answers that the gateway gives by itself.
 - The gateway writes some headers itself, such as `Host`, `Content-Length` and `X-Forwarded-For`. Rules can't change those.
+## Who may come in | Access
+```toml
+[[routes.rules]]
+matches = [{ path = "/admin" }]
+allow = ["192.0.2.0/24", "2001:db8::/32"]
+backends = [{ service = "api" }]
+
+[[routes.rules]]
+matches = [{ path = "/upload" }]
+body_bytes = 10000000
+backends = [{ service = "api" }]
+```
+`allow` lists the addresses and networks that may use a rule, and `deny` those that may not. `deny` wins. Others get a 403.
+`body_bytes` is the largest request body, and larger ones get a 413. There is no limit unless you set one. Bodies are passed on as they come and never held in memory.
+## The address of the client | Client address
+Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:
+```toml
+[clients]
+proxies = ["10.0.0.0/8", "2001:db8::/32"]
+```
+The client is then the last address in `X-Forwarded-For` that is none of these. What clients write there themselves makes no difference. The log, `allow` and `deny` go by that address, and backends get it in `X-Forwarded-For` and `X-Real-IP`. `X-Forwarded-Proto` counts as well, so that a client who has HTTPS with the CDN isn't sent there again.
+**List only proxies that you trust, and that add the client to `X-Forwarded-For` themselves.** Whoever connects from one of these addresses can claim to be anybody. Whatever else a client says about itself in these headers or in `Forwarded` is dropped.
+Load balancers for TCP can use the PROXY protocol, version 1 or 2, instead. Set `proxy_protocol = true` on the listener, next to `proxies`. Every connection then has to start with it, and to come from one of them. The two work together: the load balancer names the CDN, and the CDN names the client.
 ## Retries and time limits | Retries
 ```toml
 [[routes.rules]]
@@ -260,6 +287,5 @@ These are our own tests of RFC 9110, 9112 and 8446, in `compliance`. pleb-gatewa
 - **The cryptography has had no independent review.** It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.
 - There is no authentication and no rate limiting yet.
 - HTTP/2 has no server push and no `Upgrade: h2c`, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.
-- `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.
 - Each thread keeps about 1 MB of memory for reuse.

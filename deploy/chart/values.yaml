@@ -24,6 +24,12 @@ service:
   # Only for the types NodePort and LoadBalancer, and picked by Kubernetes if empty.
   nodePorts: {http: "", https: ""}
 
+# Load balancers and CDNs in front, such as [10.0.0.0/8]. Only what these say of their clients is believed: the last address
+# in X-Forwarded-For that is none of them is the client's.
+proxies: []
+# Whether they start every connection with the PROXY protocol, as load balancers for TCP can. Needs proxies.
+proxyProtocol: false
+
 # What goes into the status of Ingresses in place of the addresses of the service, such as [203.0.113.7].
 publishAddresses: []
 

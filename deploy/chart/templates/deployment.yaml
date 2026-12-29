@@ -100,6 +100,12 @@ spec:
         {{- if .Values.externalNames }}
         - --external-names
         {{- end }}
+        {{- with .Values.proxies }}
+        - --proxies={{ join "," . }}
+        {{- end }}
+        {{- if .Values.proxyProtocol }}
+        - --proxy-protocol
+        {{- end }}
         {{- if .Values.accessLog }}
         - --access-log
         {{- end }}

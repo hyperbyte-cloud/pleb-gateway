@@ -14,6 +14,7 @@ import change
 
 import http1
 import keys
+import nets
 import route
 import toml
 import wire
@@ -28,6 +29,8 @@ struct Listener {
     tls:     bool,
     # Clients may use HTTP/2.
     http2: bool,
+    # Every connection starts with what a proxy says of the client.
+    introduced: bool,
 }
 
 struct Endpoint {
@@ -80,6 +83,12 @@ struct Rule {
     # Milliseconds for the whole request and for each attempt, or 0 for no limit.
     request_limit: int,
     attempt_limit: int,
+    # Who may come in: everybody if allow is empty, but for those in deny. guarded says that there is something in either.
+    guarded: bool,
+    allow:   list<nets::Net>,
+    deny:    list<nets::Net>,
+    # The largest body, or 0 for any.
+    body_limit: int,
 }
 
 struct Config {
@@ -94,6 +103,11 @@ struct Config {
     access_log:  bool,
     connections: int,
     waits:       Waits,
+    # Proxies that we believe about their clients, and what a request counts as coming to that one of them got over
+    # HTTP or HTTPS: the place of a listener, or -1.
+    proxies: list<nets::Net>,
+    plain:   int,
+    secure:  int,
 }
 
 # How many milliseconds to wait: for a whole request head, for the next request on an open connection, for a
@@ -113,13 +127,14 @@ func no_rule() Rule {
     return Rule{route: 0, targets: [], weights: [], request: http1::no_changes(),
             response: http1::no_changes(), rewrite: change::no_rewrite(),
             redirect: change::no_redirect(), retries: 0, retry_on: [], request_limit: 0,
-            attempt_limit: 0}
+            attempt_limit: 0, guarded: false, allow: [], deny: [], body_limit: 0}
 }
 
 func nothing() Config {
     return Config{listeners: [], certs: [], services: [], route_names: [], rules: [],
             table: route::table_new(), admin: "", access_log: true, connections: 0,
-            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0, drain: 0}}
+            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0, drain: 0},
+            proxies: [], plain: -1, secure: -1}
 }
 
 func wrong(field: str, why: str) err { return error("config: %s: %s", field, why) }
@@ -265,6 +280,21 @@ func texts(value: json, name: str, usual: list<str>, where: str) (list<str>, err
     return out, noerr
 }
 
+# Reads a list of addresses and networks.
+func networks(value: json, name: str, where: str) (list<nets::Net>, err) {
+    list, e := texts(value.clone(), name.clone(), [], where.clone())
+    if e != noerr { return [], e }
+    if list.len() == 0 && json::obj_get(value, name.clone()).is_some { return [], wrong(where + name, "want at least one") }
+    out: list<nets::Net>
+    for item in list {
+        written := item.bytes()
+        net, good := nets::read(&written)
+        if !good { return [], wrong(where + name, "\"" + item + "\" is no address or network, such as 10.0.0.0/8") }
+        out.push(net)
+    }
+    return out, noerr
+}
+
 # Remembers a name, which must be new and not empty. Returns its place.
 func new_name(names: &mut map<str, int>, name: str, where: str) (int, err) {
     if name == "" { return 0, wrong(where, "want a name") }
@@ -275,8 +305,10 @@ func new_name(names: &mut map<str, int>, name: str, where: str) (int, err) {
 }
 
 func read_listener(value: json, where: str) (Listener, err) {
-    none := Listener{name: "", address: "", host: "", port: 0, tls: false, http2: false}
-    e1   := only(value.clone(), ["name", "address", "protocol", "http2"], where.clone())
+    none := Listener{name: "", address: "", host: "", port: 0, tls: false, http2: false,
+            introduced: false}
+    e1 := only(value.clone(), ["name", "address", "protocol", "http2", "proxy_protocol"],
+            where.clone())
     if e1 != noerr { return none, e1 }
     name, e2 := text(value.clone(), "name", "", where.clone())
     if e2 != noerr { return none, e2 }
@@ -286,11 +318,13 @@ func read_listener(value: json, where: str) (Listener, err) {
     if e4 != noerr { return none, e4 }
     http2, e6 := flag_or(value.clone(), "http2", true, where.clone())
     if e6 != noerr { return none, e6 }
+    introduced, e7 := flag(value.clone(), "proxy_protocol", where.clone())
+    if e7 != noerr { return none, e7 }
     protocol, e5 := text(value, "protocol", "http", where.clone())
     if e5 != noerr { return none, e5 }
     if protocol != "http" && protocol != "https" { return none, wrong(where + "protocol", "want http or https") }
     return Listener{name: name, address: addr, host: host, port: port, tls: protocol == "https",
-            http2: http2},
+            http2: http2, introduced: introduced},
             noerr
 }
 
@@ -652,7 +686,8 @@ func read_retry(value: json, where: str) (int, list<int>, err) {
 func read_rule(value: json, route: int, services: &map<str, int>, where: str) (Rule, err) {
     none := no_rule()
     e1   := only(value.clone(), ["matches", "backends", "request_headers", "response_headers",
-            "rewrite", "redirect", "retry", "timeouts"], where.clone())
+            "rewrite", "redirect", "retry", "timeouts", "allow", "deny", "body_bytes"],
+            where.clone())
     if e1 != noerr { return none, e1 }
     list, e2 := items(value.clone(), "backends", where.clone())
     if e2 != noerr { return none, e2 }
@@ -682,6 +717,13 @@ func read_rule(value: json, route: int, services: &map<str, int>, where: str) (R
     if e9 != noerr { return none, e9 }
     retries, retry_on, e10 := read_retry(value.clone(), where.clone())
     if e10 != noerr { return none, e10 }
+    allow, e14 := networks(value.clone(), "allow", where.clone())
+    if e14 != noerr { return none, e14 }
+    deny, e15 := networks(value.clone(), "deny", where.clone())
+    if e15 != noerr { return none, e15 }
+    body_limit, e16 := number(value.clone(), "body_bytes", 0, 1, 1000000000000,
+            "from 1 to 1000000000000", where.clone())
+    if e16 != noerr { return none, e16 }
     times := part(value, "timeouts")
     here  := where.clone() + "timeouts."
     e11   := only(times.clone(), ["request_ms", "backend_ms"], here.clone())
@@ -694,7 +736,9 @@ func read_rule(value: json, route: int, services: &map<str, int>, where: str) (R
     return Rule{route: route, targets: targets, weights: weights, request: request,
             response: response, rewrite: rewrite, redirect: redirect, retries: retries,
             retry_on: retry_on,
-            request_limit: request_limit, attempt_limit: attempt_limit}, noerr
+            request_limit: request_limit, attempt_limit: attempt_limit,
+            guarded: allow.len() + deny.len() > 0, allow: allow, deny: deny,
+            body_limit: body_limit}, noerr
 }
 
 # Reads a route and adds its rules to c.
@@ -802,7 +846,7 @@ func read_certificate(
 # Reads everything in doc into c.
 func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
     e1 := only(doc.clone(), ["listeners", "certificates", "services", "routes", "limits",
-            "timeouts", "admin", "log"], "")
+            "timeouts", "admin", "log", "clients"], "")
     if e1 != noerr { return e1 }
     limits := part(doc.clone(), "limits")
     e2     := only(limits.clone(), ["connections"], "limits.")
@@ -847,6 +891,13 @@ func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
     if access != "json" && access != "off" { return wrong("log.access", "want json or off") }
     c.access_log = access == "json"
 
+    clients := part(doc.clone(), "clients")
+    e18     := only(clients.clone(), ["proxies"], "clients.")
+    if e18 != noerr { return e18 }
+    proxies, e19 := networks(clients, "proxies", "clients.")
+    if e19 != noerr { return e19 }
+    c.proxies = proxies
+
     listeners, e9 := items(doc.clone(), "listeners", "")
     if e9 != noerr { return e9 }
     if listeners.len() == 0 { return wrong("listeners", "want at least one") }
@@ -859,6 +910,10 @@ func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
         if e != noerr { return e }
         p1, f := new_name(&mut doors, l.name.clone(), where.clone() + "name")
         if f != noerr { return f }
+        # Otherwise anybody could claim to be anybody.
+        if l.introduced && c.proxies.len() == 0 { return wrong(where + "proxy_protocol", "needs clients.proxies, the addresses that it may come from") }
+        if l.tls && c.secure < 0 { c.secure = i.clone() }
+        if !l.tls && c.plain < 0 { c.plain = i.clone() }
         p2, g := new_name(&mut places, l.address.clone(), where + "address")
         if g != noerr { return g }
         if l.tls { secure = true }

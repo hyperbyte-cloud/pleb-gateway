@@ -13,6 +13,7 @@ import std/time
 import config
 import ingress
 import kubeapi
+import nets
 import x509
 
 # Something that happened to one kind of object: all of them were read (all), one is there or has changed (set), one
@@ -264,6 +265,10 @@ func run(argv: list<str>) err {
             "namespace/name of the service whose addresses go into the status of ingresses")
     flag::define_str(&mut flags, "publish-address", "",
             "addresses for that instead, with commas in between")
+    flag::define_str(&mut flags, "proxies", "",
+            "addresses and networks of proxies to believe about their clients, with commas in between")
+    flag::define_bool(&mut flags, "proxy-protocol", false,
+            "those proxies speak the PROXY protocol")
     flag::define_str(&mut flags, "api", "", "for tests: the address of the API")
     flag::define_str(&mut flags, "api-files", "", "for tests: the folder with ca.crt and token")
     e1 := flag::parse(&mut flags, argv)
@@ -271,6 +276,16 @@ func run(argv: list<str>) err {
     api, e2 := kubeapi::inside(flag::get_str(&flags, "api"), flag::get_str(&flags, "api-files"))
     if e2 != noerr { return e2 }
     folder := flag::get_str(&flags, "out")
+    proxies: list<str>
+    for part in flag::get_str(&flags, "proxies").split(",") {
+        text    := str::trim(part)
+        written := text.bytes()
+        if text == "" { continue }
+        net, good := nets::read(&written)
+        if !good { return error("--proxies: %s is no address or network, such as 10.0.0.0/8", text) }
+        proxies.push(text)
+    }
+    if flag::get_bool(&flags, "proxy-protocol") && proxies.len() == 0 { return error("--proxy-protocol needs --proxies, the addresses that it may come from") }
     wishes := ingress::Wishes{controller: flag::get_str(&flags, "controller"),
             http: flag::get_str(&flags, "http"),
             https: flag::get_str(&flags, "https"), admin: flag::get_str(&flags, "admin"),
@@ -279,6 +294,7 @@ func run(argv: list<str>) err {
             "connections"), usual_pair: flag::get_str(&flags, "default-certificate"),
             outside: flag::get_bool(&flags, "external-names"), usual: config::usual_authority() !=
             "",
+            proxies: proxies, introduced: flag::get_bool(&flags, "proxy-protocol"),
             folder: folder.clone()}
     service := flag::get_str(&flags, "publish-service")
     given: list<(str, str)>

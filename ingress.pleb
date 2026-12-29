@@ -14,6 +14,7 @@ import ascii
 import config
 import keys
 import kubeapi
+import nets
 import x509
 
 # Where a rule of an Ingress sends requests: a Service and a port of it, by name or by number.
@@ -100,6 +101,9 @@ struct Wishes {
     outside: bool,
     # Whether this system has the usual authorities.
     usual: bool,
+    # Proxies in front of us, and whether they speak the PROXY protocol.
+    proxies:    list<str>,
+    introduced: bool,
     # Where the certificates go.
     folder: str,
 }
@@ -462,6 +466,37 @@ func note_number(
     return -1
 }
 
+# Reads a list of networks with commas in between. Returns whether there is one that can't be read.
+func note_networks(
+    i:        &Ingress,
+    name:     str,
+    who:      str,
+    problems: &mut list<str>
+) (list<str>, bool) {
+    out: list<str>
+    found := i.notes.get(prefix() + name.clone())
+    given := ""
+    if found.is_some { given = found.value } else { return out, false }
+    for part in given.split(",") {
+        text := str::trim(part)
+        if text == "" { continue }
+        written := text.bytes()
+        net, good := nets::read(&written)
+        if !good {
+            problems.push(who + ": annotation " + prefix() + name + ": \"" + text +
+                    "\" is no address or network, so nobody gets in")
+            return [], true
+        }
+        out.push(text)
+    }
+    # Without anybody to deny, everybody may come in.
+    if out.len() == 0 && name == "allow" {
+        problems.push(who + ": annotation " + prefix() + name + ": is empty, so nobody gets in")
+        return [], true
+    }
+    return out, false
+}
+
 func note(i: &Ingress, name: str) str {
     found := i.notes.get(prefix() + name)
     if found.is_some { return found.value }
@@ -528,15 +563,21 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
                 if !str::starts_with(short.clone(), "backend-tls") && short != "backend-http2" &&
                         short != "ssl-redirect" &&
                         short != "rewrite-prefix" && short !=
-                        "request-timeout-ms" && short != "retries" {
+                        "request-timeout-ms" && short != "retries" && short != "allow" &&
+                        short != "deny" && short != "body-bytes" {
                     out.problems.push(who.clone() + ": there is no annotation " + name)
                 }
             }
         }
         limit := note_number(&i, "request-timeout-ms", 1, 86400000, who.clone(), &mut out.problems)
         retries := note_number(&i, "retries", 0, 10, who.clone(), &mut out.problems)
-        turn := true
-        asked := i.notes.get(prefix() + "ssl-redirect")
+        most := note_number(&i, "body-bytes", 1, 1000000000000, who.clone(), &mut out.problems)
+        # A list that can't be read lets nobody in, rather than everybody.
+        allow, e1 := note_networks(&i, "allow", who.clone(), &mut out.problems)
+        deny, e2 := note_networks(&i, "deny", who.clone(), &mut out.problems)
+        closed := e1 || e2
+        turn   := true
+        asked  := i.notes.get(prefix() + "ssl-redirect")
         if asked.is_some {
             turn = asked.value != "false"
             if asked.value != "false" && asked.value != "true" { out.problems.push(who.clone() + ": annotation " + prefix() + "ssl-redirect: want true or false") }
@@ -588,7 +629,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             name := if service.outside != "" { "" } else { p.backend.service.clone() + "." + i.space.clone() + ".svc" }
             if backing.name != "" { name = backing.name.clone() }
             if backing.on { title = title + " as " + name.clone() + " by " + backing.ca.clone() }
-            if backing.broken { title = title + " not as asked" }
+            if backing.broken || closed { title = title + " not as asked" }
             # An annotation goes before what the service says.
             two  := false
             said := note(&i, "backend-http2")
@@ -609,7 +650,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
                     pods = []
                     if config::is_name(service.outside.clone()) { pods.push(service.outside.clone() + ":" + number.to_str()) }
                 }
-                if !known || backing.broken || (service.outside != "" && !wishes.outside) { pods = [] }
+                if !known || backing.broken || closed || (service.outside != "" && !wishes.outside) { pods = [] }
                 for a in sort::strs(pods) {
                     if seen.get(a.clone()).is_some { continue }
                     seen.put(a.clone(), true)
@@ -633,6 +674,9 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             if rewrite != "" { rule.push(("rewrite", object([("prefix", json.jstr(rewrite.clone()))]))) }
             if limit > 0 { rule.push(("timeouts", object([("request_ms", json::from_int(limit.clone()))]))) }
             if retries > 0 { rule.push(("retry", object([("attempts", json::from_int(retries.clone()))]))) }
+            if most > 0 { rule.push(("body_bytes", json::from_int(most.clone()))) }
+            if allow.len() > 0 { rule.push(("allow", words(allow.clone()))) }
+            if deny.len() > 0 { rule.push(("deny", words(deny.clone()))) }
             before := rules.get(host.clone())
             list: list<json>
             if before.is_some { list = before.value } else { hosts.push(host.clone()) }
@@ -668,14 +712,23 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         }
     }
     listeners: list<json>
-    if wishes.http != "" { listeners.push(object([("name", json.jstr("http")), ("address", json.jstr(wishes.http.clone()))])) }
-    if wishes.https != "" { listeners.push(object([("name", json.jstr("https")), ("address", json.jstr(wishes.https.clone())), ("protocol", json.jstr("https"))])) }
+    if wishes.http != "" {
+        listeners.push(object([("name", json.jstr("http")), ("address",
+                json.jstr(wishes.http.clone())),
+                ("proxy_protocol", json.jbool(wishes.introduced.clone()))]))
+    }
+    if wishes.https != "" {
+        listeners.push(object([("name", json.jstr("https")), ("address",
+                json.jstr(wishes.https.clone())), ("protocol", json.jstr("https")),
+                ("proxy_protocol", json.jbool(wishes.introduced.clone()))]))
+    }
     settings: list<(str, json)> = [("listeners", json.jarr(listeners)), ("certificates",
             json.jarr(certs)), ("services", json.jobj(services)), ("routes", json.jarr(routes)),
             ("admin", object([("address", json.jstr(wishes.admin.clone()))])),
             ("log", object([("access", json.jstr(if wishes.access_log { "json" } else { "off" }))])),
             ("limits", object([("connections", json::from_int(wishes.connections.clone()))])),
             ("timeouts", object([("drain_ms", json::from_int(wishes.drain.clone()))]))]
+    if wishes.proxies.len() > 0 { settings.push(("clients", object([("proxies", words(wishes.proxies.clone()))]))) }
     text, e := json::stringify(object(settings))
     if e != noerr { return out, e }
     out.settings = text

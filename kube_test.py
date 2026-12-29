@@ -376,6 +376,47 @@ def annotations():
 
 
 @test
+def who_may_come_in_and_how_much():
+    p = "pleb-gateway.hyperbyte.cloud/"
+    rules = lambda host: [(host, "/", "Prefix", "one", 80)]
+    C.apply(ingress("lists", rules("lists.test"), notes={p + "allow": "203.0.113.0/24, 2001:db8::/32", p + "deny": "203.0.113.7", p + "body-bytes": "1000"}),
+            ingress("lists-typo", rules("typo.test"), notes={p + "allow": "203.0.113.0/33"}), ingress("lists-empty", rules("empty.test"), notes={p + "allow": " , "}), ingress("lists-none", rules("none.test"), notes={p + "deny": ""}),
+            ingress("turned", rules("turned.test"), tls=[(["turned.test"], "a")]))
+    # The gateway of the other tests has no proxies, so everybody is who connects.
+    soon(lambda: GW.ask("lists.test", headers={"X-Forwarded-For": "203.0.113.5"})[0] == 403)
+    # Whoever mistypes a list wanted one.
+    assert [GW.ask(h)[0] for h in ("typo.test", "empty.test")] == [503, 503]
+    log = GW.log()
+    assert '"203.0.113.0/33" is no address or network, so nobody gets in' in log and "allow: is empty, so nobody gets in" in log, log
+    assert GW.ask("none.test")[0] == 200
+    g = Gateway("--proxies", "127.0.0.1, 10.0.0.0/8")
+    try:
+        soon(g.ready)
+        got = [g.ask("lists.test", headers={"X-Forwarded-For": x})[0] for x in ("203.0.113.5", "2001:db8::1", "203.0.113.7", "8.8.8.8", "203.0.113.5, 10.1.1.1")]
+        assert got == [200, 200, 403, 403, 200], got
+        assert g.ask("turned.test")[0] == 308 and g.ask("turned.test", headers={"X-Forwarded-Proto": "https"})[0] in (200, 404)
+        c = e2e.http.client.HTTPConnection("127.0.0.1", g.http, timeout=5)
+        c.request("POST", "/", body=b"x" * 1001, headers={"Host": "lists.test", "X-Forwarded-For": "203.0.113.5"})
+        assert c.getresponse().status == 413
+    finally:
+        g.stop()
+    g = Gateway("--proxies", "127.0.0.1", "--proxy-protocol")
+    try:
+        soon(g.ready)
+        for ip, want in (("203.0.113.5", b"200"), ("203.0.113.7", b"403")):
+            with socket.create_connection(("127.0.0.1", g.http), 5) as s:
+                s.sendall(f"PROXY TCP4 {ip} 10.0.0.1 1 2\r\nGET / HTTP/1.1\r\nHost: lists.test\r\nConnection: close\r\n\r\n".encode())
+                assert s.recv(100)[9:12] == want, ip
+    finally:
+        g.stop()
+    for options, why in ((("--proxies", "here"), "--proxies: here is no address"), (("--proxy-protocol",), "--proxy-protocol needs --proxies")):
+        r = subprocess.run([DIR / "bin" / "main", "kube", "--api", "127.0.0.1:6443", "--api-files", GW.files, "--out", GW.dir, *options], capture_output=True, text=True, timeout=10)
+        assert r.returncode and why in r.stderr + r.stdout, r
+    for name in ("lists", "lists-typo", "lists-empty", "lists-none", "turned"):
+        C.delete("ingress", name)
+
+
+@test
 def tls_to_backends_and_services_outside():
     p = "pleb-gateway.hyperbyte.cloud/"
     ca = lambda name, file: secret(name, "a") | {"data": secret(name, "a")["data"] | {"ca.crt": base64.b64encode((DATA / file).read_bytes()).decode()}}

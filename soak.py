@@ -98,7 +98,8 @@ def main():
             for b in (steady, shaky, new):
                 b.seen.clear()
             passed = time.time() - start
-            if early is None and passed >= minutes * 10:
+            # Until then it is still warming up.
+            if early is None and passed >= minutes * 30:
                 early = memory()
             if i % 6 == 0:
                 print(f"{passed:.0f}s: {next(count)} requests, {len(bad)} bad, {memory()} kB", flush=True)

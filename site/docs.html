@@ -29,6 +29,8 @@
 <a href="#http-2-grpc">HTTP/2, gRPC</a>
 <a href="#routes">Routes</a>
 <a href="#changes">Changes</a>
+<a href="#access">Access</a>
+<a href="#client-address">Client address</a>
 <a href="#retries">Retries</a>
 <p>Operate</p>
 <a href="#reload-and-stop">Reload and stop</a>
@@ -101,6 +103,8 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-name</code></td><td>Who the pods have to be</td><td><code>service.namespace.svc</code></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-secret</code></td><td>A TLS secret whose <code>ca.crt</code> has the authority to trust, as cert-manager makes them</td><td>the usual ones</td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-http2</code></td><td>Whether to speak HTTP/2 to the pods, as gRPC needs</td><td><code>"false"</code></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/allow</code>, <code>pleb-gateway.hyperbyte.cloud/deny</code></td><td>Addresses and networks that may or may not come in, with commas in between. Others get a 403. If the list has a mistake, nobody gets in</td><td>everybody</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/body-bytes</code></td><td>The largest request body. Larger ones get a 413</td><td>any</td></tr>
 </tbody></table></div>
 <p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
@@ -109,6 +113,8 @@ spec:
 <tr><td><code>service.type</code>, <code>service.annotations</code></td><td>How traffic gets in</td><td><code>LoadBalancer</code></td></tr>
 <tr><td><code>service.externalTrafficPolicy</code></td><td><code>Local</code> keeps the addresses of clients. <code>Cluster</code> takes traffic on every node</td><td><code>Local</code></td></tr>
 <tr><td><code>publishAddresses</code></td><td>What to put into the status of Ingresses, if not the addresses of the service</td><td></td></tr>
+<tr><td><code>proxies</code></td><td>Load balancers and CDNs in front, such as <code>{10.0.0.0/8}</code>. See <a class="link" href="#client-address">the client's address</a></td><td></td></tr>
+<tr><td><code>proxyProtocol</code></td><td>Whether these speak the PROXY protocol</td><td><code>false</code></td></tr>
 <tr><td><code>defaultCertificate</code></td><td><code>namespace/name</code> of a TLS secret, for hosts without a certificate of their own</td><td></td></tr>
 <tr><td><code>accessLog</code></td><td>One line of JSON for each request</td><td><code>false</code></td></tr>
 <tr><td><code>externalNames</code></td><td>Whether services of type ExternalName may be used</td><td><code>false</code></td></tr>
@@ -208,6 +214,25 @@ redirect = { host = "docs.example.com", status = 301 }</code></pre></div>
 <li><code>request_headers</code> and <code>response_headers</code> take <code>set</code>, <code>add</code> and <code>remove</code>. They don't apply to answers that the gateway gives by itself.</li>
 <li>The gateway writes some headers itself, such as <code>Host</code>, <code>Content-Length</code> and <code>X-Forwarded-For</code>. Rules can't change those.</li>
 </ul>
+<h2 id="access">Who may come in</h2>
+<div class="panel"><pre><code class="toml">[[routes.rules]]
+matches = [{ path = "/admin" }]
+allow = ["192.0.2.0/24", "2001:db8::/32"]
+backends = [{ service = "api" }]
+
+[[routes.rules]]
+matches = [{ path = "/upload" }]
+body_bytes = 10000000
+backends = [{ service = "api" }]</code></pre></div>
+<p><code>allow</code> lists the addresses and networks that may use a rule, and <code>deny</code> those that may not. <code>deny</code> wins. Others get a 403.</p>
+<p><code>body_bytes</code> is the largest request body, and larger ones get a 413. There is no limit unless you set one. Bodies are passed on as they come and never held in memory.</p>
+<h2 id="client-address">The address of the client</h2>
+<p>Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:</p>
+<div class="panel"><pre><code class="toml">[clients]
+proxies = ["10.0.0.0/8", "2001:db8::/32"]</code></pre></div>
+<p>The client is then the last address in <code>X-Forwarded-For</code> that is none of these. What clients write there themselves makes no difference. The log, <code>allow</code> and <code>deny</code> go by that address, and backends get it in <code>X-Forwarded-For</code> and <code>X-Real-IP</code>. <code>X-Forwarded-Proto</code> counts as well, so that a client who has HTTPS with the CDN isn't sent there again.</p>
+<p><strong>List only proxies that you trust, and that add the client to <code>X-Forwarded-For</code> themselves.</strong> Whoever connects from one of these addresses can claim to be anybody. Whatever else a client says about itself in these headers or in <code>Forwarded</code> is dropped.</p>
+<p>Load balancers for TCP can use the PROXY protocol, version 1 or 2, instead. Set <code>proxy_protocol = true</code> on the listener, next to <code>proxies</code>. Every connection then has to start with it, and to come from one of them. The two work together: the load balancer names the CDN, and the CDN names the client.</p>
 <h2 id="retries">Retries and time limits</h2>
 <div class="panel"><pre><code class="toml">[[routes.rules]]
 backends = [{ service = "api" }]
@@ -327,7 +352,6 @@ access = "json"           # or "off"</code></pre></div>
 <li><strong>The cryptography has had no independent review.</strong> It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.</li>
 <li>There is no authentication and no rate limiting yet.</li>
 <li>HTTP/2 has no server push and no <code>Upgrade: h2c</code>, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.</li>
-<li><code>X-Forwarded-For</code> always holds the address that the connection came from. What a client or a CDN in front says there is dropped.</li>
 <li>A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.</li>
 <li>Each thread keeps about 1 MB of memory for reuse.</li>
 </ul>

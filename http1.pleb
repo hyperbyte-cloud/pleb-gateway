@@ -91,6 +91,7 @@ struct Words {
     connection_keep:   list<byte>,
     # Around a client's address, for the backend.
     client:     list<byte>,
+    behind:     list<byte>,
     over_http:  list<byte>,
     over_https: list<byte>,
 }
@@ -127,7 +128,15 @@ func words() Words {
             ("transfer-encoding", coding), ("expect", expect), ("x-forwarded-for", forwarded),
             ("x-forwarded-proto", forwarded), ("x-forwarded-host", forwarded), ("te", dropped),
             ("trailer", dropped), ("upgrade", upgrade), ("keep-alive", dropped),
-            ("proxy-connection", dropped)] {
+            ("proxy-connection", dropped), ("x-real-ip", forwarded), ("forwarded", forwarded),
+            # Programs that get headers as variables can't tell these from the real ones.
+            ("x_forwarded_for", forwarded), ("x_forwarded-for", forwarded), ("x-forwarded_for",
+            forwarded),
+            ("x_forwarded_proto", forwarded), ("x_forwarded-proto", forwarded),
+            ("x-forwarded_proto", forwarded),
+            ("x_forwarded_host", forwarded), ("x_forwarded-host", forwarded), ("x-forwarded_host",
+            forwarded),
+            ("x_real_ip", forwarded), ("x_real-ip", forwarded), ("x-real_ip", forwarded)] {
         name := item.0.bytes()
         names[name.len()].push((name, item.1))
     }
@@ -141,7 +150,8 @@ func words() Words {
             transfer_encoding: ("Transfer-Encoding: chunked" + crlf()).bytes(),
             connection_close: ("Connection: close" + crlf() + crlf()).bytes(),
             connection_keep: ("Connection: keep-alive" + crlf() + crlf()).bytes(),
-            client: "X-Forwarded-For: ".bytes(),
+            client: "X-Real-IP: ".bytes(),
+            behind: (crlf() + "X-Forwarded-For: ").bytes(),
             over_http: (crlf() + "X-Forwarded-Proto: http" + crlf() + "X-Forwarded-Host: ").bytes(),
             over_https: (crlf() + "X-Forwarded-Proto: https" + crlf() +
             "X-Forwarded-Host: ").bytes()}
@@ -482,6 +492,8 @@ func request_head(
 func about_client(ip: &list<byte>, tls: bool, w: &Words) list<byte> {
     out: list<byte>
     append_all(&mut out, &w.client)
+    append_all(&mut out, ip)
+    append_all(&mut out, &w.behind)
     append_all(&mut out, ip)
     if tls { append_all(&mut out, &w.over_https) } else { append_all(&mut out, &w.over_http) }
     return out

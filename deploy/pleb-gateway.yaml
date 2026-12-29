@@ -13,7 +13,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   maxUnavailable: 1
   selector:
@@ -29,7 +29,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -38,7 +38,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 rules:
 - apiGroups: [networking.k8s.io]
   resources: [ingresses, ingressclasses]
@@ -60,7 +60,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pleb-gateway}
 subjects:
 - {kind: ServiceAccount, name: pleb-gateway, namespace: pleb-gateway}
@@ -73,7 +73,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   type: LoadBalancer
   externalTrafficPolicy: Local
@@ -97,7 +97,7 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   replicas: 2
   strategy:
@@ -111,7 +111,7 @@ spec:
       labels:
         app.kubernetes.io/name: pleb-gateway
         app.kubernetes.io/instance: pleb-gateway
-        app.kubernetes.io/version: "0.4.1"
+        app.kubernetes.io/version: "0.5.0"
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9900"
@@ -136,7 +136,7 @@ spec:
             app.kubernetes.io/instance: pleb-gateway
       containers:
       - name: gateway
-        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.4.1"
+        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.5.0"
         imagePullPolicy: IfNotPresent
         args: [serve, --config, /run/pleb-gateway/gateway.json, --watch]
         ports:
@@ -170,7 +170,7 @@ spec:
         volumeMounts:
         - {name: settings, mountPath: /run/pleb-gateway, readOnly: true}
       - name: kube
-        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.4.1"
+        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.5.0"
         imagePullPolicy: IfNotPresent
         args:
         - kube
@@ -208,6 +208,6 @@ metadata:
   labels:
     app.kubernetes.io/name: pleb-gateway
     app.kubernetes.io/instance: pleb-gateway
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
 spec:
   controller: pleb-gateway.hyperbyte.cloud/ingress

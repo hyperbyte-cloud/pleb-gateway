@@ -78,6 +78,8 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
 | `pleb-gateway.hyperbyte.cloud/backend-http2` | Whether to speak HTTP/2 to the pods, as gRPC needs | `"false"` |
+| `pleb-gateway.hyperbyte.cloud/allow`, `pleb-gateway.hyperbyte.cloud/deny` | Addresses and networks that may or may not come in, with commas in between. Others get a 403. If the list has a mistake, nobody gets in | everybody |
+| `pleb-gateway.hyperbyte.cloud/body-bytes` | The largest request body. Larger ones get a 413 | any |
 
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 
@@ -88,6 +90,8 @@ A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc`
 | `service.type`, `service.annotations` | How traffic gets in | `LoadBalancer` |
 | `service.externalTrafficPolicy` | `Local` keeps the addresses of clients. `Cluster` takes traffic on every node | `Local` |
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
+| `proxies` | Load balancers and CDNs in front, such as `{10.0.0.0/8}`. See [the client's address](#the-address-of-the-client) | |
+| `proxyProtocol` | Whether these speak the PROXY protocol | `false` |
 | `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
 | `accessLog` | One line of JSON for each request | `false` |
 | `externalNames` | Whether services of type ExternalName may be used | `false` |
@@ -189,8 +193,25 @@ A rule can have:
 | `redirect` | `scheme`, `host`, `port`, `path` or `prefix`, and `status` (302). In place of `backends` |
 | `retry` | `attempts` (1), and `on`, a list of statuses (502, 503 and 504). Only for GET, HEAD and OPTIONS without a body, and only before the client has got anything |
 | `timeouts` | `request_ms` for everything and `backend_ms` for each attempt. Off by default |
+| `allow`, `deny` | Lists of addresses and networks that may or may not use this rule. `deny` wins. Others get a 403 |
+| `body_bytes` | The largest request body. Larger ones get a 413. There is no limit by default, as bodies are never held in memory |
 
 The best fit wins: first an exact host, then the longest wildcard, then `*`. Then an exact path, the longest prefix, a method, more headers, more query parameters, and the first in the file.
+
+### The address of the client
+
+Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:
+
+```toml
+[clients]
+proxies = ["10.0.0.0/8", "2001:db8::/32"]
+```
+
+The client is then the last address in `X-Forwarded-For` that is none of these. What clients write there themselves makes no difference. The log, `allow` and `deny` go by that address, and backends get it in `X-Forwarded-For` and `X-Real-IP`. `X-Forwarded-Proto` counts as well, so that a client who has HTTPS with the CDN isn't sent there again.
+
+**List only proxies that you trust, and that add the client to `X-Forwarded-For` themselves.** Whoever connects from one of these addresses can claim to be anybody. Whatever else a client says about itself in these headers or in `Forwarded` is dropped.
+
+Load balancers for TCP can use the PROXY protocol, version 1 or 2, instead. Set `proxy_protocol = true` on the listener, next to `proxies`. Every connection then has to start with it, and to come from one of them. The two work together: the load balancer names the CDN, and the CDN names the client.
 
 ### Everything else
 
@@ -213,7 +234,6 @@ The best fit wins: first an exact host, then the longest wildcard, then `*`. The
 - Certificates must be RSA of 2048 to 4096 bits or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
 - No authentication or rate limits.
 - HTTP/2 has no server push, no WebSockets (browsers use HTTP/1.1 for those) and no `Upgrade: h2c`. Trailers, which gRPC needs, only get through if both sides speak HTTP/2.
-- `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
 - Every connection has a task of its own, which stays on one thread. Each thread has its own listeners and its own connections to the backends.
 - Metrics may be up to a fifth of a second behind, and longer for a connection that is busy with one long request.
@@ -304,6 +324,7 @@ pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names,
 | `kube.pleb`, `ingress.pleb`, `kubeapi.pleb` | Watching a cluster; turning its objects into settings; asking its API |
 | `tlsclient.pleb`, `x509.pleb` | The TLS client, and checking certificates |
 | `wire.pleb` | A connection to a backend, encrypted or not |
+| `nets.pleb` | Addresses and networks, and who the client is behind proxies |
 | `dns.pleb`, `names.pleb` | Looking up names, and keeping endpoints up to date with them |
 | [deploy](deploy) | The Helm chart and the image |
 | `tls13.pleb`, `tlsmsg.pleb` | The TLS 1.3 server, which takes and returns bytes and never touches a socket |

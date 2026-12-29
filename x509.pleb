@@ -15,6 +15,7 @@ import std/time
 
 import ascii
 import keys
+import nets
 
 struct Certificate {
     raw: list<byte>,
@@ -246,39 +247,9 @@ func signed_by(c: &Certificate, signer: &Certificate, t: &Trust) bool {
 
 # The four bytes of an IPv4 address or the sixteen of an IPv6 one, or nothing for a name.
 func address_bytes(host: str) list<byte> {
-    out: list<byte>
-    if net::is_valid_ipv4(host.clone()) {
-        for part in host.split(".") {
-            n, e := strconv::atoi(part)
-            if e != noerr { return [] }
-            out.push(bits::low_byte(n))
-        }
-        return out
-    }
-    if !net::is_valid_ipv6(host.clone()) || ascii::find(host.clone(), ".") >= 0 { return [] }
-    halves := host.split("::")
-    sides: list<list<byte>>
-    for half in halves.clone() {
-        side: list<byte>
-        if half != "" {
-            for group in half.split(":") {
-                n := 0
-                for b in ascii::lower(group).bytes() {
-                    v := bits::byte_to_int(b)
-                    n = n * 16 + (if v < 58 { v.clone() - 48 } else { v.clone() - 87 })
-                }
-                side.push(bits::low_byte(n.clone() / 256))
-                side.push(bits::low_byte(n % 256))
-            }
-        }
-        sides.push(side)
-    }
-    out = sides[0].clone()
-    if sides.len() == 2 {
-        for out.len() + sides[1].len() < 16 { out.push(0x00) }
-        out = out + sides[1].clone()
-    }
-    return out
+    text := host.bytes()
+    out  := nets::address(&text)
+    return if out.len() == 16 && !str::contains(host, ":") { out.slice(12, 16) } else { out }
 }
 
 # Tells whether a certificate is for a host, which is a name or an address.
