@@ -404,7 +404,7 @@ func on_hello(s: &mut Server, msg: list<byte>) (list<byte>, err) {
         public = ours
         shared = both
     } else {
-        ours, e2 := p256::public_key(&s.certs.pairs[at].table, &private)
+        ours, e2 := p256::public_key_with(&s.certs.pairs[at].table, &private)
         if e2 != noerr { return [], e2 }
         both, e3 := p256::shared(&private, &share)
         if e3 != noerr { return fail(s, 47, "unusable P-256 key share") }
@@ -438,7 +438,7 @@ func on_hello(s: &mut Server, msg: list<byte>) (list<byte>, err) {
     digest  := sha256::sum(&content)
     proven: list<byte>
     if s.certs.pairs[at].key.len() > 0 {
-        signature, e10 := p256::sign(&s.certs.pairs[at].table, &s.certs.pairs[at].key, &digest)
+        signature, e10 := p256::sign_with(&s.certs.pairs[at].table, &s.certs.pairs[at].key, &digest)
         if e10 != noerr { return [], e10 }
         proven = tlsmsg::certificate_verify(tlsmsg::ecdsa_p256_sha256(), signature)
     } else {

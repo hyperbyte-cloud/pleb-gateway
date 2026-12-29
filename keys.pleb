@@ -239,7 +239,7 @@ func load(cert_pem: str, key_pem: str, hosts: list<str>, table: p256::Tables) (K
     named, e4 := certificate_key(&chain[0])
     if e4 != noerr { return none, e4 }
     if key.len() > 0 {
-        public, e3 := p256::public_key(&table, &key)
+        public, e3 := p256::public_key_with(&table, &key)
         if e3 != noerr { return none, e3 }
         if !bytes::equal(&public, &named) { return none, foreign() }
     } else if rsa.public.size > 0 {

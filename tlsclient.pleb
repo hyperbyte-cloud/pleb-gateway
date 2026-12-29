@@ -261,7 +261,7 @@ func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, http2: bool, wait
     p_key   := fresh.slice(96, 128)
     x_public, e2 := x25519::public_key(&x_key)
     if e2 != noerr { return e2 }
-    p_public, e3 := p256::public_key(&trusted.table, &p_key)
+    p_public, e3 := p256::public_key_with(&trusted.table, &p_key)
     if e3 != noerr { return e3 }
     first := hello(host.clone(), fresh.slice(0, 32), session.clone(), x_public, p_public, http2)
     seen  := sha256::new()

@@ -44,7 +44,7 @@ def test(group):
 
 
 def build(name):
-    """Builds bin/<name>. --no-cache, because the cache of v1.0.0-rc.1 can break a good program."""
+    """Builds bin/<name>. Without the cache, so that a build depends on nothing else."""
     (DIR / "bin").mkdir(exist_ok=True)
     out = DIR / "bin" / name
     if BUILT:
