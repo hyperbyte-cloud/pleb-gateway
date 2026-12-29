@@ -80,6 +80,12 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/password-secret`, `pleb-gateway.hyperbyte.cloud/password-realm` | A Secret with names and passwords, see [Passwords](#access), and what browsers show when they ask | |
 | `pleb-gateway.hyperbyte.cloud/login-service` | A service that decides who may come in, as `service:port` or `namespace/service:port`, see [Login services](#access) | |
 | `pleb-gateway.hyperbyte.cloud/login-path`, `pleb-gateway.hyperbyte.cloud/login-headers`, `pleb-gateway.hyperbyte.cloud/login-signin` | The path to ask for, the headers of its answer that go on to the pods, and where clients sign in | `/`, none, none |
+| `pleb-gateway.hyperbyte.cloud/request-headers`, `pleb-gateway.hyperbyte.cloud/response-headers` | Headers to set, one `Name: value` on each line. A name without a value is removed | |
+| `pleb-gateway.hyperbyte.cloud/redirect-to`, `pleb-gateway.hyperbyte.cloud/redirect-status` | An address to redirect to, such as `https://new.example.com`. Without a path in it, clients keep theirs | none, 302 |
+| `pleb-gateway.hyperbyte.cloud/split` | Other services that get a share of the requests in percent, such as `web-v2:80=10` | |
+| `pleb-gateway.hyperbyte.cloud/cors-origins`, and `cors-methods`, `cors-headers`, `cors-expose`, `cors-credentials`, `cors-max-age` | Which other sites may use the answers, see [Other sites](#sites) | |
+| `pleb-gateway.hyperbyte.cloud/sticky-cookie`, `pleb-gateway.hyperbyte.cloud/sticky-max-age` | The name of a cookie that keeps a client with one pod, see [One endpoint for each client](#sites) | |
+| `pleb-gateway.hyperbyte.cloud/compress` | Whether to compress text, see [Compression](#sites) | `"false"` |
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 | Value of the chart | Meaning | Default |
 |---|---|---|
@@ -248,6 +254,24 @@ Every request is first shown to that service, with its headers and without its b
 If the service gives no answer, nobody gets in.
 ### Paths that can be read in two ways
 `/x/../admin` and `/%61dmin` are `/admin`, and are treated and passed on as that. Of others, such as `/x/..%2fadmin`, `//admin` or `/admin;x`, it depends on the backend what they are. Where that would make a difference to who may come in, the answer is a 400. Programs that don't tell `/Admin` from `/admin` need a rule for all paths.
+## Other sites, cookies and compression | Sites
+### Other sites (CORS)
+```toml
+cors = { origins = ["https://app.example.com", "https://*.example.org"], credentials = true }
+```
+Pages of these sites may use the answers. Besides `origins`, which can also be `*`, there are `methods`, `headers`, `expose`, `credentials` and `max_age_s` (600). Without `headers` any may come. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.
+### One endpoint for each client
+```toml
+[services.shop]
+endpoints = [{ address = "10.0.0.1:9000" }, { address = "10.0.0.2:9000" }]
+sticky = { cookie = "route", max_age_s = 86400 }
+```
+A cookie brings clients back to the endpoint that they had first. If that is down or gone, they get another. Without `max_age_s` it lasts until the browser is closed. If a rule shares requests out between services, clients stay with one of those too. All gateways with the same endpoints agree, without knowing of each other.
+### Compression
+```toml
+compress = true
+```
+Text such as HTML, JSON, CSS and JavaScript goes out with gzip, if the client takes that, the backend hasn't compressed it, and it isn't very short. It is sent on as it comes, so streams keep streaming. It takes processor time: about 70 ms for a megabyte. Leave it off for pages that show a secret next to something that others can choose, as the size of the answer can then give the secret away (BREACH).
 ## The address of the client | Client address
 Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:
 ```toml

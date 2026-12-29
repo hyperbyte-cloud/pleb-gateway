@@ -5,6 +5,7 @@ are no nodes, so the tests write down endpoints themselves. The release flow tes
 """
 import base64
 import http.server
+import collections
 import json
 import os
 import pathlib
@@ -458,6 +459,40 @@ def logins_and_limits():
     finally:
         g.stop()
     for name in ("pw", "pw-unmarked", "pw-nonsense", "pw-realm", "login", "login-far", "login-none", "login-bad", "rate", "rate-both", "rate-bad"):
+        C.delete("ingress", name)
+
+
+@test
+def everyday_annotations():
+    p = "pleb-gateway.hyperbyte.cloud/"
+    rules = lambda host, svc="one", port=80: [(host, "/", "Prefix", svc, port)]
+    C.apply(service("many", ("", 80)), slice_of("many", PODS[:3]))
+    C.apply(ingress("heads", rules("heads.test"), notes={p + "request-headers": "X-From: gateway\nX-Gone:\n", p + "response-headers": "Strict-Transport-Security: max-age=60\n  X-Two: a: b \n"}),
+            ingress("cors", rules("cors.test"), notes={p + "cors-origins": "https://app.test, https://*.good.test", p + "cors-credentials": "true", p + "cors-max-age": "5", p + "cors-methods": "GET, PUT"}),
+            ingress("stick", rules("stick.test", "many"), notes={p + "sticky-cookie": "stay", p + "sticky-max-age": "60"}),
+            ingress("turn", rules("turn.test"), notes={p + "redirect-to": "https://new.test", p + "redirect-status": "301"}), ingress("turn-path", rules("turn-path.test"), notes={p + "redirect-to": "https://new.test:8443/there"}),
+            ingress("split", rules("split.test"), notes={p + "split": "two:web=50"}), ingress("split-all", rules("all.test"), notes={p + "split": "two:web=100"}),
+            ingress("both", rules("both-ways.test"), notes={p + "split": "two:web=50", p + "sticky-cookie": "stay"}), ingress("packed", rules("packed.test"), notes={p + "compress": "true"}),
+            ingress("wrong", rules("wrong.test"), notes={p + "request-headers": "Host: x", p + "cors-origins": "app.test", p + "sticky-cookie": "a b", p + "redirect-to": "ftp://x", p + "split": "two:web=101", p + "compress": "yes"}))
+    soon(lambda: GW.ask("heads.test")[1].get("X-Two") == "a: b" and GW.ask("wrong.test")[0] == 200 and GW.ask("packed.test")[0] == 200)
+    status, heads, body = GW.ask("heads.test", headers={"X-Gone": "1"})
+    assert heads["Strict-Transport-Security"] == "max-age=60" and "x-from" in str(body).lower() and "x-gone" not in str(body).lower(), (heads, body)
+    assert GW.ask("cors.test", headers={"Origin": "https://a.good.test"})[1]["Access-Control-Allow-Origin"] == "https://a.good.test" and "Access-Control-Allow-Origin" not in GW.ask("cors.test", headers={"Origin": "https://evil.test"})[1]
+    _, heads, body = GW.ask("stick.test")
+    cookie = heads["Set-Cookie"].split(";")[0]
+    assert cookie.startswith("stay=") and {GW.pod("stick.test", headers={"Cookie": cookie}) for _ in range(20)} == {body["pod"]}
+    assert len({GW.pod("stick.test") for _ in range(60)}) == 3
+    assert GW.ask("turn.test", "/a?b")[0] == 301 and GW.ask("turn.test", "/a?b")[1]["Location"] == "https://new.test/a?b" and GW.ask("turn-path.test", "/a")[1]["Location"] == "https://new.test:8443/there"
+    got = collections.Counter(GW.pod("split.test") for _ in range(300))
+    assert set(got) == set(PODS[:2]) and min(got.values()) > 90, got
+    assert {GW.pod("all.test") for _ in range(20)} == {PODS[1]}
+    _, heads, body = GW.ask("both-ways.test")
+    assert {GW.pod("both-ways.test", headers={"Cookie": heads["Set-Cookie"].split(";")[0]}) for _ in range(20)} == {body["pod"]}
+    assert GW.ask("packed.test")[1]["Vary"] == "Accept-Encoding"
+    log = GW.log()
+    for why in ("request-headers: request_headers.set.Host: the gateway writes this header itself", 'cors-origins: origins: "app.test" is no origin', "sticky-cookie: cookie: not a name", "redirect-to: scheme: want http or https", '"two:web=101" is no service', "compress: want true or false"):
+        assert why in log, (why, log[-3000:])
+    for name in ("heads", "cors", "stick", "turn", "turn-path", "split", "split-all", "both", "packed", "wrong"):
         C.delete("ingress", name)
 
 

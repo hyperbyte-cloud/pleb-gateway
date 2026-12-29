@@ -21,7 +21,9 @@ import log
 import metrics
 import nets
 import route
+import share
 import sock
+import squeeze
 import tls13
 import upstream
 import wire
@@ -149,9 +151,11 @@ struct Client {
     said:      int,
     # What came together with the introduction by a proxy.
     early: list<byte>,
-    # Lines from the login service, for the backend and for the client.
-    extra:   list<byte>,
-    cookies: list<byte>,
+    # Lines that this request gets on its way to the backend, and its answer on the way back.
+    extra: list<byte>,
+    tells: list<byte>,
+    # The answer may be compressed.
+    packs: bool,
     # It has sent something.
     heard: bool,
 
@@ -212,7 +216,8 @@ func start_over(c: &mut Client, logged: bool) {
     if c.failed { c.failed = false }
     if c.problem != 0 { c.problem = 0 }
     if c.extra.len() > 0 { c.extra = [] }
-    if c.cookies.len() > 0 { c.cookies = [] }
+    if c.tells.len() > 0 { c.tells = [] }
+    if c.packs { c.packs = false }
     if logged || c.logged {
         c.logged = logged
         c.received = 0
@@ -546,6 +551,7 @@ func say(
     out  := ("HTTP/1.1 " + body.clone() + "Content-Type: text/plain" + nl + "Content-Length: " +
             body.bytes().len().to_str() + nl).bytes()
     http1::append_all(&mut out, &more)
+    if c.tells.len() > 0 { http1::append_all(&mut out, &c.tells) }
     rest := ("Connection: " + (if keep { "keep-alive" } else { "close" }) + nl + nl +
             (if is_head { "" } else { body })).bytes()
     http1::append_all(&mut out, &rest)
@@ -1096,6 +1102,113 @@ func cut(c: &mut Client) {
     if e != noerr { return }
 }
 
+# The same, but compressed on the way. What comes is sent on as soon as it is there.
+func hand_over_packed(
+    c:       &mut Client,
+    backend: &mut wire::Wire,
+    changes: &http1::Changes,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    end:     int,
+    keep:    bool,
+    wait:    int,
+    until:   int,
+    shared:  &Shared
+) (bool, bool) {
+    note_status(c, answer.status.clone())
+    more := changes.clone()
+    line := ("Content-Encoding: gzip" + http1::crlf()).bytes()
+    http1::append_all(&mut more.more, &line)
+    # It is not the same any more, byte for byte.
+    from, to := share::value_of(data, answer, "etag", &shared.words)
+    if from >= 0 {
+        more.drop.push("etag".bytes())
+        tag := data.slice(from.clone(), to)
+        if tag.len() > 0 {
+            if tag[0] != 0x57 { tag = "W/".bytes() + tag }
+        }
+        share::add_line(&mut more.more, "ETag", &tag)
+    }
+    more.drop.push("accept-ranges".bytes())
+    chunked := c.stream.len() == 0
+    out := http1::response_head(answer, data, keep.clone(), if chunked { http1::by_chunks() } else { http1::until_close() }, &more,
+            &shared.words)
+    p    := squeeze::new()
+    left := answer.size.clone()
+    came := data.slice(end, data.len())
+    b_in: list<http1::Chunks>
+    none: list<byte>
+    clean := true
+    for {
+        part: list<byte>
+        over := false
+        if came.len() > 0 {
+            if answer.framing == http1::by_length() {
+                take := if left < came.len() { left.clone() } else { came.len() }
+                if take < came.len() { clean = false }
+                part = came.slice(0, take.clone())
+                left = left - take
+                over = left == 0
+            } else if answer.framing == http1::by_chunks() {
+                if b_in.len() == 0 { b_in.push(http1::chunks_new()) }
+                got, used, last, problem := http1::chunk_feed(&mut b_in[0], &came)
+                if problem != noerr {
+                    c.problem = cut_off
+                    cut(c)
+                    return false, false
+                }
+                if last && used < came.len() { clean = false }
+                part = got
+                over = last
+            } else { part = came.clone() }
+        }
+        if part.len() > 0 || over {
+            piece := squeeze::pack(&mut p, &part, over.clone())
+            if chunked { piece = chunk(&piece) }
+            http1::append_all(&mut out, &piece)
+        }
+        if over && chunked {
+            stop := last_chunk()
+            http1::append_all(&mut out, &stop)
+        }
+        if over && !chunked { c.final = true }
+        if out.len() > 0 {
+            e1 := reply(c, out.clone(), within(wait.clone(), until.clone()))
+            if e1 != noerr {
+                c.problem = cut_off
+                cut(c)
+                return false, false
+            }
+            out = []
+        }
+        if over {
+            if !chunked { said := h2::send_end(&c.stream[0]) }
+            return keep, clean
+        }
+        # This takes a while for a large piece, and others are waiting.
+        if part.len() > 8192 { task::yield_now() }
+        next, got := if chunked { wire::get(backend, within(wait.clone(), until.clone())) } else { hear(c, backend, wait.clone(), until.clone()) }
+        came = next
+        if got == ready { continue }
+        # Only a body without a length may end with the connection.
+        if got != ended || answer.framing != http1::until_close() {
+            c.problem = cut_off
+            cut(c)
+            return false, false
+        }
+        piece := squeeze::pack(&mut p, &none, true)
+        if chunked {
+            piece = chunk(&piece)
+            stop := last_chunk()
+            http1::append_all(&mut piece, &stop)
+        } else { c.final = true }
+        e2 := reply(c, piece, within(wait.clone(), until.clone()))
+        if e2 != noerr { return false, false }
+        if !chunked { said := h2::send_end(&c.stream[0]) }
+        return keep, false
+    }
+}
+
 # Gives a client an answer that has begun to come. Returns whether the client's connection can go on, and whether the
 # backend's can.
 func hand_over(
@@ -1111,6 +1224,10 @@ func hand_over(
     until:   int,
     shared:  &Shared
 ) (bool, bool) {
+    if c.packs && (h.minor == 1 || c.stream.len() > 0) && squeeze::is_worth(answer, data,
+            &shared.words) {
+        return hand_over_packed(c, backend, changes, answer, data, end, keep, wait, until, shared)
+    }
     # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
     chunked := answer.framing >= http1::by_chunks() && h.minor == 1 && c.stream.len() == 0
     if answer.framing >= http1::by_chunks() && !chunked { keep = false }
@@ -1207,8 +1324,9 @@ func forward(
     if answer.status == 101 {
         note_status(c, 101)
         c.opened = time::monotonic_us()
-        first := http1::response_head(&answer, &data, true, http1::no_body(), &rule.response,
-                &shared.words)
+        changes := rule.response.clone()
+        http1::append_all(&mut changes.more, &c.tells)
+        first := http1::response_head(&answer, &data, true, http1::no_body(), &changes, &shared.words)
         e2 := reply(c, first, wait.clone())
         if e2 != noerr { return false, false, 0 }
         book(c, shared, false)
@@ -1219,9 +1337,9 @@ func forward(
     }
     # Whatever came after a request for a WebSocket was meant for that, and must not be taken for a request.
     if h.websocket && c.buf.len() > 0 { keep = false }
-    if c.cookies.len() > 0 {
+    if c.tells.len() > 0 {
         changes := rule.response.clone()
-        http1::append_all(&mut changes.more, &c.cookies)
+        http1::append_all(&mut changes.more, &c.tells)
         a, b := hand_over(c, backend, h, &changes, &answer, &data, end, keep, wait, until, shared)
         return a, b && sent == 0 && answer.keep_alive, 0
     }
@@ -1500,6 +1618,25 @@ func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
         c.buf = c.buf.slice(end.clone(), c.buf.len())
         return refuse(c, 404, h.is_head.clone(), keep.clone(), wait.clone())
     }
+    if v.settings.rules[r].cors.len() > 0 {
+        lines, asks, more := share::lines_for(&v.settings.rules[r].cors[0], &c.buf, &h,
+                &shared.words)
+        c.tells = lines
+        # Browsers ask without a password or cookies, so nobody else can answer that.
+        if asks {
+            said := come_from(c, shared, &v.settings.rules[r], &h, end.clone(), keep.clone(),
+                    wait.clone())
+            if said != let_in { return said == may_go_on }
+            note_endpoint(c, 0, -1)
+            c.buf = c.buf.slice(end.clone(), c.buf.len())
+            return say_nothing(c, more, keep.clone(), wait.clone())
+        }
+    }
+    if v.settings.rules[r].compress {
+        vary := ("Vary: Accept-Encoding" + http1::crlf()).bytes()
+        http1::append_all(&mut c.tells, &vary)
+        c.packs = squeeze::is_welcome(&c.buf, &h, &shared.words)
+    }
     if v.settings.rules[r].guarded {
         said := admit(c, shared, v, &v.settings.rules[r], &h, end.clone(), keep.clone())
         if said != let_in { return said == may_go_on }
@@ -1572,6 +1709,20 @@ func follow(
         head = http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &rule.request, &c.about,
                 &shared.words)
     }
+    # Which endpoint the client had before, for each service that remembers.
+    s := -1
+    before: list<byte>
+    for t in rule.targets.clone() {
+        if v.settings.services[t.service.clone()].sticky.len() == 0 { continue }
+        mark := share::cookie_of(&c.buf, h,
+                &v.settings.services[t.service.clone()].sticky[0].cookie, &shared.words)
+        if mark.len() == 0 || t.weight == 0 { continue }
+        if place_of(&v.settings.services[t.service.clone()].endpoints, &mark) >= 0 {
+            s = t.service
+            before = mark
+            break
+        }
+    }
     # The start of a long body can go out from where it is.
     from := if h.framing == http1::by_length() { end.clone() } else { 0 }
     if from == 0 { c.buf = if end == c.buf.len() { [] } else { c.buf.slice(end.clone(), c.buf.len()) } }
@@ -1580,7 +1731,13 @@ func follow(
         c.problem = no_backends
         return refuse(c, 500, h.is_head.clone(), keep, wait)
     }
-    s := rule.targets[0].service.clone()
+    if s >= 0 {
+        return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule,
+                &v.settings.services[s].endpoints,
+                &v.pools[s], &v.settings.services[s].tls, &v.settings.services[s].sticky, &before,
+                &v.numbers.endpoint_slots[s], h, head, from, keep)
+    }
+    s = rule.targets[0].service.clone()
     if rule.targets.len() > 1 {
         picks := route::order(&rule.weights, roll(c))
         if picks.len() == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
@@ -1588,8 +1745,42 @@ func follow(
     } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
     return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule,
             &v.settings.services[s].endpoints,
-            &v.pools[s], &v.settings.services[s].tls,
+            &v.pools[s], &v.settings.services[s].tls, &v.settings.services[s].sticky, &before,
             &v.numbers.endpoint_slots[s], h, head, from, keep)
+}
+
+# Finds the endpoint that a cookie names, or returns -1.
+func place_of(endpoints: &list<config::Endpoint>, mark: &list<byte>) int {
+    for i := 0; i < endpoints.len(); i = i + 1 {
+        if endpoints[i.clone()].weight == 0 { continue }
+        name := share::mark_of(config::written(endpoints[i.clone()].host.clone(),
+                endpoints[i.clone()].port.clone()))
+        if name.len() == mark.len() && share::starts_with(mark, &name) { return i }
+    }
+    return -1
+}
+
+# Puts one before the others, if it is there at all.
+func first_of(order: list<int>, first: int) list<int> {
+    if first < 0 || !order.contains(first.clone()) { return order }
+    out: list<int> = [first.clone()]
+    for e in order {
+        if e != first { out.push(e) }
+    }
+    return out
+}
+
+# Tells the client to come back to this endpoint.
+func stick(c: &mut Client, s: &share::Sticky, e: &config::Endpoint) {
+    line := "Set-Cookie: ".bytes()
+    http1::append_all(&mut line, &s.cookie)
+    line.push(0x3d)
+    mark := share::mark_of(config::written(e.host.clone(), e.port.clone()))
+    http1::append_all(&mut line, &mark)
+    http1::append_all(&mut line, &s.rest)
+    end := ((if is_secure(c) { "; Secure" } else { "" }) + http1::crlf()).bytes()
+    http1::append_all(&mut line, &end)
+    http1::append_all(&mut c.tells, &line)
 }
 
 # Passes a request on to one of these endpoints, and to others if need be and the rule allows it. Returns whether
@@ -1604,14 +1795,18 @@ func deliver(
     endpoints: &list<config::Endpoint>,
     pools:     &list<upstream::Pool>,
     backing:   &list<wire::Backing>,
+    sticky:    &list<share::Sticky>,
+    before:    &list<byte>,
     slots:     &list<int>,
     h:         &http1::Head,
     head:      list<byte>,
     from:      int,
     keep:      bool
 ) bool {
-    wait := if patient { waits.tunnel.clone() } else { waits.progress.clone() }
-    now  := c.start / 1000
+    known := if before.len() > 0 { place_of(endpoints, before) } else { -1 }
+    tells := c.tells.clone()
+    wait  := if patient { waits.tunnel.clone() } else { waits.progress.clone() }
+    now   := c.start / 1000
     # Connections that are kept may close just as we send on them.
     sure    := h.repeatable && h.framing == http1::no_body()
     used    := true
@@ -1643,7 +1838,7 @@ func deliver(
         } else {
             order := upstream::order(endpoints, pools, roll(c))
             if order.len() == 0 { return nowhere(c, h.is_head.clone(), keep.clone(), wait.clone()) }
-            for e in upstream::untried_first(order, &tried) {
+            for e in upstream::untried_first(first_of(order, known.clone()), &tried) {
                 conn, ok, was := upstream::connect(&pools[e], &endpoints[e], backing, &shared.fixed,
                         limit.clone(),
                         used.clone(),
@@ -1668,6 +1863,11 @@ func deliver(
             return refuse(c, status, h.is_head.clone(), keep.clone(), wait.clone())
         }
         note_endpoint(c, service.clone(), which.clone())
+        if sticky.len() > 0 && which != known {
+            # Of several attempts the last one counts.
+            c.tells = tells.clone()
+            stick(c, &sticky[0], &endpoints[which.clone()])
+        }
         more, clean, again := forward(c, h, head.clone(), from.clone(), &mut backend, old.clone(),
                 wait.clone(), until.clone(), waits.tunnel.clone(), rule, retries > 0 &&
                 !is_past(total.clone()), shared)
@@ -1783,6 +1983,43 @@ func turn_away(
     return if say(c, status, more, h.is_head.clone(), keep, wait) { may_go_on } else { has_ended }
 }
 
+# Answers that all is well, and no more.
+func say_nothing(c: &mut Client, more: list<byte>, keep: bool, wait: int) bool {
+    note_status(c, 204)
+    out := ("HTTP/1.1 204 No Content" + http1::crlf()).bytes()
+    http1::append_all(&mut out, &c.tells)
+    http1::append_all(&mut out, &more)
+    rest := ("Connection: " + (if keep { "keep-alive" } else { "close" }) + http1::crlf() + http1::crlf()).bytes()
+    http1::append_all(&mut out, &rest)
+    if c.stream.len() > 0 { c.final = true }
+    problem := reply(c, out, wait)
+    if problem != noerr { return false }
+    if !keep { c.unread = true }
+    return keep
+}
+
+# Sees whether a client may ask this often, and from where it does, and answers it if not.
+func come_from(
+    c:      &mut Client,
+    shared: &Shared,
+    rule:   &config::Rule,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool,
+    wait:   int
+) int {
+    none: list<byte>
+    if rule.rate.len() > 0 {
+        left := gate::count(&shared.gate, &rule.rate[0], &c.ip, c.start.clone())
+        if left > 0 {
+            later := ("Retry-After: " + left.to_str() + http1::crlf()).bytes()
+            return turn_away(c, h, 429, later, too_often, end, keep, wait)
+        }
+    }
+    if !lets_in(rule, &c.ip) { return turn_away(c, h, 403, none, not_allowed, end, keep, wait) }
+    return let_in
+}
+
 # Sees whether a request may come in, and answers it if not.
 func admit(
     c:      &mut Client,
@@ -1795,14 +2032,8 @@ func admit(
 ) int {
     wait := v.settings.waits.progress.clone()
     none: list<byte>
-    if rule.rate.len() > 0 {
-        left := gate::count(&shared.gate, &rule.rate[0], &c.ip, c.start.clone())
-        if left > 0 {
-            later := ("Retry-After: " + left.to_str() + http1::crlf()).bytes()
-            return turn_away(c, h, 429, later, too_often, end, keep, wait)
-        }
-    }
-    if !lets_in(rule, &c.ip) { return turn_away(c, h, 403, none, not_allowed, end, keep, wait) }
+    said := come_from(c, shared, rule, h, end.clone(), keep.clone(), wait.clone())
+    if said != let_in { return said }
     if rule.password.len() > 0 {
         said := gate::knows(&shared.gate, &rule.password[0], &c.buf, h, &shared.words)
         if said == gate::too_busy() { return turn_away(c, h, 503, none, too_many, end, keep, wait) }
@@ -1934,7 +2165,7 @@ func hear_login(
         c.buf = c.buf.slice(end, c.buf.len())
         shown := answer.clone()
         if h.is_head { shown.framing = http1::no_body() }
-        same := http1::no_changes()
+        same := http1::Changes{drop: [], more: c.tells.clone()}
         more, clean := hand_over(c, conn, h, &same, &shown, data, stop, keep, wait, 0, shared)
         e1 := wire::close(conn)
         if e1 != noerr { return has_ended }
@@ -1952,7 +2183,7 @@ func hear_login(
     }
     if good {
         c.extra = extra
-        c.cookies = cookies
+        http1::append_all(&mut c.tells, &cookies)
         return let_in
     }
     lines := "Location: ".bytes()
@@ -1982,7 +2213,8 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (li
     c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
             link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0,
             ip: host.clone(),
-            peer: host, peer_bits: [], renamed: false, said: 0, early: [], extra: [], cookies: [],
+            peer: host, peer_bits: [], renamed: false, said: 0, early: [], extra: [], tells: [],
+            packs: false,
             heard: false,
             unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
             start: 0, status: 0, rule: -1, service: -1, endpoint: -1,

@@ -139,6 +139,16 @@ struct Guard {
     closed:   bool,
 }
 
+# What else the annotations of an Ingress ask for. A mistake in one of them only leaves that out.
+struct Extras {
+    # Settings for its rules and for its services.
+    settings: list<(str, json)>,
+    sticky:   list<json>,
+    redirect: list<json>,
+    # Other services with their percentages.
+    shares: list<(Backend, int)>,
+}
+
 func nobody() Ingress {
     return Ingress{space: "", name: "", created: "", class: "", old_class: "", paths: [], rest: [],
             tls: [], notes: map<str, str>{}, addresses: []}
@@ -157,7 +167,11 @@ func notes_known() list<str> {
             "rate-per-minute",
             "rate-burst", "password-secret", "password-realm", "login-service", "login-path",
             "login-headers",
-            "login-signin"]
+            "login-signin", "request-headers", "response-headers", "cors-origins", "cors-methods",
+            "cors-headers",
+            "cors-expose", "cors-credentials", "cors-max-age", "compress", "sticky-cookie",
+            "sticky-max-age",
+            "redirect-to", "redirect-status", "split"]
 }
 
 func prefix() str { return "pleb-gateway.hyperbyte.cloud/" }
@@ -666,6 +680,215 @@ func read_backing(w: &World, i: &Ingress, wishes: &Wishes, who: str, out: &mut B
     return b
 }
 
+# Puts the service that a rule names into the settings, if it isn't there yet, and returns what it is called there.
+func service_for(
+    w:        &World,
+    i:        &Ingress,
+    wishes:   &Wishes,
+    places:   &map<str, list<str>>,
+    services: &mut map<str, json>,
+    backing:  &Backing,
+    closed:   bool,
+    sticky:   &list<json>,
+    who:      str,
+    b:        &Backend,
+    out:      &mut Built
+) str {
+    place   := i.space.clone() + "/" + b.service.clone()
+    port    := ""
+    known   := false
+    number  := b.number.clone()
+    s       := w.services.get(place.clone())
+    service := Service{ports: [], modern: [], outside: "", addresses: []}
+    if s.is_some { service = s.value }
+    if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.outside != "" && !wishes.outside {
+        out.problems.push(who.clone() + ": service " + place.clone() +
+                " is of type ExternalName, which is not allowed here")
+    } else {
+        for x in service.ports.clone() {
+            if (b.port != "" && x.0 == b.port) || (b.port == "" &&
+                    x.1 == b.number) {
+                port = x.0
+                number = x.1
+                known = true
+            }
+        }
+        if service.outside != "" && number > 0 { known = true }
+        if !known { out.problems.push(who.clone() + ": service " + place.clone() + " has no port " + (if b.port != "" { b.port.clone() } else { b.number.to_str() })) }
+    }
+    # What has no service keeps its place, and answers 503.
+    title := place.clone() + ":" + (if b.port != "" { b.port.clone() } else { b.number.to_str() })
+    # Who the backends have to be.
+    name := if service.outside != "" { "" } else { b.service.clone() + "." + i.space.clone() + ".svc" }
+    if backing.name != "" { name = backing.name.clone() }
+    if backing.on { title = title + " as " + name.clone() + " by " + backing.ca.clone() }
+    if backing.broken || closed { title = title + " not as asked" }
+    # An annotation goes before what the service says.
+    two  := false
+    said := note(i, "backend-http2")
+    if said != "" && said != "true" && said != "false" { out.problems.push(who.clone() + ": annotation " + prefix() + "backend-http2: want true or false") }
+    for m in service.modern.clone() {
+        if m == number { two = true }
+    }
+    if said == "true" { two = true }
+    if said == "false" { two = false }
+    if two { title = title + " over HTTP/2" }
+    if sticky.len() > 0 { title = title + " for " + i.name.clone() }
+    if !services.get(title.clone()).is_some {
+        list: list<json>
+        seen  := map<str, bool>{}
+        there := places.get(place + " " + port)
+        pods: list<str>
+        if there.is_some { pods = there.value }
+        if known && service.outside != "" {
+            pods = []
+            if config::is_name(service.outside.clone()) { pods.push(service.outside.clone() + ":" + number.to_str()) }
+        }
+        if !known || backing.broken || closed || (service.outside != "" && !wishes.outside) { pods = [] }
+        for a in sort::strs(pods) {
+            if seen.get(a.clone()).is_some { continue }
+            seen.put(a.clone(), true)
+            list.push(object([("address", json.jstr(a))]))
+        }
+        entry: list<(str, json)> = [("endpoints", json.jarr(list))]
+        if backing.on && !backing.broken {
+            tls: list<(str, json)>
+            if name != "" { tls.push(("name", json.jstr(name))) }
+            if backing.ca != "" { tls.push(("ca", json.jstr(backing.ca.clone()))) }
+            entry.push(("tls", object(tls)))
+        }
+        if two { entry.push(("http2", json.jbool(true))) }
+        for x in sticky.clone() { entry.push(("sticky", x)) }
+        services.put(title.clone(), object(entry))
+    }
+    return title
+}
+
+func grumble(out: &mut Built, who: &str, name: str, why: str) {
+    out.problems.push(who.clone() + ": annotation " + prefix() + name + ": " + why)
+}
+
+# Reads a list with commas in between.
+func listed(text: str) list<str> {
+    out: list<str>
+    for part in text.split(",") {
+        if str::trim(part.clone()) != "" { out.push(str::trim(part)) }
+    }
+    return out
+}
+
+# Reads lines like "Name: value". A name without a value is one to remove.
+func read_lines(text: str) json {
+    set := map<str, json>{}
+    gone: list<str>
+    for raw in str::split_lines(text) {
+        line := str::trim(raw)
+        if line == "" { continue }
+        at    := ascii::find(line.clone(), ":")
+        name  := if at < 0 { line.clone() } else { str::trim(line.slice(0, at.clone())) }
+        value := if at < 0 { "" } else { str::trim(line.slice(at + 1, line.len())) }
+        if value == "" { gone.push(name) } else { set.put(name, json.jstr(value)) }
+    }
+    return object([("set", json.jobj(set)), ("remove", words(gone))])
+}
+
+# Reads a service with a port and a percentage, such as web-v2:80=10.
+func read_share(text: str) (Backend, int) {
+    none  := Backend{service: "", port: "", number: 0}
+    equal := ascii::find_last(text.clone(), "=")
+    colon := ascii::find_last(text.clone(), ":")
+    if colon < 1 || equal < colon { return none, -1 }
+    percent, e1 := strconv::atoi(str::trim(text.slice(equal + 1, text.len())))
+    if e1 != noerr { return none, -1 }
+    port := str::trim(text.slice(colon + 1, equal))
+    if percent < 0 || percent > 100 || port == "" { return none, -1 }
+    number, e2 := strconv::atoi(port.clone())
+    if e2 != noerr { number = 0 }
+    return Backend{service: str::trim(text.slice(0, colon)), port: if number > 0 { "" } else { port }, number: number}, percent
+}
+
+func read_extras(i: &Ingress, who: str, out: &mut Built) Extras {
+    x := Extras{settings: [], sticky: [], redirect: [], shares: []}
+    for item in [("request-headers", "request_headers"), ("response-headers", "response_headers")] {
+        text := note(i, item.0.clone())
+        if str::trim(text.clone()) == "" { continue }
+        lines := read_lines(text)
+        got, e := config::read_changes(object([(item.1.clone(), lines.clone())]), item.1.clone(),
+                "")
+        if e != noerr { grumble(out, &who, item.0, str::trim_prefix(e.to_str(), "config: ")) } else { x.settings.push((item.1, lines)) }
+    }
+    if note(i, "cors-origins") != "" {
+        cors: list<(str, json)>
+        for item in [("cors-origins", "origins"), ("cors-methods", "methods"), ("cors-headers",
+                "headers"), ("cors-expose", "expose")] {
+            all := listed(note(i, item.0))
+            if all.len() > 0 { cors.push((item.1, words(all))) }
+        }
+        trusted := note(i, "cors-credentials")
+        if trusted == "true" { cors.push(("credentials", json.jbool(true))) } else if trusted != "" && trusted != "false" { grumble(out, &who, "cors-credentials", "want true or false") }
+        age := note_number(i, "cors-max-age", 0, 86400, who.clone(), &mut out.problems)
+        if age >= 0 { cors.push(("max_age_s", json::from_int(age))) }
+        settings := object(cors)
+        got, e := config::read_cors(object([("cors", settings.clone())]), "")
+        if e != noerr { grumble(out, &who, "cors-origins", str::trim_prefix(e.to_str(), "config: cors.")) } else { x.settings.push(("cors", settings)) }
+    }
+    packed := note(i, "compress")
+    if packed == "true" { x.settings.push(("compress", json.jbool(true))) } else if packed != "" && packed != "false" { grumble(out, &who, "compress", "want true or false") }
+    if note(i, "sticky-cookie") != "" {
+        settings: list<(str, json)> = [("cookie", json.jstr(note(i, "sticky-cookie")))]
+        age := note_number(i, "sticky-max-age", 1, 31536000, who.clone(), &mut out.problems)
+        if age > 0 { settings.push(("max_age_s", json::from_int(age))) }
+        sticky := object(settings)
+        got, e := config::read_sticky(object([("sticky", sticky.clone())]), "")
+        if e != noerr { grumble(out, &who, "sticky-cookie", str::trim_prefix(e.to_str(), "config: sticky.")) } else { x.sticky.push(sticky) }
+    }
+    where := note(i, "redirect-to")
+    if where != "" {
+        settings: list<(str, json)>
+        rest := where.clone()
+        at   := str::index_of(where.clone(), "://")
+        if at > 0 {
+            settings.push(("scheme", json.jstr(ascii::lower(where.slice(0, at.clone())))))
+            rest = where.slice(at + 3, where.len())
+        }
+        slash := ascii::find(rest.clone(), "/")
+        path  := if slash < 0 { "" } else { rest.slice(slash.clone(), rest.len()) }
+        host  := if slash < 0 { rest.clone() } else { rest.slice(0, slash.clone()) }
+        colon := ascii::find_last(host.clone(), ":")
+        if colon > 0 {
+            port, e1 := strconv::atoi(host.slice(colon + 1, host.len()))
+            if e1 == noerr {
+                settings.push(("port", json::from_int(port)))
+                host = host.slice(0, colon)
+            }
+        }
+        if host != "" { settings.push(("host", json.jstr(host))) }
+        if path != "" { settings.push(("path", json.jstr(path))) }
+        status := note_number(i, "redirect-status", 301, 308, who.clone(), &mut out.problems)
+        settings.push(("status", json::from_int(if status > 0 { status } else { 302 })))
+        turn := object(settings)
+        got, e := config::read_redirect(object([("redirect", turn.clone())]), "")
+        if e != noerr { grumble(out, &who, "redirect-to", str::trim_prefix(e.to_str(), "config: redirect.")) } else { x.redirect.push(turn) }
+    }
+    total := 0
+    for text in listed(note(i, "split")) {
+        b, percent := read_share(text.clone())
+        if percent < 0 {
+            grumble(out, &who, "split", "\"" + text +
+                    "\" is no service with a port and a percentage, such as web-v2:80=10")
+            x.shares = []
+            return x
+        }
+        total = total + percent.clone()
+        x.shares.push((b, percent))
+    }
+    if total > 100 {
+        grumble(out, &who, "split", "more than 100 percent")
+        x.shares = []
+    }
+    return x
+}
+
 # Builds the settings for what is in the cluster. checked remembers which certificates are good.
 func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err) {
     out   := Built{settings: "", files: [], problems: [], ours: ours(w, wishes.controller.clone())}
@@ -707,6 +930,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         all := i.paths.clone()
         for b in i.rest.clone() { all.push(Path{host: "", path: "", exact: false, backend: b}) }
         backing := read_backing(w, &i, wishes, who.clone(), &mut out)
+        extras  := read_extras(&i, who.clone(), &mut out)
         # One route for each host, with the rules in the order of the Ingress.
         hosts: list<str>
         rules := map<str, list<json>>{}
@@ -717,76 +941,29 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
                 out.problems.push(who.clone() + ": path " + p.path + ": " + why)
                 continue
             }
-            place   := i.space.clone() + "/" + p.backend.service.clone()
-            port    := ""
-            known   := false
-            number  := p.backend.number.clone()
-            s       := w.services.get(place.clone())
-            service := Service{ports: [], modern: [], outside: "", addresses: []}
-            if s.is_some { service = s.value }
-            if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.outside != "" && !wishes.outside {
-                out.problems.push(who.clone() + ": service " + place.clone() +
-                        " is of type ExternalName, which is not allowed here")
-            } else {
-                for x in service.ports.clone() {
-                    if (p.backend.port != "" && x.0 == p.backend.port) || (p.backend.port == "" &&
-                            x.1 == p.backend.number) {
-                        port = x.0
-                        number = x.1
-                        known = true
-                    }
+            title := service_for(w, &i, wishes, &places, &mut services, &backing, closed.clone(),
+                    &extras.sticky, who.clone(),
+                    &p.backend, &mut out)
+            shares: list<json>
+            if extras.shares.len() > 0 {
+                left := 100
+                for x in extras.shares.clone() {
+                    left = left - x.1
+                    other := service_for(w, &i, wishes, &places, &mut services, &backing,
+                            closed.clone(), &extras.sticky,
+                            who.clone(), &x.0, &mut out)
+                    shares.push(object([("service", json.jstr(other)), ("weight",
+                            json::from_int(x.1))]))
                 }
-                if service.outside != "" && number > 0 { known = true }
-                if !known { out.problems.push(who.clone() + ": service " + place.clone() + " has no port " + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })) }
-            }
-            # What has no service keeps its place, and answers 503.
-            title := place.clone() + ":" + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })
-            # Who the backends have to be.
-            name := if service.outside != "" { "" } else { p.backend.service.clone() + "." + i.space.clone() + ".svc" }
-            if backing.name != "" { name = backing.name.clone() }
-            if backing.on { title = title + " as " + name.clone() + " by " + backing.ca.clone() }
-            if backing.broken || closed { title = title + " not as asked" }
-            # An annotation goes before what the service says.
-            two  := false
-            said := note(&i, "backend-http2")
-            if said != "" && said != "true" && said != "false" { out.problems.push(who.clone() + ": annotation " + prefix() + "backend-http2: want true or false") }
-            for m in service.modern.clone() {
-                if m == number { two = true }
-            }
-            if said == "true" { two = true }
-            if said == "false" { two = false }
-            if two { title = title + " over HTTP/2" }
-            if !services.get(title.clone()).is_some {
-                list: list<json>
-                seen  := map<str, bool>{}
-                there := places.get(place + " " + port)
-                pods: list<str>
-                if there.is_some { pods = there.value }
-                if known && service.outside != "" {
-                    pods = []
-                    if config::is_name(service.outside.clone()) { pods.push(service.outside.clone() + ":" + number.to_str()) }
-                }
-                if !known || backing.broken || closed || (service.outside != "" && !wishes.outside) { pods = [] }
-                for a in sort::strs(pods) {
-                    if seen.get(a.clone()).is_some { continue }
-                    seen.put(a.clone(), true)
-                    list.push(object([("address", json.jstr(a))]))
-                }
-                entry: list<(str, json)> = [("endpoints", json.jarr(list))]
-                if backing.on && !backing.broken {
-                    tls: list<(str, json)>
-                    if name != "" { tls.push(("name", json.jstr(name))) }
-                    if backing.ca != "" { tls.push(("ca", json.jstr(backing.ca.clone()))) }
-                    entry.push(("tls", object(tls)))
-                }
-                if two { entry.push(("http2", json.jbool(true))) }
-                services.put(title.clone(), object(entry))
-            }
+                shares.push(object([("service", json.jstr(title)), ("weight",
+                        json::from_int(left))]))
+            } else { shares.push(object([("service", json.jstr(title))])) }
             host := if p.host == "" { "*" } else { ascii::lower(p.host.clone()) }
             fits := object([])
             if p.path != "" { fits = object([(if p.exact { "path_exact" } else { "path" }, json.jstr(p.path.clone()))]) }
-            rule: list<(str, json)> = [("matches", json.jarr([fits.clone()])), ("backends",
-                    json.jarr([object([("service", json.jstr(title))])]))]
+            rule: list<(str, json)> = [("matches", json.jarr([fits.clone()]))]
+            if extras.redirect.len() > 0 { rule.push(("redirect", extras.redirect[0].clone())) } else { rule.push(("backends", json.jarr(shares))) }
+            for item in extras.settings.clone() { rule.push(item) }
             if rewrite != "" { rule.push(("rewrite", object([("prefix", json.jstr(rewrite.clone()))]))) }
             if limit > 0 { rule.push(("timeouts", object([("request_ms", json::from_int(limit.clone()))]))) }
             if retries > 0 { rule.push(("retry", object([("attempts", json::from_int(retries.clone()))]))) }

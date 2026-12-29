@@ -1,0 +1,232 @@
+import std/bytes
+import std/math/bits
+
+# Compressing answers with gzip (RFC 1951 and 1952) as they pass by. Every piece can be read by the client as soon as it
+# has it, and no more than a piece is ever held. The codes are the fixed ones, which cost least.
+
+import http1
+import nets
+import share
+
+# How many places the finder of repetitions remembers. A power of two.
+const places = 4096
+
+struct Packer {
+    # Bits that don't fill a byte yet, and how many.
+    bits:  int,
+    n:     int,
+    crc:   int,
+    size:  int,
+    begun: bool,
+    # Where three bytes were seen last, as a count from the start of the body, and 0 for nowhere.
+    seen: list<int>,
+    crcs: list<int>,
+    # Code and length for each letter, and for each length and distance their letter.
+    codes:   list<int>,
+    lengths: list<int>,
+}
+
+func low(v: int) byte { return bits::low_byte(v) }
+
+func turned(code: int, n: int) int {
+    out := 0
+    for i := 0; i < n; i = i + 1 {
+        out = out * 2 + bits::bit_and(code.clone(), 1)
+        code = bits::shr(code, 1)
+    }
+    return out
+}
+
+func new() Packer {
+    crcs: list<int>
+    for i := 0; i < 256; i = i + 1 {
+        v := i.clone()
+        for k := 0; k < 8; k = k + 1 { v = if bits::bit_and(v.clone(), 1) == 1 { bits::bit_xor(bits::shr(v, 1), 3988292384) } else { bits::shr(v, 1) } }
+        crcs.push(v)
+    }
+    codes: list<int>
+    lengths: list<int>
+    for i := 0; i < 288; i = i + 1 {
+        n    := 8
+        code := 0
+        if i < 144 { code = 48 + i } else if i < 256 {
+            code = 400 + i - 144
+            n = 9
+        } else if i < 280 {
+            code = i - 256
+            n = 7
+        } else { code = 192 + i - 280 }
+        codes.push(turned(code, n.clone()))
+        lengths.push(n)
+    }
+    seen: list<int>
+    for i := 0; i < places; i = i + 1 { seen.push(0) }
+    return Packer{bits: 0, n: 0, crc: 4294967295, size: 0, begun: false, seen: seen, crcs: crcs,
+            codes: codes,
+            lengths: lengths}
+}
+
+func put(p: &mut Packer, out: &mut list<byte>, v: int, n: int) {
+    p.bits = bits::bit_or(p.bits.clone(), bits::shl(v, p.n.clone()))
+    p.n = p.n + n
+    for p.n >= 8 {
+        out.push(bits::low_byte(p.bits.clone()))
+        p.bits = bits::shr(p.bits.clone(), 8)
+        p.n = p.n - 8
+    }
+}
+
+func letter(p: &mut Packer, out: &mut list<byte>, i: int) {
+    code := p.codes[i.clone()].clone()
+    n    := p.lengths[i].clone()
+    put(p, out, code, n)
+}
+
+func fill_byte(p: &mut Packer, out: &mut list<byte>) {
+    if p.n > 0 {
+        left := 8 - p.n
+        put(p, out, 0, left)
+    }
+}
+
+# The letter for a length from 3 to 258, and how many bits follow with what.
+func length_letter(size: int) (int, int, int) {
+    if size == 258 { return 285, 0, 0 }
+    v := size - 3
+    if v < 8 { return 257 + v, 0, 0 }
+    extra := 1
+    for bits::shr(v.clone(), extra + 3) > 0 { extra = extra + 1 }
+    return 257 + extra * 4 + bits::shr(v.clone(), extra.clone()), extra.clone(), bits::bit_and(v,
+            bits::shl(1, extra) - 1)
+}
+
+# The same for a distance from 1 to 32768.
+func distance_letter(distance: int) (int, int, int) {
+    v := distance - 1
+    if v < 4 { return v, 0, 0 }
+    extra := 1
+    for bits::shr(v.clone(), extra + 2) > 0 { extra = extra + 1 }
+    return extra * 2 + bits::shr(v.clone(), extra.clone()), extra.clone(), bits::bit_and(v,
+            bits::shl(1, extra) - 1)
+}
+
+# Compresses the next piece of a body. last says that nothing follows.
+func pack(p: &mut Packer, data: &list<byte>, last: bool) list<byte> {
+    out: list<byte>
+    if !p.begun {
+        p.begun = true
+        out = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0xff]
+    }
+    if data.len() > 0 || last {
+        crc := p.crc.clone()
+        for b in data.clone() { crc = bits::bit_xor(bits::shr(crc.clone(), 8), p.crcs[bits::bit_and(bits::bit_xor(crc, bits::byte_to_int(b)), 255)].clone()) }
+        p.crc = crc
+        put(p, &mut out, if last { 1 } else { 0 }, 1)
+        put(p, &mut out, 1, 2)
+        size := data.len()
+        i    := 0
+        for i < size {
+            found := 0
+            at    := 0
+            if i + 3 < size {
+                mark := bits::byte_to_int(data[i.clone()].clone()) + 256 *
+                        bits::byte_to_int(data[i + 1].clone()) + 65536 * bits::byte_to_int(data[i +
+                        2].clone())
+                slot := bits::bit_and(bits::shr(mark * 2654435761, 16), places - 1)
+                # Only within this piece, as the ones before are gone.
+                at = p.seen[slot.clone()] - 1 - p.size
+                p.seen[slot] = p.size + i + 1
+                if at >= 0 && i - at <= 32768 {
+                    most := if size - i < 258 { size - i } else { 258 }
+                    for found < most && data[at + found] == data[i + found] { found = found + 1 }
+                }
+            }
+            if found < 4 {
+                letter(p, &mut out, bits::byte_to_int(data[i.clone()].clone()))
+                i = i + 1
+                continue
+            }
+            a, n, more := length_letter(found.clone())
+            letter(p, &mut out, a)
+            put(p, &mut out, more, n)
+            d, m, rest := distance_letter(i - at)
+            put(p, &mut out, turned(d, 5), 5)
+            put(p, &mut out, rest, m)
+            i = i + found
+        }
+        letter(p, &mut out, 256)
+        p.size = p.size + size
+        if !last {
+            # An empty block without compression ends at a byte, so that everything until here can be read.
+            put(p, &mut out, 0, 3)
+            fill_byte(p, &mut out)
+            for v in [0, 0, 255, 255] { out.push(bits::low_byte(v)) }
+        }
+    }
+    if last {
+        fill_byte(p, &mut out)
+        for v in [bits::bit_xor(p.crc.clone(), 4294967295), p.size.clone()] {
+            for shift in [0, 8, 16, 24] { out.push(bits::low_byte(bits::bit_and(bits::shr(v.clone(), shift), 255))) }
+        }
+    }
+    return out
+}
+
+# Whether a client takes gzip.
+func is_welcome(data: &list<byte>, h: &http1::Head, w: &http1::Words) bool {
+    from, to := share::value_of(data, h, "accept-encoding", w)
+    if from < 0 { return false }
+    start := from.clone()
+    for i := from.clone(); i <= to; i = i + 1 {
+        if i < to {
+            if data[i.clone()] != 0x2c { continue }
+        }
+        for start < i && http1::blank(data[start.clone()].clone()) { start = start + 1 }
+        stop := start.clone()
+        for stop < i && data[stop.clone()] != 0x3b && !http1::blank(data[stop.clone()].clone()) { stop = stop + 1 }
+        if nets::is_called(data, start.clone(), stop.clone(), "gzip") || nets::is_called(data,
+                start.clone(), stop.clone(), "*") {
+            # A weight of 0 says no: any digit but that says yes.
+            weighted := false
+            for k := stop.clone(); k < i; k = k + 1 {
+                if data[k.clone()] == 0x3d { weighted = true }
+                if weighted && data[k.clone()] >= 0x31 && data[k.clone()] <= 0x39 { return true }
+            }
+            return !weighted
+        }
+        start = i + 1
+    }
+    return false
+}
+
+func ends_so(data: &list<byte>, from: int, to: int, word: str) bool {
+    size := word.len()
+    return to - from > size && nets::is_called(data, to - size, to, word)
+}
+
+# Whether an answer is text that nobody has compressed yet, and long enough for it to matter.
+func is_worth(answer: &http1::Head, data: &list<byte>, w: &http1::Words) bool {
+    if answer.framing == http1::no_body() || answer.status == 206 { return false }
+    if answer.framing == http1::by_length() && answer.size < 1000 { return false }
+    for name in ["content-encoding", "content-range"] {
+        a, b := share::value_of(data, answer, name, w)
+        if a >= 0 { return false }
+    }
+    c, d := share::value_of(data, answer, "cache-control", w)
+    for i := c.clone(); i >= 0 && i + 12 <= d; i = i + 1 {
+        if nets::is_called(data, i.clone(), i + 12, "no-transform") { return false }
+    }
+    from, to := share::value_of(data, answer, "content-type", w)
+    if from < 0 { return false }
+    stop := from.clone()
+    for stop < to && data[stop.clone()] != 0x3b && !http1::blank(data[stop.clone()].clone()) { stop = stop + 1 }
+    # Events are small, and each is waited for.
+    if nets::is_called(data, from.clone(), stop.clone(), "text/event-stream") { return false }
+    if stop - from > 5 && nets::is_called(data, from.clone(), from + 5, "text/") { return true }
+    for name in ["application/json", "application/javascript", "application/xml",
+            "application/x-javascript",
+            "application/manifest+json", "application/wasm", "image/svg+xml"] {
+        if nets::is_called(data, from.clone(), stop.clone(), name) { return true }
+    }
+    return ends_so(data, from.clone(), stop.clone(), "+json") || ends_so(data, from, stop, "+xml")
+}

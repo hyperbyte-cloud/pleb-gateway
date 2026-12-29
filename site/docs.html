@@ -30,6 +30,7 @@
 <a href="#routes">Routes</a>
 <a href="#changes">Changes</a>
 <a href="#access">Access</a>
+<a href="#sites">Sites</a>
 <a href="#client-address">Client address</a>
 <a href="#retries">Retries</a>
 <p>Operate</p>
@@ -109,6 +110,12 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/password-secret</code>, <code>pleb-gateway.hyperbyte.cloud/password-realm</code></td><td>A Secret with names and passwords, see <a class="link" href="#access">Passwords</a>, and what browsers show when they ask</td><td></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/login-service</code></td><td>A service that decides who may come in, as <code>service:port</code> or <code>namespace/service:port</code>, see <a class="link" href="#access">Login services</a></td><td></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/login-path</code>, <code>pleb-gateway.hyperbyte.cloud/login-headers</code>, <code>pleb-gateway.hyperbyte.cloud/login-signin</code></td><td>The path to ask for, the headers of its answer that go on to the pods, and where clients sign in</td><td><code>/</code>, none, none</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/request-headers</code>, <code>pleb-gateway.hyperbyte.cloud/response-headers</code></td><td>Headers to set, one <code>Name: value</code> on each line. A name without a value is removed</td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/redirect-to</code>, <code>pleb-gateway.hyperbyte.cloud/redirect-status</code></td><td>An address to redirect to, such as <code>https://new.example.com</code>. Without a path in it, clients keep theirs</td><td>none, 302</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/split</code></td><td>Other services that get a share of the requests in percent, such as <code>web-v2:80=10</code></td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/cors-origins</code>, and <code>cors-methods</code>, <code>cors-headers</code>, <code>cors-expose</code>, <code>cors-credentials</code>, <code>cors-max-age</code></td><td>Which other sites may use the answers, see <a class="link" href="#sites">Other sites</a></td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/sticky-cookie</code>, <code>pleb-gateway.hyperbyte.cloud/sticky-max-age</code></td><td>The name of a cookie that keeps a client with one pod, see <a class="link" href="#sites">One endpoint for each client</a></td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/compress</code></td><td>Whether to compress text, see <a class="link" href="#sites">Compression</a></td><td><code>"false"</code></td></tr>
 </tbody></table></div>
 <p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
@@ -255,6 +262,18 @@ backends = [{ service = "app" }]</code></pre></div>
 <p>If the service gives no answer, nobody gets in.</p>
 <h3>Paths that can be read in two ways</h3>
 <p><code>/x/../admin</code> and <code>/%61dmin</code> are <code>/admin</code>, and are treated and passed on as that. Of others, such as <code>/x/..%2fadmin</code>, <code>//admin</code> or <code>/admin;x</code>, it depends on the backend what they are. Where that would make a difference to who may come in, the answer is a 400. Programs that don't tell <code>/Admin</code> from <code>/admin</code> need a rule for all paths.</p>
+<h2 id="sites">Other sites, cookies and compression</h2>
+<h3>Other sites (CORS)</h3>
+<div class="panel"><pre><code class="toml">cors = { origins = ["https://app.example.com", "https://*.example.org"], credentials = true }</code></pre></div>
+<p>Pages of these sites may use the answers. Besides <code>origins</code>, which can also be <code>*</code>, there are <code>methods</code>, <code>headers</code>, <code>expose</code>, <code>credentials</code> and <code>max_age_s</code> (600). Without <code>headers</code> any may come. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.</p>
+<h3>One endpoint for each client</h3>
+<div class="panel"><pre><code class="toml">[services.shop]
+endpoints = [{ address = "10.0.0.1:9000" }, { address = "10.0.0.2:9000" }]
+sticky = { cookie = "route", max_age_s = 86400 }</code></pre></div>
+<p>A cookie brings clients back to the endpoint that they had first. If that is down or gone, they get another. Without <code>max_age_s</code> it lasts until the browser is closed. If a rule shares requests out between services, clients stay with one of those too. All gateways with the same endpoints agree, without knowing of each other.</p>
+<h3>Compression</h3>
+<div class="panel"><pre><code class="toml">compress = true</code></pre></div>
+<p>Text such as HTML, JSON, CSS and JavaScript goes out with gzip, if the client takes that, the backend hasn't compressed it, and it isn't very short. It is sent on as it comes, so streams keep streaming. It takes processor time: about 70 ms for a megabyte. Leave it off for pages that show a secret next to something that others can choose, as the size of the answer can then give the secret away (BREACH).</p>
 <h2 id="client-address">The address of the client</h2>
 <p>Behind a CDN or a load balancer every connection comes from there. Name its addresses, and the gateway finds out who the client is:</p>
 <div class="panel"><pre><code class="toml">[clients]
