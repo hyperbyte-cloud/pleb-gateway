@@ -1,0 +1,5 @@
+[package]
+module = "hyperbyte.dev/pleb-gateway"
+pleb = "1.0"
+
+[deps]

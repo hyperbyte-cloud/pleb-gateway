@@ -1,0 +1,1985 @@
+"""End-to-end tests with real clients: python3 e2e.py [tls|proxy|gateway] [test ...]. Needs testdata.py run first."""
+import concurrent.futures
+import datetime
+import http.client
+import json
+import os
+import pathlib
+import random
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import tempfile
+import time
+import traceback
+
+DIR = pathlib.Path(__file__).parent
+DATA = DIR / "testdata"
+PLEB = os.environ.get("PLEB", os.path.expanduser("~/.local/bin/pleb"))
+# A folder with programs that are built already, for testing exactly what will be released.
+BUILT = os.environ.get("BUILT")
+TESTS = {"tls": [], "proxy": [], "gateway": []}
+
+
+class Skip(Exception):
+    pass
+
+
+def test(group):
+    def add(f):
+        TESTS[group].append(f)
+        return f
+    return add
+
+
+def build(name):
+    """Builds bin/<name>. --no-cache, because the cache of v1.0.0-rc.1 can break a good program."""
+    (DIR / "bin").mkdir(exist_ok=True)
+    out = DIR / "bin" / name
+    if BUILT:
+        shutil.copy(pathlib.Path(BUILT) / name, out)
+        out.chmod(0o755)
+        return out
+    subprocess.run([PLEB, "build", f"{name}.pleb", "-O2", "--no-cache", "-o", str(out)], cwd=DIR, check=True)
+    return out
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(port):
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"nothing listens on {port}")
+
+
+def context(alpn=None):
+    c = ssl.create_default_context(cafile=str(DATA / "ca.pem"))
+    if alpn:
+        c.set_alpn_protocols(alpn)
+    return c
+
+
+def connect(port, host="localhost", alpn=None):
+    s = socket.create_connection(("127.0.0.1", port), 10)
+    return context(alpn).wrap_socket(s, server_hostname=host)
+
+
+def read_exactly(s, n):
+    out = b""
+    while len(out) < n:
+        got = s.recv(min(65536, n - len(out)))
+        assert got, f"closed after {len(out)} of {n} bytes"
+        out += got
+    return out
+
+
+# ---- TLS, against tls_echo ----
+
+ECHO = None
+
+
+def echo_port():
+    global ECHO
+    if ECHO is None:
+        port = free_port()
+        ECHO = (port, subprocess.Popen([DIR / "bin" / "tls_echo", str(port)], cwd=DIR))
+        wait_for(port)
+    assert ECHO[1].poll() is None, "tls_echo died"
+    return ECHO[0]
+
+
+def served_name(host, **kw):
+    with connect(echo_port(), host, **kw) as s:
+        return s.getpeercert()["subject"][0][0][1]
+
+
+@test("tls")
+def verified_echo():
+    with connect(echo_port()) as s:
+        assert s.version() == "TLSv1.3", s.version()
+        s.sendall(b"hello")
+        assert read_exactly(s, 5) == b"hello"
+
+
+@test("tls")
+def sni_picks_the_certificate():
+    assert served_name("a.test") == "a.test"
+    assert served_name("A.TEST") == "a.test"
+    assert served_name("y.wild.test") == "*.wild.test"
+    assert served_name("x.wild.test") == "x.wild.test"
+
+
+@test("tls")
+def unknown_or_no_sni_gets_the_first_certificate():
+    c = context()
+    c.check_hostname = False
+    for host in ("nowhere.test", "deep.y.wild.test", None):
+        with socket.create_connection(("127.0.0.1", echo_port()), 10) as raw:
+            with c.wrap_socket(raw, server_hostname=host) as s:
+                assert s.getpeercert()["subject"][0][0][1] == "localhost"
+
+
+@test("tls")
+def alpn():
+    for offer, want in ((["h2", "http/1.1"], "http/1.1"), (["http/1.1"], "http/1.1"), (None, None)):
+        with connect(echo_port(), alpn=offer) as s:
+            assert s.selected_alpn_protocol() == want
+    out = s_client("-alpn", "h2", hold=0.2)
+    assert "alert number 120" in out, out  # no_application_protocol
+
+
+@test("tls")
+def tls12_is_refused_by_name():
+    c = context()
+    c.maximum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        with socket.create_connection(("127.0.0.1", echo_port()), 10) as raw:
+            c.wrap_socket(raw, server_hostname="localhost")
+        raise AssertionError("TLS 1.2 was accepted")
+    except ssl.SSLError as e:
+        assert "protocol version" in str(e).lower().replace("_", " "), e
+
+
+def handshake_with(split):
+    """Handshakes with the client's bytes passed through split(first_flight) -> chunks to send."""
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = context().wrap_bio(inc, out, server_hostname="localhost")
+    raw = socket.create_connection(("127.0.0.1", echo_port()), 10)
+    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    first = True
+    while True:
+        try:
+            tls.do_handshake()
+            done = True
+        except ssl.SSLWantReadError:
+            done = False
+        data = out.read()
+        for chunk in split(data) if first else [data]:
+            raw.sendall(chunk)
+        first = False
+        if done:
+            break
+        got = raw.recv(65536)
+        assert got, "closed during the handshake"
+        inc.write(got)
+    tls.write(b"ping")
+    raw.sendall(out.read())
+    while True:
+        try:
+            assert tls.read(4) == b"ping"
+            raw.close()
+            return
+        except ssl.SSLWantReadError:
+            inc.write(raw.recv(65536))
+
+
+@test("tls")
+def hello_one_byte_at_a_time():
+    handshake_with(lambda d: [d[i:i + 1] for i in range(len(d))])
+
+
+@test("tls")
+def hello_split_across_records():
+    def split(d):
+        body = d[5:]
+        parts = [body[:1], body[1:3], body[3:100], body[100:]]
+        return [b"".join(b"\x16\x03\x01" + len(p).to_bytes(2, "big") + p for p in parts)]
+    handshake_with(split)
+
+
+def s_client(*args, stdin=b"", timeout=20, hold=1.0):
+    p = subprocess.Popen(
+        ["openssl", "s_client", "-connect", f"127.0.0.1:{echo_port()}", "-CAfile", str(DATA / "ca.pem"),
+         "-servername", "localhost", "-verify_return_error", *args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for line in stdin.splitlines(True):
+        time.sleep(hold)
+        p.stdin.write(line)
+        p.stdin.flush()
+    time.sleep(hold)
+    return p.communicate(timeout=timeout)[0].decode(errors="replace")
+
+
+@test("tls")
+def every_cipher_and_group():
+    for cipher in ("TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"):
+        for group, name in (("X25519", "X25519"), ("P-256", "prime256v1")):
+            out = s_client("-groups", group, "-ciphersuites", cipher, stdin=b"over this\nand K\nK\nand after\n", hold=0.3)
+            assert f"Cipher is {cipher}" in out and f"{name}, 25" in out and "Verify return code: 0" in out, out
+            assert out.count("over this") == 1 and "and after" in out, out
+
+
+@test("tls")
+def hello_retry_request():
+    # The client sends a key share for the first group only.
+    for groups in ("P-384:X25519", "P-384:P-256"):
+        out = s_client("-groups", groups, stdin=b"over retry\n")
+        assert "Verify return code: 0" in out and out.count("over retry") == 1, out
+
+
+@test("tls")
+def nothing_in_common():
+    for args in (("-groups", "P-384"), ("-ciphersuites", "TLS_AES_256_GCM_SHA384")):
+        out = s_client(*args, hold=0.2)
+        assert "handshake failure" in out, out
+
+
+@test("tls")
+def key_update():
+    out = s_client(stdin=b"K\nafter update\nK\nand again\n")
+    assert "KEYUPDATE" in out and "after update" in out and "and again" in out, out
+
+
+@test("tls")
+def a_megabyte_survives():
+    data = os.urandom(1 << 20)
+    with connect(echo_port()) as s:
+        # In step, as Python can't read and write one TLS socket from two threads.
+        for at in range(0, len(data), 50000):
+            piece = data[at:at + 50000]
+            s.sendall(piece)
+            assert read_exactly(s, len(piece)) == piece
+
+
+@test("tls")
+def closes_cleanly():
+    s = connect(echo_port())
+    s.sendall(b"x")
+    assert read_exactly(s, 1) == b"x"
+    s.unwrap().close()  # Fails unless the server answers with close_notify.
+
+
+@test("tls")
+def keeps_serving_after_garbage():
+    for junk in (b"GET / HTTP/1.1\r\n\r\n", b"\x00" * 100, b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00", os.urandom(500)):
+        with socket.create_connection(("127.0.0.1", echo_port()), 10) as s:
+            s.sendall(junk)
+            got = s.recv(100)
+            assert got[:3] == b"\x15\x03\x03", got
+    verified_echo()
+
+
+@test("tls")
+def curl_verifies():
+    # The echo server sends the request back, which curl reads as an HTTP/0.9 answer.
+    out = subprocess.run(
+        ["curl", "-sS", "-m", "10", "--http0.9", "--cacert", str(DATA / "ca.pem"), "--resolve",
+         f"a.test:{echo_port()}:127.0.0.1", f"https://a.test:{echo_port()}/from-curl", "-w", "%{ssl_verify_result}",
+         "-m", "3"], capture_output=True, text=True)
+    assert "GET /from-curl" in out.stdout, out
+
+
+# ---- The load balancer, in front of a backend that does as the path says ----
+
+LB = None
+BIG = bytes(range(256)) * 20480  # 5 MB
+
+
+class Backend:
+    """Remembers what it got. Serves one request per connection, and closes it without a warning in the
+    answer, unless told to keep them open."""
+
+    def __init__(self, name, keep=False, port=0, host="127.0.0.1"):
+        self.name, self.keep, self.seen, self.connections, self.closed = name, keep, [], 0, 0
+        self.sick, self.early, self.tunnels = None, None, 0
+        self.sock = socket.create_server((host, port), backlog=100, family=socket.AF_INET6 if ":" in host else socket.AF_INET)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            c, _ = self.sock.accept()
+            self.connections += 1
+            threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def serve(self, c):
+        try:
+            with c, c.makefile("rb") as f:
+                served = 0
+                while self.answer(c, f, served) and self.keep:
+                    served += 1
+        except OSError:
+            pass
+        self.closed += 1
+
+    def answer(self, c, f, served):
+        line = f.readline().decode()
+        if not line:
+            return False
+        method, target, _ = line.split(" ")
+        headers = []
+        while (h := f.readline().decode().rstrip("\r\n")):
+            headers.append(tuple(h.split(": ", 1)) if ": " in h else (h.rstrip(": "), ""))
+        get = {k.lower(): v for k, v in headers}
+        if target == "/early":
+            c.sendall(b"HTTP/1.1 413 Too Big\r\nContent-Length: 3\r\n\r\nbig")
+            c.shutdown(socket.SHUT_WR)
+            time.sleep(0.5)
+            return False
+        body = b""
+        if "content-length" in get:
+            body = f.read(int(get["content-length"]))
+        elif get.get("transfer-encoding") == "chunked":
+            while (n := int(f.readline() or b"-1", 16)):
+                if n < 0:
+                    return False  # Cut off.
+                body += f.read(n)
+                f.readline()
+            f.readline()
+        self.seen.append((method, target, headers, body))
+        path = target.split("?")[0]
+        if path == "/ws":
+            if get.get("upgrade", "").lower() != "websocket" or get.get("connection", "").lower() != "upgrade":
+                c.sendall(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 2\r\n\r\nno")
+                return True
+            time.sleep(0.2)
+            self.early = select.select([c], [], [], 0)[0] != []
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: x\r\n\r\nhi")
+            self.tunnels += 1
+            while (data := f.read1(65536)):
+                if data == b"bye":
+                    c.sendall(b"farewell")
+                    return False
+                c.sendall(data)
+            c.sendall(b"!")
+            return False
+        if path == "/unasked-101":
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+            return False
+        if path == "/101-to-h2c":
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
+            return False
+        if path == "/health":
+            if self.sick == "hang":
+                time.sleep(3)
+            if self.sick:
+                c.sendall(b"HTTP/1.1 500 Sick\r\nContent-Length: 0\r\n\r\n")
+                return True
+        if path == "/fails":
+            c.sendall(b"HTTP/1.1 503 No\r\nContent-Length: %d\r\n\r\n" % len(self.name) + self.name.encode())
+            return True
+        if path == "/fails-on-a" and self.name == "a":
+            c.sendall(b"HTTP/1.1 503 No\r\nContent-Length: 1\r\n\r\nx")
+            return True
+        if path == "/slow-on-a":
+            time.sleep(1 if self.name == "a" else 0)
+        if path == "/dribble":
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+            for _ in range(20):
+                c.sendall(b"x")
+                time.sleep(0.1)
+            return True
+        if path in ("/slow", "/stuck"):
+            time.sleep(2 if path == "/slow" else 30)
+        if path == "/once" and served:
+            return False  # Hangs up on a request that comes over a used connection.
+        if path == "/extra":
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" + b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+            return True
+        if path == "/quits":
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            return False  # Hangs up without having said so.
+        if path == "/last":
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            time.sleep(0.3)
+            return False
+        ok = b"HTTP/1.1 200 OK\r\n"
+        if path == "/big":
+            c.sendall(ok + b"Content-Length: %d\r\n\r\n" % len(BIG) + BIG)
+        elif path == "/chunked":
+            c.sendall(ok + b"Transfer-Encoding: chunked\r\n\r\n")
+            for at in range(0, len(BIG), 100001):
+                p = BIG[at:at + 100001]
+                c.sendall(b"%x;ext=1\r\n" % len(p) + p + b"\r\n")
+            c.sendall(b"0\r\nX-Trailer: 1\r\n\r\n")
+        elif path == "/until-close":
+            c.sendall(ok + b"\r\nto the end")
+        elif path == "/dies":
+            c.sendall(ok + b"Content-Length: 100\r\n\r\nonly this")
+        elif path == "/dies-chunked":
+            c.sendall(ok + b"Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+        elif path == "/silent":
+            time.sleep(4)
+        elif path == "/nonsense":
+            c.sendall(b"what?\r\n\r\n")
+        elif path == "/hints":
+            c.sendall(b"HTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + ok + b"Content-Length: 2\r\n\r\nok")
+        elif path == "/empty":
+            c.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+        elif path == "/cookies":
+            c.sendall(ok + b"Set-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 0\r\n\r\n")
+        else:
+            out = body or self.name.encode()
+            head = ok + b"Content-Type: text/html\r\nContent-Length: %d\r\n\r\n" % len(out)
+            c.sendall(head if method == "HEAD" else head + out)
+        return path not in ("/until-close", "/dies", "/dies-chunked", "/silent", "/nonsense")
+
+
+CERTIFICATES = [{"hosts": [h], "cert": str(DATA / f"{f}.pem"), "key": str(DATA / f"{f}.key.pem")}
+                for f, h in (("default", "localhost"), ("a", "a.test"))]
+
+
+def endpoint(port, weight=1):
+    return {"address": f"127.0.0.1:{port}", "weight": weight}
+
+
+def listeners(http_port, https_port):
+    return [{"name": "web", "address": f"127.0.0.1:{http_port}"},
+            {"name": "secure", "address": f"127.0.0.1:{https_port}", "protocol": "https"}]
+
+
+class Balancer:
+    def __init__(self, **timeouts):
+        self.a, self.b = Backend("backend-a"), Backend("backend-b")
+        self.keeper = Backend("keeper", keep=True)
+        # Connecting to a listener with a full queue hangs.
+        self.stalled = socket.socket()
+        self.stalled.bind(("127.0.0.1", 0))
+        self.stalled.listen(0)
+        self.fill = []
+        for _ in range(4):
+            s = socket.socket()
+            s.setblocking(False)
+            s.connect_ex(self.stalled.getsockname())
+            self.fill.append(s)
+        time.sleep(0.2)
+        self.http, self.https, dead = free_port(), free_port(), free_port()
+        web = [endpoint(self.a.port)]
+        only_b = [endpoint(self.b.port)]
+        services = {
+            "a": web, "b": only_b, "keep": [endpoint(self.keeper.port)],
+            "weights": [endpoint(self.a.port, 3), endpoint(self.b.port, 1)],
+            "half-dead": [endpoint(dead, 9), endpoint(self.b.port, 1)],
+            "stalled": [endpoint(self.stalled.getsockname()[1])], "dead": [endpoint(dead)]}
+        hosts = [("localhost", "/", "a"), ("a.test", "/only", "b")]
+        hosts += [(n + ".test", "/", n) for n in ("weights", "half-dead", "keep", "stalled", "dead")]
+        conf = {
+            "listeners": listeners(self.http, self.https), "certificates": CERTIFICATES, "log": {"access": "off"},
+            "timeouts": {"connect_ms": 700, "head_ms": 1500, "idle_ms": 1000, "progress_ms": 1500} | timeouts,
+            "services": {n: {"endpoints": e} for n, e in services.items()},
+            "routes": [{"name": h, "hosts": [h], "rules": [{"matches": [{"path": p}], "backends": [{"service": n}]}]}
+                       for h, p, n in hosts]}
+        path = DIR / "bin" / "e2e.json"
+        path.write_text(json.dumps(conf))
+        self.proc = subprocess.Popen([DIR / "bin" / "main", "--config", str(path)])
+        wait_for(self.http)
+        wait_for(self.https)
+
+
+def lb():
+    global LB
+    if LB is None:
+        LB = Balancer()
+    assert LB.proc.poll() is None, "the load balancer died"
+    return LB
+
+
+def client(scheme):
+    if scheme == "http":
+        return http.client.HTTPConnection("127.0.0.1", lb().http, timeout=10)
+    c = http.client.HTTPSConnection("localhost", lb().https, timeout=10, context=context())
+    return c
+
+
+def both(f):
+    def run():
+        for scheme in ("http", "https"):
+            f(scheme)
+    run.__name__ = f.__name__
+    return run
+
+
+def ask(scheme, method, path, body=None, host="localhost", c=None, **kw):
+    c = c or client(scheme)
+    c.request(method, path, body=body, headers={"Host": host, **kw.pop("headers", {})}, **kw)
+    r = c.getresponse()
+    return r, r.read()
+
+
+def raw(data, wait=5, host_port=None):
+    """Sends bytes over plain HTTP and returns everything until the close."""
+    with socket.create_connection(("127.0.0.1", lb().http), 10) as s:
+        s.settimeout(wait)
+        s.sendall(data)
+        out = b""
+        try:
+            while (got := s.recv(65536)):
+                out += got
+        except socket.timeout:
+            out += b"<still open>"
+        return out
+
+
+@test("proxy")
+@both
+def get_and_forwarded_headers(scheme):
+    r, body = ask(scheme, "GET", "/hello?a=1", headers={"X-Mine": "1", "X-Forwarded-For": "6.6.6.6"})
+    assert (r.status, body) == (200, b"backend-a"), (r.status, body)
+    method, target, headers, _ = lb().a.seen[-1]
+    assert (method, target) == ("GET", "/hello?a=1")
+    assert ("X-Mine", "1") in headers and ("X-Forwarded-Proto", scheme) in headers, headers
+    assert [v for k, v in headers if k.lower() == "x-forwarded-for"] == ["127.0.0.1"], headers
+
+
+@test("proxy")
+@both
+def head_has_no_body(scheme):
+    c = client(scheme)
+    r, body = ask(scheme, "HEAD", "/", c=c)
+    assert (r.status, body, r.getheader("Content-Length")) == (200, b"", "9")
+    assert ask(scheme, "GET", "/", c=c)[1] == b"backend-a"
+
+
+@test("proxy")
+@both
+def big_downloads(scheme):
+    c = client(scheme)
+    for path in ("/big", "/chunked"):
+        r, body = ask(scheme, "GET", path, c=c)
+        assert r.status == 200 and body == BIG, (path, len(body))
+
+
+@test("proxy")
+@both
+def big_uploads(scheme):
+    c = client(scheme)
+    r, body = ask(scheme, "POST", "/", BIG, c=c)
+    assert r.status == 200 and body == BIG, len(body)
+    r, body = ask(scheme, "POST", "/", iter([BIG[:1000], BIG[1000:]]), c=c, encode_chunked=True,
+                  headers={"Transfer-Encoding": "chunked"})
+    assert r.status == 200 and body == BIG, len(body)
+
+
+@test("proxy")
+@both
+def keeps_the_connection(scheme):
+    c = client(scheme)
+    c.connect()
+    port = c.sock.getsockname()[1]
+    for path in ("/", "/empty", "/hints", "/until-close", "/cookies", "/nowhere-special"):
+        r, _ = ask(scheme, "GET", path, c=c)
+        assert c.sock and c.sock.getsockname()[1] == port, path
+        if path == "/cookies":
+            assert r.headers.get_all("Set-Cookie") == ["a=1", "b=2"]
+
+
+@test("proxy")
+def pipelined_requests():
+    out = raw(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n" * 3 + b"POST / HTTP/1.1\r\nHost: localhost\r\n"
+              b"Content-Length: 2\r\n\r\nhiGET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+    assert out.count(b"HTTP/1.1 200 OK") == 5 and out.count(b"backend-a") == 4 and b"\r\n\r\nhi" in out, out
+
+
+@test("proxy")
+def http10():
+    out = raw(b"GET /chunked HTTP/1.0\r\nHost: localhost\r\n\r\n")
+    head, body = out.split(b"\r\n\r\n", 1)
+    assert b"chunked" not in head.lower() and b"Connection: close" in head and body == BIG, head
+
+
+@test("proxy")
+def expect_100_continue():
+    with socket.create_connection(("127.0.0.1", lb().http), 10) as s:
+        s.sendall(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n")
+        assert s.recv(100) == b"HTTP/1.1 100 Continue\r\n\r\n"
+        s.sendall(b"hi")
+        assert s.recv(1000).endswith(b"\r\n\r\nhi")
+
+
+@test("proxy")
+def weights():
+    got = [ask("http", "GET", "/", host="weights.test")[1] for _ in range(400)]
+    a = got.count(b"backend-a")
+    assert a + got.count(b"backend-b") == 400 and 255 <= a <= 345, a  # 300, give or take five sigma.
+
+
+def fresh_connections(paths, method="GET", **kw):
+    """Asks for each path in turn over one client connection. Returns the bodies, and how many
+    connections the backend saw."""
+    c, before = client("http"), lb().keeper.connections
+    bodies = [ask("http", method, p, host="keep.test", c=c, **kw)[1] for p in paths]
+    return bodies, lb().keeper.connections - before
+
+
+@test("proxy")
+def backend_connections_are_reused():
+    ask("http", "GET", "/last", host="keep.test")
+    bodies, new = fresh_connections(["/", "/chunked", "/empty", "/hints", "/cookies"] * 6)
+    assert new <= 1 and bodies[0] == b"keeper" and bodies[1] == BIG and bodies[3] == b"ok", new
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        before = lb().keeper.connections
+        list(pool.map(lambda _: fresh_connections(["/"] * 10), range(20)))
+        assert lb().keeper.connections - before <= 20  # 200 requests: every thread has its own, so one for each client at most.
+
+
+@test("proxy")
+def a_used_connection_that_dies_is_replaced():
+    bodies, new = fresh_connections(["/", "/once", "/", "/once"])
+    assert bodies == [b"keeper"] * 4 and new >= 2, (bodies, new)
+
+
+@test("proxy")
+def posts_are_never_sent_twice():
+    # The backend hangs up on every used connection that this comes in on. Nobody can tell whether it acted on
+    # the request, so the client hears of it.
+    before = len(lb().keeper.seen)
+    bodies, _ = fresh_connections(["/", "/once"] * 5, "POST", body=b"pay")
+    assert len(bodies) == 10 and set(bodies) == {b"pay", b"502 Bad Gateway\r\n"}, bodies
+    assert len(lb().keeper.seen) - before == 10, len(lb().keeper.seen) - before
+
+
+@test("proxy")
+def posts_avoid_connections_that_were_closed():
+    c = client("http")
+    for _ in range(5):
+        assert ask("http", "POST", "/quits", host="keep.test", c=c, body=b"pay")[1] == b"ok"
+        time.sleep(0.02)
+
+
+@test("proxy")
+def dirty_connections_are_not_reused():
+    bodies, new = fresh_connections(["/extra", "/", "/extra", "/", "/last", "/"])
+    assert bodies == [b"ok", b"keeper"] * 2 + [b"ok", b"keeper"], bodies
+
+
+@test("proxy")
+def a_dead_backend_is_skipped():
+    for _ in range(20):
+        r, body = ask("http", "GET", "/", host="half-dead.test")
+        assert (r.status, body) == (200, b"backend-b")
+
+
+@test("proxy")
+@both
+def failure_statuses(scheme):
+    for host, path, want in (("nowhere.test", "/", 404), ("a.test", "/other", 404), ("dead.test", "/", 502),
+                             ("localhost", "/nonsense", 502), ("localhost", "/silent", 504)):
+        r, _ = ask(scheme, "GET", path, host=host)
+        assert r.status == want, (host, path, r.status)
+
+
+@test("proxy")
+def ambiguous_requests_are_refused():
+    before = len(lb().a.seen)
+    for h in (b"Content-Length: 5\r\nTransfer-Encoding: chunked", b"Content-Length: 5\r\nContent-Length: 6",
+              b"Transfer-Encoding : chunked", b"X: a\r\n Transfer-Encoding: chunked"):
+        out = raw(b"POST / HTTP/1.1\r\nHost: localhost\r\n" + h + b"\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        assert out.startswith(b"HTTP/1.1 400 ") and out.count(b"HTTP/1.1") == 1, out
+    assert raw(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n").startswith(b"HTTP/1.1 501 ")
+    assert raw(b"GET / HTTP/1.1\r\nHost: localhost\r\nX: " + b"a" * 70000 + b"\r\n\r\n").startswith(b"HTTP/1.1 431 ")
+    assert raw(b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n").startswith(b"HTTP/1.1 400 ")
+    assert len(lb().a.seen) == before, lb().a.seen[before:]
+
+
+@test("proxy")
+@both
+def a_backend_that_dies_is_noticed(scheme):
+    for path in ("/dies", "/dies-chunked"):
+        try:
+            _, body = ask(scheme, "GET", path)
+            raise AssertionError(f"{path} looked complete: {body}")
+        except (http.client.IncompleteRead, ssl.SSLError, ConnectionError):
+            pass
+
+
+@test("proxy")
+def an_early_answer_gets_through():
+    # The backend answers and never reads the body.
+    out = raw(b"POST /early HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50000000\r\n\r\n" + b"x" * 100000)
+    assert out.startswith(b"HTTP/1.1 413 Too Big") and out.endswith(b"big"), out
+
+
+@test("proxy")
+def slow_clients_are_dropped():
+    start = time.time()
+    assert raw(b"") == b""  # Says nothing: closed without a word.
+    assert raw(b"GET / HTTP/1.1\r\nHo").startswith(b"HTTP/1.1 408 ")
+    with socket.create_connection(("127.0.0.1", lb().http), 10) as s:
+        try:
+            for _ in range(40):  # A byte now and then does not reset the clock.
+                s.sendall(b"G")
+                time.sleep(0.1)
+            raise AssertionError("a trickle was served for 4 s")
+        except OSError:
+            pass
+    with socket.create_connection(("127.0.0.1", lb().https), 10) as s:
+        assert s.recv(100) == b""
+    assert time.time() - start < 9
+
+
+@test("proxy")
+def a_flood_of_empty_records_is_dropped():
+    # ChangeCipherSpec records are allowed during a handshake, and carry nothing.
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    try:
+        context().wrap_bio(inc, out, server_hostname="localhost").do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    start = time.time()
+    with socket.create_connection(("127.0.0.1", lb().https), 10) as s:
+        s.sendall(out.read())
+        try:
+            while time.time() - start < 6:
+                s.sendall(b"\x14\x03\x03\x00\x01\x01" * 50)
+            raise AssertionError("still served after 6 s")
+        except ConnectionError:
+            pass
+
+
+@test("proxy")
+def idle_clients_hold_nobody_up():
+    idle = [socket.create_connection(("127.0.0.1", lb().http), 10) for _ in range(400)]
+    start = time.time()
+    for _ in range(20):
+        assert ask("http", "GET", "/")[0].status == 200
+    took = time.time() - start
+    assert took < 0.5, f"20 requests took {took:.1f} s beside 400 idle connections"
+    for s in idle:
+        s.close()
+
+
+@test("proxy")
+def a_backend_that_never_accepts_is_given_up():
+    start = time.time()
+    with concurrent.futures.ThreadPoolExecutor(20) as pool:
+        got = list(pool.map(lambda _: ask("http", "GET", "/", host="stalled.test")[0].status, range(20)))
+        assert ask("http", "GET", "/")[0].status == 200
+    assert set(got) == {502} and time.time() - start < 2, (got, time.time() - start)
+
+
+def stop(path, sig):
+    """Starts a load balancer of its own, leaves a new and a used connection idle on it, asks for path if
+    there is one, and sends the signal. Returns the answer, the exit status and the seconds it took."""
+    b = Balancer(idle_ms=60000, head_ms=60000, progress_ms=60000)
+    try:
+        new = socket.create_connection(("127.0.0.1", b.http), 5)
+        used = http.client.HTTPSConnection("localhost", b.https, context=context(), timeout=5)
+        used.request("GET", "/")
+        assert used.getresponse().read() == b"backend-a"
+        answer = b""
+        with socket.create_connection(("127.0.0.1", b.http), 20) as s:
+            if path:
+                s.sendall(b"GET %s HTTP/1.1\r\nHost: localhost\r\n\r\n" % path)
+            time.sleep(0.5)
+            start = time.time()
+            b.proc.send_signal(sig)
+            time.sleep(0.2)
+            try:
+                socket.create_connection(("127.0.0.1", b.http), 5).close()
+                raise AssertionError("it still accepts connections")
+            except ConnectionRefusedError:
+                pass
+            while path and (got := s.recv(65536)):
+                answer += got
+        status = b.proc.wait(20)
+        took = time.time() - start
+        new.close()
+        used.close()
+        return answer, status, took
+    finally:
+        b.proc.kill()
+
+
+@test("proxy")
+def stopping_finishes_a_request_in_progress():
+    answer, status, took = stop(b"/slow", signal.SIGTERM)
+    assert answer.startswith(b"HTTP/1.1 200 OK") and answer.endswith(b"backend-a"), answer
+    assert b"Connection: close" in answer and status == 0 and took < 5, (answer, status, took)
+
+
+@test("proxy")
+def stopping_does_not_wait_for_idle_connections():
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        _, status, took = stop(None, sig)
+        assert status == 0 and took < 4, (status, took)
+
+
+@test("proxy")
+def stopping_takes_ten_seconds_at_most():
+    answer, status, took = stop(b"/stuck", signal.SIGTERM)
+    assert answer == b"" and status == 0 and 8 < took < 10, (answer, status, took)
+
+
+@test("proxy")
+def junk_on_the_https_port():
+    for junk in (b"GET / HTTP/1.1\r\n\r\n", os.urandom(300)):
+        with socket.create_connection(("127.0.0.1", lb().https), 10) as s:
+            s.sendall(junk)
+            assert s.recv(100)[:3] == b"\x15\x03\x03"
+    assert ask("https", "GET", "/")[0].status == 200
+
+
+@test("proxy")
+def curl_over_https():
+    out = subprocess.run(["curl", "-sS", "-m", "10", "--cacert", str(DATA / "ca.pem"), "--resolve",
+                          f"a.test:{lb().https}:127.0.0.1", f"https://a.test:{lb().https}/only/this"],
+                         capture_output=True, text=True)
+    assert out.stdout == "backend-b", out
+
+
+@test("proxy")
+def chromium_over_https():
+    # Trusts exactly our leaf's key; every other check stays on. NODE is a node command that finds Playwright.
+    node = shlex.split(os.environ.get("NODE", "node"))
+    if not shutil.which(node[0]) or subprocess.run([*node, "-e", "require('playwright')"], capture_output=True).returncode:
+        raise Skip("no Playwright: set NODE")
+    pub = subprocess.run("openssl x509 -in default.pem -pubkey -noout | openssl pkey -pubin -outform der |"
+                         " openssl dgst -sha256 -binary | base64", shell=True, cwd=DATA, capture_output=True, text=True)
+    js = """
+const { chromium } = require('playwright');
+(async () => {
+  const b = await chromium.launch({ args: ['--ignore-certificate-errors-spki-list=' + process.argv[1]] });
+  const p = await b.newPage();
+  const r = await p.goto(process.argv[2]);
+  const d = await r.securityDetails();
+  console.log(JSON.stringify([r.status(), await p.innerText('body'), d.protocol]));
+  await b.close();
+})().catch(e => { console.log(String(e)); process.exit(1); });
+"""
+    out = subprocess.run([*node, "-e", js, pub.stdout.strip(), f"https://localhost:{lb().https}/"],
+                         capture_output=True, text=True, timeout=60)
+    assert '[200,"backend-a","TLS 1.3"]' in out.stdout, out
+
+
+@test("proxy")
+def hostile_input_kills_nothing():
+    # A slice or index out of range stops a whole Pleb process, so any client could do it.
+    rnd = random.Random(7)
+    good = [
+        "POST /p\u00e4th?q=\U0001f600 HTTP/1.1\r\nHost: \u00fcber.test:80\r\nX-\u00e9: \u20ac\r\nCookie: \u20ac\r\nContent-Length: 3\r\n\r\nabc".encode(),
+        "GET http://\u00fc:1/\u00e9 HTTP/1.1\r\nHost: [::1]:80\r\nConnection: \u00e9, ,\r\n\r\n".encode(),
+        b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3;x\r\nabc\r\n0\r\nT: 1\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: \xff\xfe\r\n\r\n", b"GET / HTTP/1.1\r\nHost: .\r\n\r\n", b"GET / HTTP/1.1\r\nHost::\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: ]:\r\n\r\n", b"\r\n\r\n\r\n", b"GET http:// HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n\x81\x03abc",
+        b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c, websocket\r\n\r\nPRI * HTTP/2.0\r\n\r\n"]
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    try:
+        context(["http/1.1"]).wrap_bio(inc, out, server_hostname="localhost").do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    hello = out.read()
+
+    def poke(job):
+        port, data = job
+        try:
+            with socket.create_connection(("127.0.0.1", port), 10) as s:
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+                while s.recv(65536):
+                    pass
+        except ConnectionError:
+            pass
+
+    def damage(data):
+        b = bytearray(data)
+        for _ in range(rnd.randint(1, 4)):
+            at = rnd.randrange(len(b))
+            how = rnd.randrange(3)
+            if how == 0:
+                b[at] = rnd.choice([0, 1, 13, 10, 32, 58, 127, 255, rnd.randrange(256)])
+            elif how == 1:
+                del b[at:at + rnd.randint(1, 9)]
+            else:
+                b[at:at] = b[at:at + rnd.randint(1, 9)]
+            if not b:
+                return b"x"
+        return bytes(b)
+
+    jobs = [(lb().http, g) for g in good]
+    jobs += [(lb().http, damage(rnd.choice(good))) for _ in range(1500)]
+    jobs += [(lb().https, damage(hello)) for _ in range(1500)]
+    jobs += [(lb().https, hello[:n]) for n in range(0, len(hello), 3)]
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        list(pool.map(poke, jobs))
+    for scheme in ("http", "https"):
+        assert ask(scheme, "GET", "/")[0].status == 200
+
+
+@test("proxy")
+def memory_stays_put():
+    def rss():
+        text = pathlib.Path(f"/proc/{lb().proc.pid}/status").read_text()
+        return int(text.split("VmRSS:")[1].split()[0])
+    for _ in range(100):
+        ask("https", "GET", "/")
+    before = rss()
+    for _ in range(400):
+        ask("https", "GET", "/")
+    assert rss() - before < 4000, f"grew from {before} to {rss()} kB over 400 connections"
+
+
+class Gateway:
+    """A gateway with settings of its own. services maps names to backends, and rules is short for one route."""
+    running = []
+
+    def __init__(self, services, rules=None, routes=None, start=True, **settings):
+        self.http, self.https = free_port(), free_port()
+        self.folder = tempfile.mkdtemp(prefix="pleb-gateway-")
+        self.path = pathlib.Path(self.folder) / "gateway.json"
+        self.conf = {
+            "listeners": listeners(self.http, self.https), "certificates": CERTIFICATES,
+            "services": {n: s if isinstance(s, dict) else {"endpoints": [endpoint(b.port) for b in s]}
+                         for n, s in services.items()},
+            "routes": routes or [{"name": "all", "rules": rules}]} | settings
+        self.write()
+        self.proc = self.stdout = None
+        Gateway.running.append(self)
+        if start:
+            self.start()
+
+    def write(self):
+        self.path.write_text(json.dumps(self.conf))
+
+    def start_again(self):
+        self.write()
+        self.start()
+
+    def start(self):
+        self.out = self.stdout or open(pathlib.Path(self.folder) / "out", "wb+")
+        self.err = open(pathlib.Path(self.folder) / "err", "wb+")
+        self.proc = subprocess.Popen([DIR / "bin" / "main", "--config", str(self.path)], stdout=self.out, stderr=self.err)
+        for listener in self.conf["listeners"]:
+            wait_for(int(listener["address"].rsplit(":", 1)[1]))
+
+    def check(self):
+        return subprocess.run([DIR / "bin" / "main", "check", "--config", str(self.path)], capture_output=True, text=True, timeout=20)
+
+    def said(self, which="err"):
+        return (pathlib.Path(self.folder) / which).read_text()
+
+    def reload(self, want="reloaded", **changes):
+        """Writes the settings, asks for a reload, and waits for the answer."""
+        self.conf |= changes
+        self.write()
+        return self.reload_as_is(want)
+
+    def reload_as_is(self, want="reloaded"):
+        before = len(self.said())
+        self.proc.send_signal(signal.SIGHUP)
+        for _ in range(500):
+            line = next((x for x in self.said()[before:].splitlines(True) if x.startswith("reload") and x.endswith("\n")), "")
+            if line:
+                break
+            time.sleep(0.01)
+        assert want in line, (want, line)
+        return line
+
+    def client(self, scheme="http", timeout=10):
+        if scheme == "http":
+            return http.client.HTTPConnection("127.0.0.1", self.http, timeout=timeout)
+        return http.client.HTTPSConnection("localhost", self.https, timeout=timeout, context=context())
+
+    def ask(self, method="GET", path="/", scheme="http", host="localhost", body=None, headers=None, c=None):
+        """Returns the answer, with its body in .body."""
+        c = c or self.client(scheme)
+        c.request(method, path, body=body, headers={"Host": host, **(headers or {})})
+        r = c.getresponse()
+        r.body = r.read()
+        return r
+
+    def stop(self):
+        if self.proc:
+            self.proc.kill()
+            self.proc.wait()
+        shutil.rmtree(self.folder)
+        Gateway.running.remove(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *what):
+        if what[0] and self.proc:
+            print("the gateway said:", self.said()[-2000:])
+        self.stop()
+
+    @classmethod
+    def kill_all(cls):
+        for g in cls.running[:]:
+            g.stop()
+
+
+def to(*names):
+    return [{"service": n} for n in names]
+
+
+@test("gateway")
+def check_command():
+    with Gateway({"a": []}, [{"backends": to("a")}], start=False) as g:
+        r = g.check()
+        assert r.returncode == 0 and r.stdout.strip() == f"{g.path} is good", r
+        g.conf["routes"][0]["rules"][0]["bakends"] = []
+        g.write()
+        r = g.check()
+        assert r.returncode == 1 and "routes[0].rules[0].bakends: unknown setting" in r.stdout + r.stderr, r
+
+
+@test("gateway")
+def the_example_is_good():
+    r = subprocess.run([DIR / "bin" / "main", "check", "--config", "example.toml"], cwd=DIR, capture_output=True, text=True, timeout=20)
+    assert r.returncode == 0, r
+
+
+@test("gateway")
+def two_listeners_of_one_kind():
+    a, b = Backend("a"), Backend("b")
+    ports = free_port(), free_port()
+    routes = [{"name": n, "listeners": [n], "rules": [{"backends": to(n)}]} for n in "ab"]
+    doors = [{"name": n, "address": f"127.0.0.1:{p}"} for n, p in zip("ab", ports)]
+    with Gateway({"a": [a], "b": [b]}, routes=routes, listeners=doors) as g:
+        for name, port in zip("ab", ports):
+            g.http = port
+            assert g.ask().body == name.encode()
+
+
+@test("gateway")
+def rules_by_method_and_header():
+    a, b, c = Backend("a"), Backend("b"), Backend("c")
+    rules = [{"backends": to("a")}, {"matches": [{"method": "POST"}, {"path_exact": "/b"}], "backends": to("b")},
+             {"matches": [{"headers": {"X-Beta": "1"}, "query": {"v": "2"}}], "backends": to("c")}]
+    with Gateway({"a": [a], "b": [b], "c": [c]}, rules) as g:
+        for scheme in ("http", "https"):
+            assert g.ask(scheme=scheme).body == b"a"
+            assert g.ask("POST", scheme=scheme, body=b"").body == b"b"
+            assert g.ask(path="/b?x=1", scheme=scheme).body == b"b" and g.ask(path="/b/", scheme=scheme).body == b"a"
+            assert g.ask(path="/?v=2", headers={"x-beta": "1"}, scheme=scheme).body == b"c"
+            assert g.ask(path="/?v=2", scheme=scheme).body == b"a"
+
+
+@test("gateway")
+def rules_share_out_by_weight():
+    a, b = Backend("a"), Backend("b")
+    rules = [{"backends": [{"service": "a", "weight": 3}, {"service": "b"}]}]
+    with Gateway({"a": [a], "b": [b]}, rules) as g:
+        c = g.client()
+        got = [g.ask(c=c).body for _ in range(400)]
+        assert 250 < got.count(b"a") < 350, got.count(b"a")
+
+
+@test("gateway")
+def no_endpoints_is_500_or_503():
+    a = Backend("a")
+    rules = [{"matches": [{"path": "/none"}]}, {"matches": [{"path": "/empty"}], "backends": to("empty")},
+             {"matches": [{"path": "/zero"}], "backends": to("zero")}, {"backends": to("a")}]
+    services = {"a": [a], "empty": [], "zero": {"endpoints": [endpoint(a.port, 0)]}}
+    with Gateway(services, rules) as g:
+        c = g.client()
+        for path, want in (("/none", 500), ("/empty", 503), ("/zero", 503), ("/", 200)):
+            assert g.ask(path=path, c=c).status == want, path
+
+
+def on_both(f):
+    def run():
+        for scheme in ("http", "https"):
+            f(scheme)
+    run.__name__ = f.__name__
+    return run
+
+
+@test("gateway")
+@on_both
+def sets_adds_and_removes_headers(scheme):
+    a = Backend("a")
+    rules = [{"backends": to("a"),
+              "request_headers": {"set": {"X-Set": "new"}, "add": {"X-Add": "2"}, "remove": ["X-Gone"]},
+              "response_headers": {"set": {"Content-Type": "text/x"}, "add": {"Set-Cookie": "c=3"}, "remove": ["x-none"]}}]
+    with Gateway({"a": [a]}, rules) as g:
+        sent = {"x-set": "old", "X-ADD": "1", "x-gone": "1", "X-Stays": "1"}
+        r = g.ask(scheme=scheme, path="/cookies", headers=sent)
+        got = [(k.lower(), v) for k, v in a.seen[-1][2]]
+        assert [v for k, v in got if k == "x-set"] == ["new"] and [v for k, v in got if k == "x-add"] == ["1", "2"], got
+        assert not [v for k, v in got if k == "x-gone"] and ("x-stays", "1") in got, got
+        assert r.headers.get_all("Set-Cookie") == ["a=1", "b=2", "c=3"], r.headers.items()
+        r = g.ask(scheme=scheme)
+        assert r.headers.get_all("Content-Type") == ["text/x"] and r.body == b"a", r.headers.items()
+
+
+@test("gateway")
+@on_both
+def rewrites_the_path_and_host(scheme):
+    a = Backend("a")
+    rules = [{"matches": [{"path": "/v1"}, {"path": "/old/v1"}], "backends": to("a"), "rewrite": {"prefix": "/", "host": "inner.test"}},
+             {"matches": [{"path": "/one"}], "backends": to("a"), "rewrite": {"path": "/other"}}]
+    with Gateway({"a": [a]}, rules) as g:
+        c = g.client(scheme)
+        for path, want in (("/v1/x?q=/v1", "/x?q=/v1"), ("/v1", "/"), ("/old/v1/y", "/y"), ("/one/two?q", "/other?q")):
+            assert g.ask("POST", path, body=b"body", c=c).body == b"body"
+            _, target, headers, _ = a.seen[-1]
+            get = dict(headers)
+            assert target == want and get["X-Forwarded-Host"] == "localhost", a.seen[-1]
+            assert get["Host"] == ("localhost" if path[1] == "o" and path[2] == "n" else "inner.test"), a.seen[-1]
+
+
+@test("gateway")
+@on_both
+def redirects(scheme):
+    rules = [{"redirect": {"scheme": "https", "status": 301}},
+             {"matches": [{"path": "/docs"}], "redirect": {"host": "docs.test", "prefix": "/d", "status": 308}}]
+    with Gateway({}, rules) as g:
+        c = g.client(scheme)
+        port = g.http if scheme == "http" else g.https
+        for method, path, status, want in (
+                ("GET", "/a?b=c", 301, "https://localhost/a?b=c"), ("HEAD", "/", 301, "https://localhost/"),
+                ("GET", "/docs/x?y", 308, f"{scheme}://docs.test:{port}/d/x?y")):
+            r = g.ask(method, path, host=f"localhost:{port}", c=c)
+            assert (r.status, r.headers["Location"]) == (status, want), (r.status, r.headers.items())
+            assert r.headers["Connection"] == "keep-alive"
+        assert g.ask("POST", "/", body=b"x" * 100000, scheme=scheme).status == 301
+
+
+@test("gateway")
+def refused_requests_in_a_row():
+    a = Backend("a")
+    rules = [{"matches": [{"path": "/a"}], "backends": to("a")}, {"matches": [{"path": "/r"}], "redirect": {"scheme": "https"}}]
+    with Gateway({"a": [a]}, rules) as g:
+        with socket.create_connection(("127.0.0.1", g.http), 5) as s:
+            one = "GET %s HTTP/1.1\r\nHost: h\r\n\r\n"
+            s.sendall("".join(one % p for p in ("/none", "/r/1", "/none", "/a")).encode() + b"GET /r HTTP/1.0\r\n\r\n")
+            got = b""
+            while (more := s.recv(65536)):
+                got += more
+        assert re.findall(rb"HTTP/1.1 (\d+)", got) == [b"404", b"302", b"404", b"200", b"400"], got
+
+
+@test("gateway")
+@on_both
+def reload_changes_routes(scheme):
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    with Gateway({"a": [a], "b": [b]}, [{"backends": to("a")}]) as g:
+        c = g.client(scheme)
+        assert g.ask(c=c).body == b"a"
+        g.conf["routes"][0]["rules"][0]["backends"] = to("b")
+        g.reload()
+        assert g.ask(c=c).body == b"b" and g.ask(scheme=scheme).body == b"b"
+
+
+@test("gateway")
+@on_both
+def reload_finishes_what_was_begun(scheme):
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        c = g.client(scheme)
+        c.request("GET", "/big", headers={"Host": "localhost"})
+        r = c.getresponse()
+        got = r.read(1000)
+        g.reload(services={"other": {"endpoints": []}}, routes=[{"name": "new", "rules": [{"redirect": {"scheme": "https"}}]}])
+        assert g.ask(scheme=scheme).status == 302
+        assert got + r.read() == BIG
+        assert g.ask(c=c).status == 302
+
+
+@test("gateway")
+def a_broken_file_changes_nothing():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        good = g.path.read_text()
+        for text, want in ((good[:len(good) // 2], "not valid JSON"), (good.replace('"rules"', '"rulez"'), "routes[0].rulez: unknown setting"),
+                           (good.replace("default.pem", "none.pem"), "cannot read"), ("", "not valid JSON")):
+            g.path.write_text(text)
+            line = g.reload_as_is("reload refused: ")
+            assert want in line and g.ask().body == b"a" and g.ask(scheme="https").body == b"a", line
+        g.path.unlink()
+        g.reload_as_is("reload refused: config: cannot read")
+        assert g.ask().body == b"a"
+        g.reload()
+
+
+@test("gateway")
+def reload_reads_certificates_again():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        folder = pathlib.Path(g.folder)
+        for kind in ("pem", "key.pem"):
+            shutil.copy(DATA / f"default.{kind}", folder / f"cert.{kind}")
+        g.reload(certificates=[{"cert": str(folder / "cert.pem"), "key": str(folder / "cert.key.pem")}])
+        c = g.client("https")
+        assert g.ask(c=c).body == b"a"
+        for kind in ("pem", "key.pem"):
+            shutil.copy(DATA / f"a.{kind}", folder / f"cert.{kind}")
+
+        def names():
+            unchecked = ssl.create_default_context()
+            unchecked.check_hostname, unchecked.verify_mode = False, ssl.CERT_NONE
+            with socket.create_connection(("127.0.0.1", g.https), 5) as raw, unchecked.wrap_socket(raw) as s:
+                return s.getpeercert(True)
+        before = names()
+        g.reload_as_is()
+        assert names() != before and g.ask(c=c).body == b"a"
+
+
+@test("gateway")
+def reload_opens_and_closes_listeners():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        old, new = g.conf["listeners"], free_port()
+        c = g.client()
+        assert g.ask(c=c).headers["Connection"] == "keep-alive"
+        with socket.create_server(("127.0.0.1", 0)) as taken:
+            other = free_port()
+            g.reload("reload refused: cannot listen on", listeners=old + [
+                {"name": "x", "address": f"127.0.0.1:{other}"}, {"name": "y", "address": "127.0.0.1:%d" % taken.getsockname()[1]}])
+            try:
+                socket.create_connection(("127.0.0.1", other), 2).close()
+                raise AssertionError("half of a refused reload is in use")
+            except ConnectionRefusedError:
+                pass
+        assert g.ask(c=c).body == b"a"
+        g.reload(listeners=[{"name": "new", "address": f"127.0.0.1:{new}"}, old[1]])
+        assert g.ask(c=c).headers["Connection"] == "close"
+        try:
+            socket.create_connection(("127.0.0.1", g.http), 2).close()
+            raise AssertionError("the old listener is still open")
+        except ConnectionRefusedError:
+            pass
+        assert g.ask(scheme="https").body == b"a"
+        first, g.http = g.http, new
+        assert g.ask().body == b"a"
+        # The same address again, and with the other protocol.
+        g.reload(listeners=[{"name": "new", "address": f"127.0.0.1:{new}", "protocol": "https"}, {"name": "old", "address": f"127.0.0.1:{first}"}])
+        g.http, g.https = first, new
+        assert g.ask().body == b"a" and g.ask(scheme="https").body == b"a"
+
+
+@test("gateway")
+def reload_keeps_backend_connections():
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    with Gateway({"a": [a], "b": [b]}, [{"matches": [{"path": "/b"}], "backends": to("b")}, {"backends": to("a")}]) as g:
+        c = g.client()
+        for _ in range(3):
+            assert g.ask(c=c).body == b"a" and g.ask(path="/b", c=c).body == b"b"
+        assert (a.connections, b.connections) == (1, 1)
+        del g.conf["services"]["b"]
+        g.reload(routes=[{"name": "all", "rules": [{"backends": to("a")}]}])
+        assert g.ask(c=c).body == b"a" and a.connections == 1
+        time.sleep(0.2)
+        assert b.closed == 1, "the connection to a backend that is gone stays open"
+
+
+@test("gateway")
+def files_are_not_watched():
+    a, b = Backend("a"), Backend("b")
+    with Gateway({"a": [a], "b": [b]}, [{"backends": to("a")}]) as g:
+        g.conf["routes"][0]["rules"][0]["backends"] = to("b")
+        g.write()
+        end = time.time() + 3
+        while time.time() < end:
+            assert g.ask().body == b"a"
+            time.sleep(0.05)
+        g.reload_as_is()
+        assert g.ask().body == b"b"
+
+
+@test("gateway")
+def a_hundred_reloads_under_load():
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    with Gateway({"x": [a]}, [{"backends": to("x")}]) as g:
+        done, bad, count = threading.Event(), [], [0]
+
+        def load(scheme, kept):
+            c = g.client(scheme)
+            while not done.is_set():
+                try:
+                    r = g.ask("GET" if kept else "POST", scheme=scheme, body=None if kept else b"x", c=c if kept else None)
+                    if r.status != 200 or r.body not in (b"a", b"b", b"x"):
+                        bad.append((r.status, r.body))
+                    count[0] += 1
+                except Exception as e:
+                    bad.append(repr(e))
+                    c = g.client(scheme)
+        threads = [threading.Thread(target=load, args=(s, k)) for s in ("http", "https") for k in (True, False) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for i in range(100):
+            ends = [[a], [b], [a, b]][i % 3]
+            g.reload(services={"x": {"endpoints": [endpoint(e.port) for e in ends]}})
+        done.set()
+        for t in threads:
+            t.join()
+        assert not bad and count[0] > 500, (count[0], len(bad), bad[:5])
+
+
+HEALTH = {"path": "/health", "interval_ms": 100, "timeout_ms": 300}
+
+
+def bodies(g, n=20):
+    c = g.client()
+    return {g.ask(c=c).body for _ in range(n)}
+
+
+def soon(what, seconds=5):
+    end = time.time() + seconds
+    while not what():
+        assert time.time() < end, "it never happened"
+        time.sleep(0.02)
+
+
+@test("gateway")
+def a_sick_endpoint_gets_no_traffic_and_comes_back():
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    ends = [endpoint(a.port), endpoint(b.port)]
+    with Gateway({"x": {"endpoints": ends, "health": HEALTH}}, [{"backends": to("x")}]) as g:
+        assert bodies(g) == {b"a", b"b"}
+        a.sick = "yes"
+        soon(lambda: bodies(g) == {b"b"})
+        assert bodies(g, 100) == {b"b"}
+        # A reload does not forget it.
+        g.reload()
+        assert bodies(g, 100) == {b"b"}
+        a.sick = None
+        soon(lambda: bodies(g) == {b"a", b"b"})
+
+
+@test("gateway")
+def all_sick_is_503():
+    a = Backend("a")
+    a.sick = "yes"
+    with Gateway({"x": {"endpoints": [endpoint(a.port)], "health": HEALTH}}, [{"backends": to("x")}]) as g:
+        assert g.ask().status == 200
+        soon(lambda: g.ask().status == 503)
+        g.reload(services={"x": {"endpoints": [endpoint(a.port)]}})
+        assert g.ask().status == 200
+
+
+@test("gateway")
+def a_check_that_hangs_holds_up_no_other():
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    a.sick, b.sick = "hang", "yes"
+    services = {n: {"endpoints": [endpoint(s.port)], "health": HEALTH} for n, s in (("a", a), ("b", b))}
+    with Gateway(services, [{"matches": [{"path": "/a"}], "backends": to("a")}, {"backends": to("b")}]) as g:
+        soon(lambda: g.ask().status == 503, 1)
+        soon(lambda: g.ask(path="/a").status == 503, 3)
+
+
+@test("gateway")
+def checks_without_a_path_only_connect():
+    dead, a = free_port(), Backend("a", keep=True)
+    health = {"interval_ms": 100}
+    services = {"x": {"endpoints": [endpoint(dead), endpoint(a.port)], "health": health}, "y": {"endpoints": [endpoint(dead)], "health": health}}
+    with Gateway(services, [{"matches": [{"path": "/y"}], "backends": to("y")}, {"backends": to("x")}]) as g:
+        soon(lambda: g.ask(path="/y").status == 503)
+        Backend("back", port=dead)
+        soon(lambda: g.ask(path="/y").body == b"back")
+
+
+@test("gateway")
+def refusing_endpoints_are_left_alone():
+    # Connecting to a listener with a full queue takes until the time limit, which tells the two cases apart.
+    full, a = socket.create_server(("127.0.0.1", 0), backlog=0), Backend("a", keep=True)
+    fill = [socket.socket() for _ in range(4)]
+    for s in fill:
+        s.setblocking(False)
+        s.connect_ex(full.getsockname())
+    time.sleep(0.2)
+    port = full.getsockname()[1]
+    services = {"x": {"endpoints": [endpoint(port, 1000), endpoint(a.port)]}, "alone": {"endpoints": [endpoint(port)]}}
+    with Gateway(services, [{"matches": [{"path": "/alone"}], "backends": to("alone")}, {"backends": to("x")}], timeouts={"connect_ms": 200}) as g:
+        c = g.client()
+        times = []
+        for _ in range(8):
+            start = time.time()
+            assert g.ask(c=c).body == b"a"
+            times.append(time.time() - start)
+        assert min(times[:3]) > 0.19 and max(times[3:]) < 0.1, times
+        # With nobody else there it is tried anyway.
+        start = time.time()
+        assert [g.ask(path="/alone", c=c).status for _ in range(5)] == [502] * 5
+        assert time.time() - start > 0.9
+
+
+def pair(retry=None, **limits):
+    """A gateway in front of a and b."""
+    a, b = Backend("a", keep=True), Backend("b", keep=True)
+    rule = {"backends": to("x")} | ({"retry": retry} if retry else {}) | ({"timeouts": limits} if limits else {})
+    return a, b, Gateway({"x": [a, b]}, [rule])
+
+
+@test("gateway")
+@on_both
+def retries_a_503_on_the_other_endpoint(scheme):
+    a, b, g = pair({"attempts": 1})
+    with g:
+        c = g.client(scheme)
+        assert {g.ask(path="/fails-on-a", c=c).status for _ in range(30)} == {200}
+        assert len(a.seen) > 3 and len(b.seen) == 30
+
+
+@test("gateway")
+def without_retries_a_503_is_passed_on():
+    a, b, g = pair()
+    with g:
+        assert {g.ask(path="/fails-on-a").status for _ in range(30)} == {200, 503} and len(a.seen) + len(b.seen) == 30
+
+
+@test("gateway")
+def posts_are_not_retried():
+    a, b, g = pair({"attempts": 3})
+    with g:
+        got = [g.ask(m, "/fails-on-a", body=body).status for m, body in (("POST", b"x"), ("POST", b""), ("GET", b"x")) for _ in range(20)]
+        assert set(got) == {200, 503} and len(a.seen) + len(b.seen) == 60
+
+
+@test("gateway")
+def the_last_answer_is_passed_on():
+    a, b, g = pair({"attempts": 2, "on": [503]})
+    with g:
+        r = g.ask(path="/fails")
+        assert r.status == 503 and r.body in (b"a", b"b") and len(a.seen) + len(b.seen) == 3 and a.seen and b.seen
+        # 502 is not on the list.
+        assert g.ask(path="/nonsense").status == 502 and len(a.seen) + len(b.seen) == 4
+
+
+@test("gateway")
+def broken_answers_are_retried():
+    a, b, g = pair({"attempts": 1})
+    with g:
+        assert g.ask(path="/nonsense").status == 502 and len(a.seen) == len(b.seen) == 1
+
+
+@test("gateway")
+def no_retry_after_the_answer_began():
+    a, b, g = pair({"attempts": 3})
+    with g:
+        try:
+            g.ask(path="/dies")
+            raise AssertionError("a short answer looks whole")
+        except http.client.IncompleteRead as e:
+            assert e.partial == b"only this"
+        assert len(a.seen) + len(b.seen) == 1
+
+
+@test("gateway")
+@on_both
+def the_request_limit_is_504(scheme):
+    a, b, g = pair({"attempts": 5}, request_ms=300)
+    with g:
+        c = g.client(scheme)
+        start = time.time()
+        assert g.ask(path="/slow", c=c).status == 504
+        assert 0.25 < time.time() - start < 0.6
+        assert g.ask(c=c).status == 200
+
+
+@test("gateway")
+@on_both
+def the_limit_cuts_an_answer_that_has_begun(scheme):
+    a, b, g = pair(request_ms=500)
+    with g:
+        start = time.time()
+        try:
+            g.ask(path="/dribble", scheme=scheme)
+            raise AssertionError("it came whole")
+        except (http.client.IncompleteRead, ssl.SSLError):
+            pass
+        assert 0.4 < time.time() - start < 0.9
+
+
+@test("gateway")
+def the_limit_covers_a_slow_upload():
+    a, b, g = pair(request_ms=400)
+    with g, socket.create_connection(("127.0.0.1", g.http), 5) as s:
+        s.sendall(b"POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\n1")
+        start = time.time()
+        assert s.recv(100).startswith(b"HTTP/1.1 504") and 0.3 < time.time() - start < 0.8
+
+
+@test("gateway")
+def the_backend_limit_allows_a_retry():
+    a, b, g = pair({"attempts": 1}, backend_ms=300, request_ms=3000)
+    with g:
+        for _ in range(8):
+            assert g.ask(path="/slow-on-a").body == b"b"
+        assert len(a.seen) > 0
+
+
+def admin(g):
+    """Adds an admin address to the settings. Returns a function that asks there."""
+    port = free_port()
+    g.conf["admin"] = {"address": f"127.0.0.1:{port}"}
+    g.write()
+    g.start()
+
+    def get(path="/metrics"):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        c.request("GET", path)
+        r = c.getresponse()
+        return r.status, r.read().decode()
+    return get
+
+
+def numbers(text):
+    return {line.rsplit(" ", 1)[0]: float(line.rsplit(" ", 1)[1]) for line in text.splitlines() if line and line[0] != "#"}
+
+
+@test("gateway")
+def metrics_count_what_happened():
+    a, dead = Backend("a", keep=True), free_port()
+    services = {"a": [a], "x": {"endpoints": [endpoint(a.port), endpoint(dead, 1000)]}, "sick": {"endpoints": [endpoint(dead)], "health": HEALTH}}
+    routes = [{"name": "main", "hosts": ["localhost"], "rules": [{"matches": [{"path": "/x"}], "backends": to("x")},
+                                                               {"backends": to("a"), "retry": {"attempts": 2, "on": [503]}}]},
+              {"name": "to", "hosts": ["r.test"], "rules": [{"redirect": {"scheme": "https"}}]}]
+    with Gateway(services, routes=routes, start=False) as g:
+        get = admin(g)
+        c, s = g.client(), g.client("https")
+        for _ in range(7):
+            assert g.ask(c=c).status == 200
+        for _ in range(3):
+            assert g.ask(c=s).status == 200
+        assert g.ask(path="/fails", c=c).status == 503 and g.ask(host="r.test", c=c).status == 302
+        assert g.ask(host="none.test", c=c).status == 404 and g.ask(path="/x", c=c).status == 200
+        assert raw_to(g.http, b"nonsense\r\n\r\n").startswith(b"HTTP/1.1 400")
+        assert raw_to(g.https, b"GET / HTTP/1.1\r\n\r\n")[:1] == b"\x15"
+        soon(lambda: numbers(get()[1])[f'pleb_gateway_endpoint_up{{service="sick",endpoint="127.0.0.1:{dead}"}}'] == 0)
+        # Counts may take a fifth of a second to show up.
+        soon(lambda: numbers(get()[1])['pleb_gateway_request_duration_seconds_count{route="main"}'] == 12)
+        n = numbers(get()[1])
+
+        def requests(listener, route, status):
+            return n.get(f'pleb_gateway_requests_total{{listener="{listener}",route="{route}",status="{status}"}}', 0)
+        assert (requests("web", "main", 200), requests("secure", "main", 200), requests("web", "main", 503)) == (8, 3, 1), n
+        assert (requests("web", "to", 302), requests("web", "", 404), requests("web", "", 400)) == (1, 1, 1), n
+        assert n['pleb_gateway_request_duration_seconds_count{route="main"}'] == 12
+        assert 0 < n['pleb_gateway_request_duration_seconds_sum{route="main"}'] < 5
+
+        def end(what, service, port):
+            return n[f'pleb_gateway_{what}{{service="{service}",endpoint="127.0.0.1:{port}"}}']
+        assert (end("attempts_total", "a", a.port), end("retries_total", "a", a.port), end("attempt_failures_total", "a", a.port)) == (13, 2, 0)
+        assert end("attempts_total", "x", a.port) == 1 and end("attempts_total", "x", dead) == end("attempt_failures_total", "x", dead)
+        assert end("endpoint_up", "a", a.port) == 1
+        assert n["pleb_gateway_connections"] == 2 and n["pleb_gateway_reload_success"] == 1 and time.time() - n["pleb_gateway_reload_timestamp_seconds"] < 60
+        assert n['pleb_gateway_tls_handshakes_total{result="ok"}'] == 1 and n['pleb_gateway_tls_handshakes_total{result="failed"}'] == 1
+        c.close()
+        s.close()
+        soon(lambda: numbers(get()[1])["pleb_gateway_connections"] == 0)
+
+
+def raw_to(port, data):
+    with socket.create_connection(("127.0.0.1", port), 5) as s:
+        s.sendall(data)
+        out = b""
+        while (got := s.recv(65536)):
+            out += got
+        return out
+
+
+@test("gateway")
+def metrics_never_go_down_on_reload():
+    a, b = Backend("a"), Backend("b")
+    with Gateway({"a": [a], "b": [b]}, [{"backends": to("a")}], start=False) as g:
+        get = admin(g)
+        for _ in range(5):
+            g.ask()
+        time.sleep(0.3)
+        before = numbers(get()[1])
+        g.conf["services"] = {"b": g.conf["services"]["b"]}
+        g.conf["listeners"].reverse()
+        g.reload(routes=[{"name": "first", "hosts": ["new.test"], "rules": [{"backends": to("b")}]}, {"name": "all", "rules": [{"backends": to("b")}]}])
+        g.ask()
+        time.sleep(0.3)
+        after = numbers(get()[1])
+        for k, v in before.items():
+            if "_up" not in k:
+                assert after[k] >= v, (k, v, after[k])
+        assert after['pleb_gateway_requests_total{listener="web",route="all",status="200"}'] == 6
+        assert f'pleb_gateway_endpoint_up{{service="a",endpoint="127.0.0.1:{a.port}"}}' not in after
+        g.path.write_text("{")
+        g.reload_as_is("reload refused")
+        assert numbers(get()[1])["pleb_gateway_reload_success"] == 0
+
+
+@test("gateway")
+def labels_ignore_clients():
+    a = Backend("a")
+    with Gateway({"a": [a]}, routes=[{"name": "a", "hosts": ["a.test"], "rules": [{"backends": to("a")}]}], start=False) as g:
+        get = admin(g)
+        c = g.client()
+        assert g.ask(host="x", c=c).status == 404
+        soon(lambda: 'status="404"} 1' in get()[1])
+        lines = len(get()[1].splitlines())
+        for i in range(1000):
+            assert g.ask("M%d" % i, f"/{i}", host=f"h{i}.test", c=c).status == 404
+        soon(lambda: 'status="404"} 1001' in get()[1])
+        assert len(get()[1].splitlines()) == lines
+
+
+@test("gateway")
+def ready_until_stopping():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}], start=False) as g:
+        get = admin(g)
+        assert [get(p)[0] for p in ("/readyz", "/healthz", "/", "/metrics?x")] == [200, 200, 404, 404]
+        c = g.client()
+        c.request("GET", "/slow", headers={"Host": "h"})
+        time.sleep(0.2)
+        g.proc.send_signal(signal.SIGTERM)
+        time.sleep(0.2)
+        assert [get(p)[0] for p in ("/readyz", "/healthz")] == [503, 200]
+        assert c.getresponse().read() == b"a" and g.proc.wait(5) == 0
+
+
+def log_lines(g):
+    return [json.loads(line) for line in g.said("out").splitlines()]
+
+
+@test("gateway")
+def logs_each_request():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"matches": [{"path": "/a"}], "backends": to("a")}], start=False) as g:
+        g.conf["routes"][0]["name"] = 'say "all"'
+        g.start_again()
+        c = g.client()
+        assert g.ask("POST", "/a/b?secret=1", host="H:80", body=b"12345", c=c).status == 200
+        assert g.ask(path="/caf%C3%A9", c=c).status == 404
+        raw_to(g.http, b"what\r\n\r\n")
+        try:
+            g.ask(path="/a/dies", scheme="https")
+        except (http.client.IncompleteRead, ssl.SSLError):
+            pass
+        soon(lambda: len(log_lines(g)) == 4)
+        # Each thread hands over its own lines, so they are not in order.
+        one, two, three, four = (next(e for e in log_lines(g) if e["path"] == p) for p in ("/a/b", "/caf%C3%A9", "", "/a/dies"))
+        assert "secret" not in g.said("out")
+        assert (one["client"], one["listener"], one["route"], one["method"], one["host"], one["path"], one["status"]) == (
+            "127.0.0.1", "web", 'say "all"', "POST", "H:80", "/a/b", 200), one
+        assert one["received"] > 5 and one["sent"] > 5 and 0 < one["duration_ms"] < 5000 and one["attempts"] == 1 and one["problem"] == ""
+        assert one["endpoint"] == f"127.0.0.1:{a.port}"
+        when = datetime.datetime.fromisoformat(one["time"].replace("Z", "+00:00")).timestamp()
+        assert abs(time.time() - when) < 10, one["time"]
+        assert (two["status"], two["path"], two["route"], two["endpoint"], two["problem"]) == (404, "/caf%C3%A9", "", "", "no rule is for this")
+        assert three["status"] == 400 and three["problem"] == "the request is malformed"
+        assert four["listener"] == "secure" and four["status"] == 200
+        g.reload(log={"access": "off"})
+        assert g.ask(path="/a").status == 200
+        time.sleep(0.3)
+        assert len(log_lines(g)) == 4
+
+
+@test("gateway")
+def problems_are_logged():
+    a, dead = Backend("a"), free_port()
+    services = {"a": [a], "dead": {"endpoints": [endpoint(dead)]}, "none": []}
+    rules = [{"matches": [{"path": f"/{n}"}], "backends": to(n)} for n in ("dead", "none")] + [{"backends": to("a"), "timeouts": {"request_ms": 300}}]
+    with Gateway(services, rules) as g:
+        for path in ("/dead", "/none", "/slow", "/nonsense", "/dies"):
+            try:
+                g.ask(path=path)
+            except http.client.IncompleteRead:
+                pass
+        c = g.client()
+        c.request("POST", "/", headers={"Host": "h", "Content-Length": "10"})
+        c.sock.sendall(b"12")
+        time.sleep(0.1)
+        c.close()
+        soon(lambda: len(log_lines(g)) == 6)
+        assert sorted((e["status"], e["problem"]) for e in log_lines(g)) == sorted([
+            (502, "no endpoint takes connections"), (503, "no endpoint is up"), (504, "the backend did not answer in time"),
+            (502, "the backend sent no proper answer"), (200, "the answer was cut off"), (499, "the client went away")]), log_lines(g)
+
+
+@test("gateway")
+def the_log_is_complete_after_stopping():
+    a = Backend("a", keep=True)
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        def many(n):
+            c = g.client()
+            for _ in range(n):
+                g.ask(c=c)
+        threads = [threading.Thread(target=many, args=(500,)) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        g.proc.send_signal(signal.SIGTERM)
+        assert g.proc.wait(12) == 0 and len(log_lines(g)) == 4000
+
+
+@test("gateway")
+def a_blocked_log_does_not_hold_up_traffic():
+    a = Backend("a", keep=True)
+    with Gateway({"a": [a]}, [{"backends": to("a")}], start=False) as g:
+        reader, g.stdout = os.pipe()
+        get = admin(g)
+        os.close(g.stdout)
+        path = "/" + "x" * 30000
+
+        def many():
+            c = g.client()
+            for _ in range(150):
+                assert g.ask(path=path, c=c).status == 200
+        threads = [threading.Thread(target=many) for _ in range(8)]
+        start = time.time()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert time.time() - start < 20
+        lost = numbers(get()[1])["pleb_gateway_log_lines_lost_total"]
+        assert lost > 0, lost
+        # And when nobody is there at all any more.
+        os.close(reader)
+        assert g.ask().status == 200
+        time.sleep(0.3)
+        assert g.ask().status == 200
+        g.proc.send_signal(signal.SIGTERM)
+        assert g.proc.wait(5) == 0
+
+
+def upgrade(g, scheme="http", path="/ws", more="Upgrade: websocket\r\nConnection: Upgrade\r\n", early=b""):
+    """Asks for a WebSocket. Returns the socket, the head of the answer, and what came after it."""
+    raw_socket = socket.create_connection(("127.0.0.1", g.http if scheme == "http" else g.https), 10)
+    s = raw_socket if scheme == "http" else context(["http/1.1"]).wrap_socket(raw_socket, server_hostname="localhost")
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: h\r\n{more}Sec-WebSocket-Key: k\r\n\r\n".encode() + early)
+    got = b""
+    while b"\r\n\r\n" not in got:
+        part = s.recv(65536)
+        assert part, got
+        got += part
+    head, rest = got.split(b"\r\n\r\n", 1)
+    return s, head.decode(), rest
+
+
+def read_n(s, n, have=b""):
+    while len(have) < n:
+        part = s.recv(1 << 20)
+        assert part, f"the end after {len(have)} bytes"
+        have += part
+    return have
+
+
+@test("gateway")
+@on_both
+def websocket_echo(scheme):
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}], start=False) as g:
+        get = admin(g)
+        s, head, rest = upgrade(g, scheme)
+        lines = head.lower().split("\r\n")
+        assert lines[0].startswith("http/1.1 101 ") and "upgrade: websocket" in lines and "connection: upgrade" in lines and "sec-websocket-accept: x" in lines, head
+        assert read_n(s, 2, rest) == b"hi"
+        assert dict(a.seen[-1][2])["Sec-WebSocket-Key"] == "k" and dict(a.seen[-1][2])["X-Forwarded-Proto"] == scheme
+        for text in (b"one", b"two"):
+            s.sendall(text)
+            assert s.recv(100) == text
+        assert numbers(get()[1])["pleb_gateway_tunnels"] == 1
+        # Neither side reads before it has sent everything.
+        sender = threading.Thread(target=s.sendall, args=(BIG,))
+        sender.start()
+        time.sleep(0.3)
+        assert read_n(s, len(BIG)) == BIG
+        sender.join()
+        s.sendall(b"bye")
+        assert read_n(s, 8) == b"farewell" and s.recv(100) == b""
+        s.close()
+        soon(lambda: numbers(get()[1])["pleb_gateway_tunnels"] == 0 and numbers(get()[1])["pleb_gateway_connections"] == 0)
+        n = numbers(get()[1])
+        assert n[f'pleb_gateway_requests_total{{listener="{"web" if scheme == "http" else "secure"}",route="all",status="101"}}'] == 1
+        soon(lambda: len(log_lines(g)) == 1)
+        line = log_lines(g)[0]
+        assert line["status"] == 101 and line["received"] > len(BIG) and line["sent"] > len(BIG) and line["duration_ms"] > 300, line
+
+
+@test("gateway")
+def half_closed_tunnel():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        s, _, rest = upgrade(g)
+        read_n(s, 2, rest)
+        s.sendall(b"last words")
+        s.shutdown(socket.SHUT_WR)
+        got = b""
+        while (part := s.recv(100)):
+            got += part
+        assert got == b"last words!"
+        # A client that is gone takes the backend's connection with it.
+        closed = a.closed
+        s, _, rest = upgrade(g)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        s.close()
+        soon(lambda: a.closed == closed + 1)
+
+
+@test("gateway")
+@on_both
+def a_refused_upgrade_is_an_ordinary_answer(scheme):
+    a = Backend("a", keep=True)
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        s, head, rest = upgrade(g, scheme, path="/hello")
+        assert head.startswith("HTTP/1.1 200 ") and "Connection: keep-alive" in head and read_n(s, 1, rest) == b"a"
+        s.sendall(b"GET / HTTP/1.1\r\nHost: h\r\n\r\n")
+        assert s.recv(1000).startswith(b"HTTP/1.1 200 ")
+
+
+@test("gateway")
+def early_data_waits_for_the_101():
+    a = Backend("a", keep=True)
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        s, head, rest = upgrade(g, early=b"early")
+        assert head.startswith("HTTP/1.1 101 ") and read_n(s, 7, rest) == b"hiearly" and a.early is False
+        # What looks like another request does not become one if the answer is no.
+        before = len(a.seen)
+        s, head, rest = upgrade(g, path="/no", early=b"GET /smuggled HTTP/1.1\r\nHost: h\r\n\r\n")
+        assert head.startswith("HTTP/1.1 200 ") and "Connection: close" in head
+        while (part := s.recv(1000)):
+            rest += part
+        assert rest == b"a" and [x[1] for x in a.seen[before:]] == ["/no"]
+
+
+@test("gateway")
+def h2c_is_never_passed_on():
+    a = Backend("a", keep=True)
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        for more in ("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAA\r\n", "Connection: Upgrade\r\nUpgrade: websocket, h2c\r\n"):
+            _, head, _ = upgrade(g, path="/", more=more)
+            names = [k.lower() for k, _ in a.seen[-1][2]]
+            assert head.startswith("HTTP/1.1 200 ") and not {"upgrade", "http2-settings", "connection"} & set(names), names
+
+
+@test("gateway")
+def an_unasked_101_is_502():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        assert g.ask(path="/unasked-101").status == 502
+        assert upgrade(g, path="/101-to-h2c")[1].startswith("HTTP/1.1 502 ")
+
+
+@test("gateway")
+@on_both
+def quiet_tunnels_end(scheme):
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a"), "timeouts": {"request_ms": 500}}], timeouts={"tunnel_idle_ms": 1200, "progress_ms": 300}) as g:
+        s, _, rest = upgrade(g, scheme)
+        read_n(s, 2, rest)
+        for _ in range(3):
+            time.sleep(0.7)
+            s.sendall(b"still here")
+            assert s.recv(100) == b"still here"
+        start = time.time()
+        assert s.recv(100) == b"" and 1 < time.time() - start < 2
+
+
+@test("gateway")
+def tunnels_end_when_stopping():
+    a = Backend("a")
+    with Gateway({"a": [a]}, [{"backends": to("a")}]) as g:
+        s, _, rest = upgrade(g)
+        read_n(s, 2, rest)
+        g.reload(services={"b": {"endpoints": []}}, routes=[{"name": "b", "rules": [{"backends": to("b")}]}])
+        s.sendall(b"after a reload")
+        assert s.recv(100) == b"after a reload"
+        start = time.time()
+        g.proc.send_signal(signal.SIGTERM)
+        assert s.recv(100) == b"" and g.proc.wait(5) == 0 and time.time() - start < 2
+
+
+@test("gateway")
+def damaged_settings_stop_nothing():
+    rnd = random.Random(11)
+    a = Backend("a", keep=True)
+    example = (DIR / "example.toml").read_text().replace("testdata/", str(DATA) + "/")
+    full = json.dumps({"listeners": listeners(1, 2), "certificates": CERTIFICATES, "admin": {"address": "[::1]:9"}, "log": {"access": "off"},
+                       "services": {"a": {"endpoints": [endpoint(a.port)], "health": HEALTH}},
+                       "routes": [{"name": "r", "hosts": ["*.x.test"], "rules": [
+                           {"matches": [{"path": "/a", "method": "GET", "headers": {"a": "b"}, "query": {"c": "d"}}], "backends": to("a"), "retry": {"on": [503]},
+                            "request_headers": {"set": {"x": "\u00e9"}, "remove": ["y"]}, "rewrite": {"prefix": "/b"}, "timeouts": {"request_ms": 5}},
+                           {"redirect": {"port": 81, "path": "/"}}]}]})
+    with tempfile.TemporaryDirectory() as folder:
+        def one(job):
+            i, text = job
+            path = pathlib.Path(folder) / f"{i}{'.toml' if i % 2 else '.json'}"
+            path.write_bytes(text)
+            r = subprocess.run([DIR / "bin" / "main", "check", "--config", str(path)], capture_output=True, timeout=20)
+            return r.returncode, r.stdout + r.stderr, text
+        jobs = []
+        for i in range(1500):
+            b = bytearray((example if i % 2 else full).encode())
+            for _ in range(rnd.randint(1, 4)):
+                at = rnd.randrange(len(b))
+                b[at:at + rnd.choice([0, 1, 1, 5])] = rnd.choice([b"", b"\xff", b"\x00", b"{", b"}", b"[", b"]", b'"', b"=", b"\n", b"-", b"9999999999999999", b"null", b"\xc3\xa9"])
+            jobs.append((i, bytes(b)))
+        with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            for status, said, text in pool.map(one, jobs):
+                assert status in (0, 1) and (b" is good" in said or b"config: " in said), (status, said, text)
+
+
+def need_ipv6():
+    try:
+        socket.create_server(("::1", 0), family=socket.AF_INET6).close()
+    except OSError:
+        raise Skip("no IPv6 here") from None
+
+
+@test("gateway")
+@on_both
+def ipv6_from_end_to_end(scheme):
+    need_ipv6()
+    a = Backend("a", keep=True, host="::1")
+    http_port, https_port = free_port(), free_port()
+    doors = [{"name": "web", "address": f"[::]:{http_port}"}, {"name": "secure", "address": f"[::]:{https_port}", "protocol": "https"}]
+    services = {"a": {"endpoints": [{"address": f"[::1]:{a.port}"}], "health": HEALTH}}
+    with Gateway(services, [{"matches": [{"path": "/to"}], "redirect": {"path": "/x"}}, {"backends": to("a")}], listeners=doors) as g:
+        port = http_port if scheme == "http" else https_port
+        g.http, g.https = http_port, https_port
+        for host in ("::1", "127.0.0.1"):
+            c = http.client.HTTPConnection("localhost", port)
+            c.sock = socket.create_connection((host, port), 5)
+            if scheme == "https":
+                c.sock = context().wrap_socket(c.sock, server_hostname="localhost")
+            for _ in range(3):
+                r = g.ask(host=f"[::1]:{port}", c=c)
+                headers = dict(a.seen[-1][2])
+                assert r.body == b"a" and headers["X-Forwarded-For"] == host and headers["Host"] == f"[::1]:{port}", headers
+            assert g.ask(path="/to", host=f"[::1]:{port}", c=c).headers["Location"] == f"{scheme}://[::1]:{port}/x"
+        soon(lambda: len(log_lines(g)) == 8)
+        assert {e["client"] for e in log_lines(g)} == {"::1", "127.0.0.1"} and {e["endpoint"] for e in log_lines(g)} == {f"[::1]:{a.port}", ""}
+        a.sick = "yes"
+        soon(lambda: g.ask().status == 503)
+
+
+def main():
+    groups = [a for a in sys.argv[1:] if a in TESTS] or list(TESTS)
+    only = [a for a in sys.argv[1:] if a not in TESTS]
+    for g in TESTS:
+        TESTS[g] = [f for f in TESTS[g] if not only or f.__name__ in only]
+    for name in {"tls": ["tls_echo"], "proxy": ["main"], "gateway": ["main"]}[groups[0]] if len(groups) == 1 else ["tls_echo", "main"]:
+        build(name)
+    failed = skipped = 0
+    try:
+        for g in groups:
+            for f in TESTS[g]:
+                start = time.time()
+                try:
+                    f()
+                    print(f"PASS  {g}/{f.__name__} ({time.time() - start:.1f}s)", flush=True)
+                except Skip as why:
+                    skipped += 1
+                    print(f"SKIP  {g}/{f.__name__}: {why}", flush=True)
+                except Exception:
+                    failed += 1
+                    print(f"FAIL  {g}/{f.__name__}\n{traceback.format_exc()}", flush=True)
+    finally:
+        if ECHO:
+            ECHO[1].kill()
+        if LB:
+            LB.proc.kill()
+        Gateway.kill_all()
+    print(f"{sum(len(TESTS[g]) for g in groups) - failed - skipped} passed, {failed} failed, {skipped} skipped")
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()

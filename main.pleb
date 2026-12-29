@@ -1,0 +1,404 @@
+import std/flag
+import std/io
+import std/net
+import std/os
+import std/sync
+import std/task
+import std/time
+
+# pleb-gateway: an HTTP/1.x and HTTPS load balancer. Usage: pleb-gateway [serve | check] --config FILE
+
+import admin
+import config
+import health
+import http1
+import log
+import metrics
+import proxy
+import tls13
+import upstream
+
+# A listener that is open. Versions refer to it by its place in the list of all that ever were: see doors in
+# proxy.pleb.
+struct Door {
+    address: str,
+    tls:     bool,
+    # One for each thread, or none once it is closed.
+    listeners: list<net::TcpListener>,
+}
+
+# What the main thread keeps.
+struct Server {
+    path:        str,
+    connections: int,
+    workers:     list<proxy::Shared>,
+    room:        sync::Semaphore,
+    doors:       list<Door>,
+    # Whether each endpoint that is checked is down, by its name. checking is open as long as those checks are the
+    # right ones.
+    marks:    map<str, channel<bool>>,
+    checking: channel<bool>,
+    # Shared with admin.pleb.
+    names: channel<metrics::Names>,
+    admin: str,
+}
+
+# Starts the checks that settings ask for, in place of the old ones. Endpoints that were checked before stay up or
+# down until the new checks say otherwise.
+func start_checks(s: &mut Server, settings: &config::Config) err {
+    problem := s.checking.close()
+    if problem != noerr { return problem }
+    s.checking = sync::channel<bool>(1)
+    marks := map<str, channel<bool>>{}
+    for service in settings.services.clone() {
+        if !service.health.on { continue }
+        for e in service.endpoints {
+            name := upstream::key(service.name.clone(), &e)
+            mark := upstream::mark(&s.marks, name.clone())
+            marks.put(name, mark.clone())
+            h := task::spawn(health::watch, e, service.health.clone(), mark, s.checking.clone())
+        }
+    }
+    s.marks = marks
+    return noerr
+}
+
+# Takes room for one connection, and waits if there is none.
+func enter(shared: &proxy::Shared, room: &sync::Semaphore) err {
+    if shared.spare.len() > 0 {
+        permit, problem := shared.spare.recv()
+        return problem
+    }
+    return sync::sem_acquire(room)
+}
+
+# Gives it back. As long as there is plenty, a thread keeps some for itself, as all threads passing the same
+# permits around costs time.
+func leave(shared: &proxy::Shared, room: &sync::Semaphore) err {
+    if shared.spare.len() < proxy::most_spare() && room.permits.len() > 1024 { return shared.spare.send(1) }
+    return sync::sem_release(room)
+}
+
+# Serves one connection, in a task of its own, and then lets another in.
+func serve(
+    conn:   net::TcpConn,
+    door:   int,
+    shared: list<proxy::Shared>,
+    v:      list<proxy::Version>,
+    room:   sync::Semaphore
+) err {
+    # What goes wrong on one connection is no reason to stop.
+    problem := proxy::serve(conn, door, &shared[0], v)
+    if problem != noerr { return leave(&shared[0], &room) }
+    return leave(&shared[0], &room)
+}
+
+# Accepts connections for as long as there is room, until the listener is closed.
+func accept_all(
+    listener: net::TcpListener,
+    door:     int,
+    shared:   proxy::Shared,
+    room:     sync::Semaphore
+) err {
+    v, e1 := proxy::current(&shared)
+    if e1 != noerr { return e1 }
+    # In a list all of it takes one reference for each task.
+    all := [shared.clone()]
+    for {
+        e2 := enter(&shared, &room)
+        if e2 != noerr { return e2 }
+        if !shared.going.open() { return leave(&shared, &room) }
+        conn, problem := net::accept(&listener)
+        failed := problem != noerr
+        if !v[0].valid.open() {
+            next, e3 := proxy::current(&shared)
+            if e3 != noerr { return e3 }
+            v = next
+        }
+        if failed {
+            e4 := leave(&shared, &room)
+            if e4 != noerr { return e4 }
+            if !shared.going.open() { return noerr }
+            if v[0].doors[door.clone()] < 0 { return net::close_listener(&mut listener) }
+            # Out of file descriptors, most likely: wait for some to come free.
+            e5 := time::sleep(time::ms(50))
+            if e5 != noerr { return e5 }
+            continue
+        }
+        h := task::spawn_here(serve, conn, door.clone(), all.clone(), v.clone(), room.clone())
+    }
+}
+
+# Opens a listener on every thread.
+func open_door(l: &config::Listener, threads: int) (Door, err) {
+    door := Door{address: l.address.clone(), tls: l.tls.clone(), listeners: []}
+    for i := 0; i < threads; i = i + 1 {
+        listener, problem := net::listen_tcp_shared(l.host.clone(), l.port.clone())
+        if problem != noerr {
+            shut(&door)
+            return door, error("cannot listen on %s: %s", l.address.clone(), problem.to_str())
+        }
+        door.listeners.push(listener)
+    }
+    return door, noerr
+}
+
+# Turns new connections away, and makes accept fail.
+func shut(door: &Door) {
+    for l in door.listeners.clone() {
+        conn    := net::TcpConn{fd: l.fd, peer_host: "", peer_port: 0, closed: false}
+        problem := net::tcp_shutdown(&conn, net::shut_rdwr())
+        if problem != noerr { continue }
+    }
+}
+
+# Finds or gives out the numbers under which everything in the settings is counted.
+func number_all(
+    names:    &mut metrics::Names,
+    settings: &config::Config,
+    marks:    &map<str, channel<bool>>
+) proxy::Numbers {
+    parts := log::parts()
+    no_problem: list<byte>
+    out := proxy::Numbers{listeners: [], routes: [], route_slots: [], endpoint_slots: [],
+            listener_names: [], route_names: [], endpoint_names: [], endpoint_ends: []}
+    for l in settings.listeners.clone() {
+        out.listener_names.push(log::quoted(l.name.clone(), &parts))
+        out.listeners.push(metrics::listener_number(names, l.name))
+    }
+    for r in settings.route_names.clone() {
+        out.route_names.push(log::quoted(r.clone(), &parts))
+        number := metrics::route_number(names, r)
+        out.route_slots.push(names.route_slots[number.clone()].clone())
+        out.routes.push(number)
+    }
+    for i := 0; i < names.live.len(); i = i + 1 { names.live[i.clone()] = false }
+    for s in settings.services.clone() {
+        row: list<int>
+        texts: list<list<byte>>
+        ends: list<list<byte>>
+        for e in s.endpoints {
+            mark   := upstream::mark(marks, upstream::key(s.name.clone(), &e))
+            number := metrics::endpoint_number(names, s.name.clone(),
+                    config::written(e.host.clone(), e.port.clone()), mark)
+            row.push(names.endpoint_slots[number].clone())
+            text := config::written(e.host.clone(), e.port.clone()).bytes()
+            ends.push(log::end_part(&text, 1, &no_problem, &parts))
+            texts.push(text)
+        }
+        out.endpoint_names.push(texts)
+        out.endpoint_ends.push(ends)
+        out.endpoint_slots.push(row)
+    }
+    return out
+}
+
+# Puts settings into use: opens what has to be opened, gives every thread the new version, and closes what is no
+# longer there. If something can't be opened, nothing changes.
+func apply(s: &mut Server, settings: config::Config) err {
+    known := s.doors.len()
+    places: list<int>
+    for d in s.doors.clone() { places.push(-1) }
+    for i := 0; i < settings.listeners.len(); i = i + 1 {
+        l     := settings.listeners[i.clone()].clone()
+        found := -1
+        for k := 0; k < known; k = k + 1 {
+            if s.doors[k.clone()].listeners.len() > 0 && s.doors[k.clone()].address == l.address &&
+                    s.doors[k.clone()].tls == l.tls { found = k.clone() }
+        }
+        if found >= 0 {
+            places[found] = i.clone()
+            continue
+        }
+        door, problem := open_door(&l, s.workers.len())
+        if problem != noerr {
+            for d in s.doors.slice(known.clone(), s.doors.len()) { shut(&d) }
+            s.doors = s.doors.slice(0, known)
+            return problem
+        }
+        s.doors.push(door)
+        places.push(i.clone())
+    }
+    fresh := tls13::new(settings.certs.clone())
+    e1    := start_checks(s, &settings)
+    if e1 != noerr { return e1 }
+    names, e2 := s.names.recv()
+    if e2 != noerr { return e2 }
+    numbers := number_all(&mut names, &settings, &s.marks)
+    e3      := s.names.send(names.clone())
+    if e3 != noerr { return e3 }
+    for w in s.workers.clone() {
+        problem := proxy::renew(&w, settings.clone(), fresh.clone(), places.clone(), &s.marks,
+                &names, numbers.clone())
+        if problem != noerr { return problem }
+    }
+    for k := 0; k < s.doors.len(); k = k + 1 {
+        if k >= known {
+            for i := 0; i < s.workers.len(); i = i + 1 {
+                h := task::spawn(accept_all, s.doors[k.clone()].listeners[i.clone()].clone(),
+                        k.clone(), s.workers[i.clone()].clone(), s.room.clone())
+            }
+            what := (if s.doors[k.clone()].tls { "https://" } else { "http://" }) +
+                    s.doors[k.clone()].address.clone()
+            problem := io::eprint("listening on " + what)
+            if problem != noerr { return problem }
+        } else if places[k.clone()] < 0 && s.doors[k.clone()].listeners.len() > 0 {
+            shut(&s.doors[k.clone()])
+            s.doors[k.clone()].listeners = []
+        }
+    }
+    return noerr
+}
+
+# Reads the configuration again. Whatever is wrong with it, the old one stays in use.
+func reload(s: &mut Server) str {
+    said := "reloaded"
+    good := true
+    settings, e1 := config::load(s.path.clone())
+    if e1 != noerr {
+        good = false
+        said = "reload refused: " + e1.to_str()
+    } else {
+        if settings.connections != s.connections { said = said + "; limits.connections needs a restart" }
+        if settings.admin != s.admin { said = said + "; admin.address needs a restart" }
+        e2 := apply(s, settings)
+        if e2 != noerr {
+            good = false
+            said = "reload refused: " + e2.to_str()
+        }
+    }
+    e3 := note_reload(&s.names, good)
+    if e3 != noerr { return said + "; " + e3.to_str() }
+    return said
+}
+
+# Keeps for the metrics when the configuration was read and whether it could be used.
+func note_reload(all: &channel<metrics::Names>, good: bool) err {
+    now, e1 := time::now()
+    if e1 != noerr { return e1 }
+    names, e2 := all.recv()
+    if e2 != noerr { return e2 }
+    names.good = good
+    names.at = now
+    return all.send(names)
+}
+
+# Hands over log lines that have waited long enough, and tells the pages the time of day.
+func tend_pages(workers: list<proxy::Shared>) err {
+    for {
+        now, e1 := time::now_ns()
+        if e1 != noerr { return e1 }
+        offset := now / 1000 - time::monotonic_us()
+        for w in workers.clone() {
+            page, e2 := w.page.recv()
+            if e2 != noerr { return e2 }
+            page.offset = offset.clone()
+            lost := log::hand_over(&mut page, &w.pieces)
+            e3   := w.page.send(page)
+            if e3 != noerr { return e3 }
+            if lost > 0 { proxy::count(&w, metrics::lost(), lost) }
+        }
+        e4 := time::sleep(time::ms(100))
+        if e4 != noerr { return e4 }
+    }
+}
+
+# How many more connections there is room for.
+func free_room(s: &Server) int {
+    n := s.room.permits.len()
+    for w in s.workers.clone() { n = n + w.spare.len() }
+    return n
+}
+
+func main() err {
+    argv, e1 := os::args()
+    if e1 != noerr { return e1 }
+    # The first word says what to do, if it is not an option.
+    checking := false
+    if argv.len() > 0 {
+        checking = argv[0] == "check"
+        if checking || argv[0] == "serve" { argv = argv.slice(1, argv.len()) }
+    }
+    flags := flag::new("pleb-gateway")
+    flag::define_str(&mut flags, "config", "", "the configuration file")
+    e2 := flag::parse(&mut flags, argv)
+    if e2 != noerr { return e2 }
+    path := flag::get_str(&flags, "config")
+    if path == "" { return error("usage: pleb-gateway [serve | check] --config FILE") }
+    settings, e3 := config::load(path.clone())
+    if e3 != noerr { return e3 }
+    if checking { return io::print(path + " is good") }
+    # SIGHUP, SIGINT and SIGTERM.
+    signals := [1, 2, 15]
+    # SIGPIPE (13) comes when nobody reads the log, and is no reason to end.
+    caught := signals.clone()
+    caught.push(13)
+    e4 := os::catch_signals(&caught)
+    if e4 != noerr { return e4 }
+
+    room, e5 := sync::sem_new(settings.connections.clone())
+    if e5 != noerr { return e5 }
+    # Every thread has its own listeners, connections and pools, so that none has to wait for another. Tasks go to
+    # the threads in turn.
+    words := http1::words()
+    going := sync::channel<bool>(1)
+    s     := Server{path: path, connections: settings.connections.clone(), workers: [], room: room,
+            doors: [], marks: map<str, channel<bool>>{}, checking: sync::channel<bool>(1),
+            names: sync::channel<metrics::Names>(1), admin: settings.admin.clone()}
+    e12 := s.names.send(metrics::names_new())
+    if e12 != noerr { return e12 }
+    pieces  := sync::channel<list<byte>>(log::most_waiting())
+    written := sync::channel<bool>(1)
+    writer  := sync::spawn(log::write_all, pieces.clone(), written.clone())
+    for i := 0; i < os::processors(); i = i + 1 {
+        shared, e6 := proxy::shared_new(words.clone(), going.clone(), pieces.clone())
+        if e6 != noerr { return e6 }
+        s.workers.push(shared)
+    }
+    tending := task::spawn(tend_pages, s.workers.clone())
+    e7      := apply(&mut s, settings.clone())
+    if e7 != noerr { return e7 }
+    e13 := note_reload(&s.names, true)
+    if e13 != noerr { return e13 }
+    if s.admin != "" {
+        host, port, e14 := config::address(s.admin.clone(), "admin.address")
+        if e14 != noerr { return e14 }
+        listener, e15 := net::listen_tcp(host, port)
+        if e15 != noerr { return error("cannot listen on %s: %s", s.admin.clone(), e15.to_str()) }
+        books: list<channel<metrics::Book>>
+        for w in s.workers.clone() { books.push(w.book) }
+        office := admin::Office{books: books, names: s.names.clone(), going: going.clone()}
+        desk   := task::spawn(admin::serve, listener, office)
+    }
+    for {
+        signal, e8 := os::wait_signal(&signals)
+        if e8 != noerr { return e8 }
+        if signal != 1 { break }
+        e9 := io::eprint(reload(&mut s))
+        if e9 != noerr { return e9 }
+    }
+
+    # Stop: no new connections, and no new requests on the open ones. Those that are being answered have nine seconds.
+    e10 := going.close()
+    if e10 != noerr { return e10 }
+    for d in s.doors.clone() { shut(&d) }
+    for i := 0; i < 450 && free_room(&s) < s.connections; i = i + 1 {
+        e11 := time::sleep(time::ms(20))
+        if e11 != noerr { return e11 }
+    }
+    # The rest of the log, if somebody still reads it.
+    for w in s.workers.clone() {
+        page, e16 := w.page.recv()
+        if e16 != noerr { return e16 }
+        lost := log::hand_over(&mut page, &pieces)
+        e17  := w.page.send(page)
+        if e17 != noerr { return e17 }
+    }
+    e18 := pieces.close()
+    if e18 != noerr { return e18 }
+    for i := 0; i < 50 && written.open(); i = i + 1 {
+        e19 := time::sleep(time::ms(20))
+        if e19 != noerr { return e19 }
+    }
+    return noerr
+}

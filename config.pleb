@@ -1,0 +1,792 @@
+import std/encoding/json
+import std/math
+import std/math/bits
+import std/net
+import std/os
+import std/sort
+import std/str
+import std/strconv
+
+import ascii
+import change
+# The configuration: a TOML file, or JSON of the same shape. See example.toml.
+
+import http1
+import keys
+import route
+import toml
+
+struct Listener {
+    name: str,
+    # What was configured, and what that means.
+    address: str,
+    host:    str,
+    port:    int,
+    tls:     bool,
+}
+
+struct Endpoint {
+    host:   str,
+    port:   int,
+    weight: int,
+}
+
+# How often to ask the endpoints of a service whether they work, and how long to wait for each. Without a path a
+# connection is enough.
+struct Health {
+    on:       bool,
+    path:     str,
+    interval: int,
+    timeout:  int,
+}
+
+struct Service {
+    name:      str,
+    endpoints: list<Endpoint>,
+    health:    Health,
+}
+
+# Where a rule sends its requests: a service, by its place in the list, and its share of them.
+struct Target {
+    service: int,
+    weight:  int,
+}
+
+struct Rule {
+    # The place of its route in route_names.
+    route:   int,
+    targets: list<Target>,
+    # The weights of targets again, for route::order.
+    weights:  list<int>,
+    request:  http1::Changes,
+    response: http1::Changes,
+    rewrite:  change::Rewrite,
+    redirect: change::Redirect,
+    # How often to try again, and after which statuses.
+    retries:  int,
+    retry_on: list<int>,
+    # Milliseconds for the whole request and for each attempt, or 0 for no limit.
+    request_limit: int,
+    attempt_limit: int,
+}
+
+struct Config {
+    listeners:   list<Listener>,
+    certs:       list<keys::KeyPair>,
+    services:    list<Service>,
+    route_names: list<str>,
+    rules:       list<Rule>,
+    table:       route::Table,
+    # The address for metrics and readiness, or an empty one.
+    admin:       str,
+    access_log:  bool,
+    connections: int,
+    waits:       Waits,
+}
+
+# How many milliseconds to wait: for a whole request head, for the next request on an open connection, for a
+# backend to accept a connection, and for a body or a backend to make any progress.
+struct Waits {
+    connect:  int,
+    head:     int,
+    idle:     int,
+    progress: int,
+    # For a WebSocket that nothing comes over.
+    tunnel: int,
+}
+
+func no_rule() Rule {
+    return Rule{route: 0, targets: [], weights: [], request: http1::no_changes(),
+            response: http1::no_changes(), rewrite: change::no_rewrite(),
+            redirect: change::no_redirect(), retries: 0, retry_on: [], request_limit: 0,
+            attempt_limit: 0}
+}
+
+func nothing() Config {
+    return Config{listeners: [], certs: [], services: [], route_names: [], rules: [],
+            table: route::table_new(), admin: "", access_log: true, connections: 0,
+            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0}}
+}
+
+func wrong(field: str, why: str) err { return error("config: %s: %s", field, why) }
+
+# Checks that value is an object with no settings but the known ones. where goes in front of names.
+func only(value: json, known: list<str>, where: str) err {
+    entries := json::as_obj(value)
+    if entries.is_some {
+        names := entries.value.keys()
+        for name in names {
+            ok := false
+            for k in known.clone() {
+                if k == name { ok = true }
+            }
+            if !ok { return wrong(where + name, "unknown setting") }
+        }
+        return noerr
+    }
+    return wrong(str::trim_suffix(where, "."), "want an object")
+}
+
+func text(value: json, name: str, usual: str, where: str) (str, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_str(found.value)
+        if got.is_some { return got.value, noerr }
+        return "", wrong(where + name, "want a string")
+    }
+    return usual, noerr
+}
+
+func number(
+    value: json,
+    name:  str,
+    usual: int,
+    least: int,
+    most:  int,
+    range: str,
+    where: str
+) (int, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        whole := json::as_int(found.value.clone())
+        exact := json::as_float(found.value)
+        if whole.is_some {
+            n := whole.value
+            # as_int cuts off what is behind the point.
+            if exact.is_some {
+                if n >= least && n <= most && math::from_int(n.clone()) == exact.value { return n, noerr }
+            }
+        }
+        return 0, wrong(where + name, "want a whole number " + range)
+    }
+    return usual, noerr
+}
+
+func milliseconds(value: json, name: str, usual: int, where: str) (int, err) {
+    return number(value, name, usual, 1, 86400000, "from 1 to 86400000", where)
+}
+
+func items(value: json, name: str, where: str) (list<json>, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_arr(found.value)
+        if got.is_some { return got.value, noerr }
+        return [], wrong(where + name, "want a list")
+    }
+    return [], noerr
+}
+
+# Reads "10.0.0.1:80" or "[2001:db8::1]:80".
+func address(value: str, field: str) (str, int, err) {
+    colon := ascii::find_last(value.clone(), ":")
+    if colon > 0 {
+        host := value.slice(0, colon.clone())
+        port, e := strconv::atoi(value.slice(colon + 1, value.len()))
+        good := net::is_valid_ipv4(host.clone())
+        if !good && str::starts_with(host.clone(), "[") && str::ends_with(host.clone(), "]") {
+            host = host.slice(1, host.len() - 1)
+            good = net::is_valid_ipv6(host.clone())
+        }
+        if e == noerr && port > 0 && port < 65536 && good { return host, port, noerr }
+    }
+    return "", 0, wrong(field, "want an IP address and a port, such as 10.0.0.1:80 or [::1]:80")
+}
+
+# Writes an address and a port the way that address() reads them.
+func written(host: str, port: int) str {
+    return (if str::contains(host.clone(), ":") { "[" + host.clone() + "]" } else { host.clone() }) + ":" + port.to_str()
+}
+
+# Returns a part of value, or an empty table.
+func part(value: json, name: str) json {
+    found := json::obj_get(value, name)
+    if found.is_some { return found.value }
+    return json.jobj(map<str, json>{})
+}
+
+# Returns the entries of a table in the order of their names, and whether value is a table.
+func entries(value: json) (list<(str, json)>, bool) {
+    out: list<(str, json)>
+    found := json::as_obj(value)
+    if found.is_some {
+        all := found.value
+        for key in sort::strs(all.keys()) {
+            item := all.get(key.clone())
+            if item.is_some { out.push((key, item.value)) }
+        }
+        return out, true
+    }
+    return [], false
+}
+
+# Returns what a name stands for, or -1.
+func place_of(names: &map<str, int>, name: str) int {
+    found := names.get(name)
+    if found.is_some { return found.value }
+    return -1
+}
+
+# Reads a list of strings.
+func texts(value: json, name: str, usual: list<str>, where: str) (list<str>, err) {
+    if !json::obj_get(value.clone(), name.clone()).is_some { return usual, noerr }
+    list, e := items(value, name.clone(), where.clone())
+    if e != noerr { return [], e }
+    out: list<str>
+    for item in list {
+        got := json::as_str(item)
+        if got.is_some { out.push(got.value) } else { return [], wrong(where + name, "want a list of strings") }
+    }
+    return out, noerr
+}
+
+# Remembers a name, which must be new and not empty. Returns its place.
+func new_name(names: &mut map<str, int>, name: str, where: str) (int, err) {
+    if name == "" { return 0, wrong(where, "want a name") }
+    if names.get(name.clone()).is_some { return 0, wrong(where, "\"" + name + "\" is taken already") }
+    place := names.len()
+    names.put(name, place.clone())
+    return place, noerr
+}
+
+func read_listener(value: json, where: str) (Listener, err) {
+    none := Listener{name: "", address: "", host: "", port: 0, tls: false}
+    e1   := only(value.clone(), ["name", "address", "protocol"], where.clone())
+    if e1 != noerr { return none, e1 }
+    name, e2 := text(value.clone(), "name", "", where.clone())
+    if e2 != noerr { return none, e2 }
+    addr, e3 := text(value.clone(), "address", "", where.clone())
+    if e3 != noerr { return none, e3 }
+    host, port, e4 := address(addr.clone(), where.clone() + "address")
+    if e4 != noerr { return none, e4 }
+    protocol, e5 := text(value, "protocol", "http", where.clone())
+    if e5 != noerr { return none, e5 }
+    if protocol != "http" && protocol != "https" { return none, wrong(where + "protocol", "want http or https") }
+    return Listener{name: name, address: addr, host: host, port: port, tls: protocol == "https"},
+            noerr
+}
+
+func read_health(value: json, where: str) (Health, err) {
+    none := Health{on: false, path: "", interval: 0, timeout: 0}
+    if !json::obj_get(value.clone(), "health").is_some { return none, noerr }
+    all  := part(value, "health")
+    here := where + "health."
+    e1   := only(all.clone(), ["path", "interval_ms", "timeout_ms"], here.clone())
+    if e1 != noerr { return none, e1 }
+    path, e2 := text(all.clone(), "path", "", here.clone())
+    if e2 != noerr { return none, e2 }
+    if path != "" && (!str::starts_with(path.clone(), "/") || !is_visible(path.clone())) {
+        return none, wrong(here + "path", "want a path that starts with /, without spaces")
+    }
+    interval, e3 := number(all.clone(), "interval_ms", 5000, 100, 3600000, "from 100 to 3600000",
+            here.clone())
+    if e3 != noerr { return none, e3 }
+    timeout, e4 := milliseconds(all, "timeout_ms", 2000, here)
+    if e4 != noerr { return none, e4 }
+    return Health{on: true, path: path, interval: interval, timeout: timeout}, noerr
+}
+
+func read_service(name: str, value: json, where: str) (Service, err) {
+    none := Service{name: "", endpoints: [], health: Health{on: false, path: "", interval: 0,
+            timeout: 0}}
+    e1 := only(value.clone(), ["endpoints", "health"], where.clone())
+    if e1 != noerr { return none, e1 }
+    list, e2 := items(value.clone(), "endpoints", where.clone())
+    if e2 != noerr { return none, e2 }
+    endpoints: list<Endpoint>
+    taken := map<str, int>{}
+    for i := 0; i < list.len(); i = i + 1 {
+        at   := where.clone() + "endpoints[" + i.to_str() + "]."
+        item := list[i.clone()].clone()
+        e3   := only(item.clone(), ["address", "weight"], at.clone())
+        if e3 != noerr { return none, e3 }
+        addr, e4 := text(item.clone(), "address", "", at.clone())
+        if e4 != noerr { return none, e4 }
+        ip, port, e5 := address(addr.clone(), at.clone() + "address")
+        if e5 != noerr { return none, e5 }
+        place, e7 := new_name(&mut taken, addr, at.clone() + "address")
+        if e7 != noerr { return none, e7 }
+        weight, e6 := number(item, "weight", 1, 0, 1000000, "from 0 to 1000000", at)
+        if e6 != noerr { return none, e6 }
+        endpoints.push(Endpoint{host: ip, port: port, weight: weight})
+    }
+    health, e8 := read_health(value, where)
+    if e8 != noerr { return none, e8 }
+    return Service{name: name, endpoints: endpoints, health: health}, noerr
+}
+
+# Tells whether text is a method or a header name (RFC 9110 section 5.6.2).
+func is_token(text: str) bool {
+    if text == "" { return false }
+    for b in text.bytes() {
+        if !http1::token_byte(bits::byte_to_int(b)) { return false }
+    }
+    return true
+}
+
+# Tells whether text could be part of a request's target as it is: no spaces, no control characters.
+func is_visible(text: str) bool {
+    for b in text.bytes() {
+        if bits::byte_to_int(b.clone()) <= 32 || b == 0x7f { return false }
+    }
+    return true
+}
+
+# Returns a host in lower case: "a.example.com", "*.example.com" or "*".
+func read_host(value: str, field: str) (str, err) {
+    low  := ascii::lower(value)
+    name := if str::starts_with(low.clone(), "*.") { low.slice(2, low.len()) } else { low.clone() }
+    good := low == "*" || name != ""
+    last := 46
+    for b in name.bytes() {
+        n  := bits::byte_to_int(b.clone())
+        ok := (n >= 97 && n <= 122) || (n >= 48 && n <= 57) || n == 45 || n == 95 || (n == 46 &&
+                last != 46)
+        if !ok && low != "*" { good = false }
+        last = n
+    }
+    if last == 46 || !good { return "", wrong(field, "want a host such as a.example.com, *.example.com or *") }
+    return low, noerr
+}
+
+# Reads a table of strings as pairs in the order of their names.
+func pairs(value: json, name: str, where: str) (list<(str, str)>, err) {
+    list, is_table := entries(part(value, name.clone()))
+    if !is_table { return [], wrong(where + name, "want a table") }
+    out: list<(str, str)>
+    for item in list {
+        got := json::as_str(item.1.clone())
+        if got.is_some { out.push((item.0.clone(), got.value)) } else { return [], wrong(where.clone() + name.clone() + "." + item.0, "want a string") }
+    }
+    if out.len() > route::most_pairs() { return [], wrong(where + name, "too many") }
+    return out, noerr
+}
+
+func read_match(value: json, where: str) (route::Match, err) {
+    m  := route::Match{path: [], exact: false, method: [], headers: [], query: []}
+    e1 := only(value.clone(), ["path", "path_exact", "method", "headers", "query"], where.clone())
+    if e1 != noerr { return m, e1 }
+    prefix, e2 := text(value.clone(), "path", "", where.clone())
+    if e2 != noerr { return m, e2 }
+    exact, e3 := text(value.clone(), "path_exact", "", where.clone())
+    if e3 != noerr { return m, e3 }
+    if prefix != "" && exact != "" { return m, wrong(where + "path", "set this or path_exact, not both") }
+    path  := if exact == "" { prefix } else { exact.clone() }
+    field := where.clone() + (if exact == "" { "path" } else { "path_exact" })
+    if path != "" {
+        if !str::starts_with(path.clone(), "/") { return m, wrong(field, "must start with /") }
+        if !is_visible(path.clone()) || ascii::find(path.clone(), "?") >= 0 { return m, wrong(field, "must not have spaces or a ?") }
+        if path.bytes().len() > route::most_path() { return m, wrong(field, "too long") }
+    }
+    m.exact = exact != ""
+    m.path = (if m.exact { path } else { str::trim_suffix(path, "/") }).bytes()
+    method, e4 := text(value.clone(), "method", "", where.clone())
+    if e4 != noerr { return m, e4 }
+    if method != "" && !is_token(method.clone()) { return m, wrong(where + "method", "not a method") }
+    m.method = method.bytes()
+    headers, e5 := pairs(value.clone(), "headers", where.clone())
+    if e5 != noerr { return m, e5 }
+    for h in headers {
+        if !is_token(h.0.clone()) { return m, wrong(where + "headers." + h.0, "not a header name") }
+        m.headers.push((ascii::lower(h.0.clone()).bytes(), h.1.bytes()))
+    }
+    query, e6 := pairs(value, "query", where)
+    if e6 != noerr { return m, e6 }
+    for q in query { m.query.push((q.0.bytes(), q.1.bytes())) }
+    return m, noerr
+}
+
+# Checks the name of a header that a rule changes. Some are ours to write.
+func header_name(name: str, field: str, words: &http1::Words) (list<byte>, err) {
+    if !is_token(name.clone()) { return [], wrong(field, "not a header name") }
+    low := ascii::lower(name).bytes()
+    if http1::is_ours(&low, words) { return [], wrong(field, "the gateway writes this header itself") }
+    return low, noerr
+}
+
+# Reads what a rule changes in headers.
+func read_changes(value: json, name: str, where: str) (http1::Changes, err) {
+    out := http1::no_changes()
+    if !json::obj_get(value.clone(), name.clone()).is_some { return out, noerr }
+    all  := part(value, name.clone())
+    here := where + name + "."
+    e1   := only(all.clone(), ["set", "add", "remove"], here.clone())
+    if e1 != noerr { return out, e1 }
+    words := http1::words()
+    gone, e2 := texts(all.clone(), "remove", [], here.clone())
+    if e2 != noerr { return out, e2 }
+    for n in gone {
+        low, e := header_name(n.clone(), here.clone() + "remove." + n, &words)
+        if e != noerr { return out, e }
+        out.drop.push(low)
+    }
+    for kind in ["set", "add"] {
+        given, e3 := pairs(all.clone(), kind.clone(), here.clone())
+        if e3 != noerr { return out, e3 }
+        for h in given {
+            field := here.clone() + kind.clone() + "." + h.0.clone()
+            low, e := header_name(h.0.clone(), field.clone(), &words)
+            if e != noerr { return out, e }
+            if kind == "set" { out.drop.push(low) }
+            for b in h.1.bytes() {
+                # A line break here would let the value write headers of its own.
+                n := bits::byte_to_int(b)
+                if (n < 32 && n != 9) || n == 127 { return out, wrong(field, "control character in the value") }
+            }
+            line := (h.0 + ": " + h.1 + http1::crlf()).bytes()
+            http1::append_all(&mut out.more, &line)
+        }
+    }
+    return out, noerr
+}
+
+# Reads what replaces a path: the setting path or the setting prefix, or neither.
+func read_path(value: json, where: str) (int, list<byte>, err) {
+    path, e1 := text(value.clone(), "path", "", where.clone())
+    if e1 != noerr { return 0, [], e1 }
+    prefix, e2 := text(value, "prefix", "", where.clone())
+    if e2 != noerr { return 0, [], e2 }
+    if path == "" && prefix == "" { return change::keep(), [], noerr }
+    if path != "" && prefix != "" { return 0, [], wrong(where + "path", "set this or prefix, not both") }
+    new := path.clone() + prefix
+    if !str::starts_with(new.clone(), "/") || !is_visible(new.clone()) || ascii::find(new.clone(),
+            "?") >= 0 ||
+            ascii::find(new.clone(), "#") >= 0 {
+        return 0, [], wrong(where + (if path != "" { "path" } else { "prefix" }),
+                "want a path that starts with /, without spaces, ? or #")
+    }
+    return if path != "" { change::whole() } else { change::prefix() }, new.bytes(), noerr
+}
+
+# Reads the setting host, which must be a single host.
+func read_new_host(value: json, where: str) (list<byte>, err) {
+    host, e1 := text(value, "host", "", where.clone())
+    if e1 != noerr { return [], e1 }
+    if host == "" { return [], noerr }
+    low, e2 := read_host(host, where.clone() + "host")
+    if e2 != noerr { return [], e2 }
+    if str::starts_with(low.clone(), "*") { return [], wrong(where + "host", "must not have a *") }
+    return low.bytes(), noerr
+}
+
+func read_rewrite(value: json, where: str) (change::Rewrite, err) {
+    out := change::no_rewrite()
+    if !json::obj_get(value.clone(), "rewrite").is_some { return out, noerr }
+    all  := part(value, "rewrite")
+    here := where + "rewrite."
+    e1   := only(all.clone(), ["host", "path", "prefix"], here.clone())
+    if e1 != noerr { return out, e1 }
+    host, e2 := read_new_host(all.clone(), here.clone())
+    if e2 != noerr { return out, e2 }
+    kind, path, e3 := read_path(all, here)
+    if e3 != noerr { return out, e3 }
+    return change::Rewrite{kind: kind, path: path, host: host}, noerr
+}
+
+func read_redirect(value: json, where: str) (change::Redirect, err) {
+    out := change::no_redirect()
+    if !json::obj_get(value.clone(), "redirect").is_some { return out, noerr }
+    all  := part(value, "redirect")
+    here := where + "redirect."
+    e1   := only(all.clone(), ["scheme", "host", "port", "path", "prefix", "status"], here.clone())
+    if e1 != noerr { return out, e1 }
+    scheme, e2 := text(all.clone(), "scheme", "", here.clone())
+    if e2 != noerr { return out, e2 }
+    if scheme != "" && scheme != "http" && scheme != "https" { return out, wrong(here + "scheme", "want http or https") }
+    host, e3 := read_new_host(all.clone(), here.clone())
+    if e3 != noerr { return out, e3 }
+    port, e4 := number(all.clone(), "port", 0, 1, 65535, "from 1 to 65535", here.clone())
+    if e4 != noerr { return out, e4 }
+    kind, path, e5 := read_path(all.clone(), here.clone())
+    if e5 != noerr { return out, e5 }
+    status, e6 := number(all, "status", 302, 300, 399, "that is 301, 302, 303, 307 or 308",
+            here.clone())
+    if e6 != noerr { return out, e6 }
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
+        return out, wrong(here + "status", "want a whole number that is 301, 302, 303, 307 or 308")
+    }
+    return change::Redirect{status: status, scheme: scheme, host: host, port: port, kind: kind,
+            path: path}, noerr
+}
+
+func read_retry(value: json, where: str) (int, list<int>, err) {
+    if !json::obj_get(value.clone(), "retry").is_some { return 0, [], noerr }
+    all  := part(value, "retry")
+    here := where + "retry."
+    e1   := only(all.clone(), ["attempts", "on"], here.clone())
+    if e1 != noerr { return 0, [], e1 }
+    attempts, e2 := number(all.clone(), "attempts", 1, 0, 10, "from 0 to 10", here.clone())
+    if e2 != noerr { return 0, [], e2 }
+    on: list<int>
+    given, e3 := items(all.clone(), "on", here.clone())
+    if e3 != noerr { return 0, [], e3 }
+    for item in given {
+        got := json::as_int(item)
+        if got.is_some {
+            if got.value >= 500 && got.value <= 599 {
+                on.push(got.value)
+                continue
+            }
+        }
+        return 0, [], wrong(here + "on", "want a list of statuses from 500 to 599")
+    }
+    if !json::obj_get(all, "on").is_some { on = [502, 503, 504] }
+    return attempts, on, noerr
+}
+
+func read_rule(value: json, route: int, services: &map<str, int>, where: str) (Rule, err) {
+    none := no_rule()
+    e1   := only(value.clone(), ["matches", "backends", "request_headers", "response_headers",
+            "rewrite", "redirect", "retry", "timeouts"], where.clone())
+    if e1 != noerr { return none, e1 }
+    list, e2 := items(value.clone(), "backends", where.clone())
+    if e2 != noerr { return none, e2 }
+    targets: list<Target>
+    weights: list<int>
+    for i := 0; i < list.len(); i = i + 1 {
+        at   := where.clone() + "backends[" + i.to_str() + "]."
+        item := list[i.clone()].clone()
+        e3   := only(item.clone(), ["service", "weight"], at.clone())
+        if e3 != noerr { return none, e3 }
+        name, e4 := text(item.clone(), "service", "", at.clone())
+        if e4 != noerr { return none, e4 }
+        place := place_of(services, name.clone())
+        if place < 0 { return none, wrong(at + "service", "there is no service \"" + name + "\"") }
+        weight, e5 := number(item, "weight", 1, 0, 1000000, "from 0 to 1000000", at)
+        if e5 != noerr { return none, e5 }
+        targets.push(Target{service: place, weight: weight.clone()})
+        weights.push(weight)
+    }
+    request, e6 := read_changes(value.clone(), "request_headers", where.clone())
+    if e6 != noerr { return none, e6 }
+    response, e7 := read_changes(value.clone(), "response_headers", where.clone())
+    if e7 != noerr { return none, e7 }
+    rewrite, e8 := read_rewrite(value.clone(), where.clone())
+    if e8 != noerr { return none, e8 }
+    redirect, e9 := read_redirect(value.clone(), where.clone())
+    if e9 != noerr { return none, e9 }
+    retries, retry_on, e10 := read_retry(value.clone(), where.clone())
+    if e10 != noerr { return none, e10 }
+    times := part(value, "timeouts")
+    here  := where.clone() + "timeouts."
+    e11   := only(times.clone(), ["request_ms", "backend_ms"], here.clone())
+    if e11 != noerr { return none, e11 }
+    request_limit, e12 := milliseconds(times.clone(), "request_ms", 0, here.clone())
+    if e12 != noerr { return none, e12 }
+    attempt_limit, e13 := milliseconds(times, "backend_ms", 0, here)
+    if e13 != noerr { return none, e13 }
+    if redirect.status > 0 && targets.len() > 0 { return none, wrong(where + "redirect", "a rule has this or backends, not both") }
+    return Rule{route: route, targets: targets, weights: weights, request: request,
+            response: response, rewrite: rewrite, redirect: redirect, retries: retries,
+            retry_on: retry_on,
+            request_limit: request_limit, attempt_limit: attempt_limit}, noerr
+}
+
+# Reads a route and adds its rules to c.
+func read_route(
+    c:        &mut Config,
+    value:    json,
+    names:    &mut map<str, int>,
+    services: &map<str, int>,
+    doors:    &map<str, int>,
+    where:    str
+) err {
+    e1 := only(value.clone(), ["name", "hosts", "listeners", "rules"], where.clone())
+    if e1 != noerr { return e1 }
+    name, e2 := text(value.clone(), "name", "", where.clone())
+    if e2 != noerr { return e2 }
+    place, e3 := new_name(names, name.clone(), where.clone() + "name")
+    if e3 != noerr { return e3 }
+    c.route_names.push(name)
+    given, e4 := texts(value.clone(), "hosts", ["*"], where.clone())
+    if e4 != noerr { return e4 }
+    if given.len() == 0 { return wrong(where + "hosts", "want at least one") }
+    hosts: list<str>
+    for i := 0; i < given.len(); i = i + 1 {
+        host, e := read_host(given[i.clone()].clone(), where.clone() + "hosts[" + i.to_str() + "]")
+        if e != noerr { return e }
+        hosts.push(host)
+    }
+    wanted, e5 := texts(value.clone(), "listeners", [], where.clone())
+    if e5 != noerr { return e5 }
+    listeners: list<bool>
+    if wanted.len() > 0 {
+        for i := 0; i < doors.len(); i = i + 1 { listeners.push(false) }
+        for w in wanted {
+            door := place_of(doors, w.clone())
+            if door < 0 { return wrong(where + "listeners", "there is no listener \"" + w + "\"") }
+            listeners[door] = true
+        }
+    }
+    rules, e6 := items(value, "rules", where.clone())
+    if e6 != noerr { return e6 }
+    if rules.len() == 0 { return wrong(where + "rules", "want at least one") }
+    for i := 0; i < rules.len(); i = i + 1 {
+        at := where.clone() + "rules[" + i.to_str() + "]."
+        rule, e7 := read_rule(rules[i.clone()].clone(), place.clone(), services, at.clone())
+        if e7 != noerr { return e7 }
+        number := c.rules.len()
+        c.rules.push(rule)
+        matches, e8 := items(rules[i.clone()].clone(), "matches", at.clone())
+        if e8 != noerr { return e8 }
+        if matches.len() == 0 { matches.push(json.jobj(map<str, json>{})) }
+        for k := 0; k < matches.len(); k = k + 1 {
+            m, e9 := read_match(matches[k.clone()].clone(), at.clone() + "matches[" + k.to_str() +
+                    "].")
+            if e9 != noerr { return e9 }
+            for host in hosts.clone() {
+                route::table_add(&mut c.table, host, route::Entry{fits: m.clone(),
+                        rule: number.clone(),
+                        listeners: listeners.clone()})
+            }
+        }
+    }
+    return noerr
+}
+
+func read_certificate(value: json, where: str) (keys::KeyPair, err) {
+    none := keys::no_pair()
+    e1   := only(value.clone(), ["hosts", "cert", "key"], where.clone())
+    if e1 != noerr { return none, e1 }
+    cert, e2 := text(value.clone(), "cert", "", where.clone())
+    if e2 != noerr { return none, e2 }
+    key, e3 := text(value.clone(), "key", "", where.clone())
+    if e3 != noerr { return none, e3 }
+    list, e4 := items(value, "hosts", where.clone())
+    if e4 != noerr { return none, e4 }
+    hosts: list<str>
+    for item in list {
+        host := json::as_str(item)
+        if host.is_some { hosts.push(host.value) } else {
+            return none, wrong(where + "hosts", "want a list of strings")
+        }
+    }
+    cert_pem, e5 := os::read_file(cert.clone())
+    if e5 != noerr { return none, wrong(where + "cert", "cannot read " + cert) }
+    key_pem, e6 := os::read_file(key.clone())
+    if e6 != noerr { return none, wrong(where + "key", "cannot read " + key) }
+    pair, e7 := keys::load(cert_pem, key_pem, hosts)
+    if e7 != noerr { return none, wrong(str::trim_suffix(where, "."), e7.to_str()) }
+    return pair, noerr
+}
+
+# Reads everything in doc into c.
+func read(c: &mut Config, doc: json) err {
+    e1 := only(doc.clone(), ["listeners", "certificates", "services", "routes", "limits",
+            "timeouts", "admin", "log"], "")
+    if e1 != noerr { return e1 }
+    limits := part(doc.clone(), "limits")
+    e2     := only(limits.clone(), ["connections"], "limits.")
+    if e2 != noerr { return e2 }
+    connections, e3 := number(limits, "connections", 10000, 1, 30000, "from 1 to 30000", "limits.")
+    if e3 != noerr { return e3 }
+    c.connections = connections
+    times := part(doc.clone(), "timeouts")
+    e4    := only(times.clone(), ["head_ms", "idle_ms", "connect_ms", "progress_ms",
+            "tunnel_idle_ms"], "timeouts.")
+    if e4 != noerr { return e4 }
+    head, e5 := milliseconds(times.clone(), "head_ms", 10000, "timeouts.")
+    if e5 != noerr { return e5 }
+    idle, e6 := milliseconds(times.clone(), "idle_ms", 15000, "timeouts.")
+    if e6 != noerr { return e6 }
+    connect, e7 := milliseconds(times.clone(), "connect_ms", 5000, "timeouts.")
+    if e7 != noerr { return e7 }
+    progress, e8 := milliseconds(times.clone(), "progress_ms", 60000, "timeouts.")
+    if e8 != noerr { return e8 }
+    tunnel, e16 := milliseconds(times, "tunnel_idle_ms", 3600000, "timeouts.")
+    if e16 != noerr { return e16 }
+    c.waits = Waits{connect: connect, head: head, idle: idle, progress: progress, tunnel: tunnel}
+
+    admin := part(doc.clone(), "admin")
+    e12   := only(admin.clone(), ["address"], "admin.")
+    if e12 != noerr { return e12 }
+    where, e13 := text(admin, "address", "", "admin.")
+    if e13 != noerr { return e13 }
+    if where != "" {
+        host, port, e := address(where.clone(), "admin.address")
+        if e != noerr { return e }
+    }
+    c.admin = where
+    logging := part(doc.clone(), "log")
+    e14     := only(logging.clone(), ["access"], "log.")
+    if e14 != noerr { return e14 }
+    access, e15 := text(logging, "access", "json", "log.")
+    if e15 != noerr { return e15 }
+    if access != "json" && access != "off" { return wrong("log.access", "want json or off") }
+    c.access_log = access == "json"
+
+    listeners, e9 := items(doc.clone(), "listeners", "")
+    if e9 != noerr { return e9 }
+    if listeners.len() == 0 { return wrong("listeners", "want at least one") }
+    doors  := map<str, int>{}
+    places := map<str, int>{}
+    secure := false
+    for i := 0; i < listeners.len(); i = i + 1 {
+        where := "listeners[" + i.to_str() + "]."
+        l, e := read_listener(listeners[i.clone()].clone(), where.clone())
+        if e != noerr { return e }
+        p1, f := new_name(&mut doors, l.name.clone(), where.clone() + "name")
+        if f != noerr { return f }
+        p2, g := new_name(&mut places, l.address.clone(), where + "address")
+        if g != noerr { return g }
+        if l.tls { secure = true }
+        c.listeners.push(l)
+    }
+    certs, e10 := items(doc.clone(), "certificates", "")
+    if e10 != noerr { return e10 }
+    for i := 0; i < certs.len(); i = i + 1 {
+        pair, e := read_certificate(certs[i.clone()].clone(), "certificates[" + i.to_str() + "].")
+        if e != noerr { return e }
+        c.certs.push(pair)
+    }
+    if secure && c.certs.len() == 0 { return wrong("certificates", "https needs at least one") }
+
+    services := map<str, int>{}
+    group, is_table := entries(part(doc.clone(), "services"))
+    if !is_table { return wrong("services", "want a table") }
+    for item in group {
+        name := item.0.clone()
+        s, e := read_service(name.clone(), item.1.clone(), "services." + name.clone() + ".")
+        if e != noerr { return e }
+        place, f := new_name(&mut services, name, "services")
+        if f != noerr { return f }
+        c.services.push(s)
+    }
+    routes, e11 := items(doc, "routes", "")
+    if e11 != noerr { return e11 }
+    if routes.len() == 0 { return wrong("routes", "want at least one") }
+    names := map<str, int>{}
+    for i := 0; i < routes.len(); i = i + 1 {
+        e := read_route(c, routes[i.clone()].clone(), &mut names, &services, &doors, "routes[" +
+                i.to_str() + "].")
+        if e != noerr { return e }
+    }
+    route::table_done(&mut c.table)
+    return noerr
+}
+
+# Reads a configuration, as TOML or as JSON.
+func parse(source: str, is_toml: bool) (Config, err) {
+    doc := json.jnull
+    if is_toml {
+        got, problem := toml::parse(source)
+        if problem != noerr { return nothing(), error("config: %s", problem.to_str()) }
+        doc = got
+    } else {
+        got, problem := json::parse(source)
+        if problem != noerr { return nothing(), error("config: not valid JSON: %s", problem.to_str()) }
+        doc = got
+    }
+    c := nothing()
+    e := read(&mut c, doc)
+    if e != noerr { return nothing(), e }
+    return c, noerr
+}
+
+# Reads a file. Its name says what is in it.
+func load(path: str) (Config, err) {
+    is_toml := str::ends_with(path.clone(), ".toml")
+    if !is_toml && !str::ends_with(path.clone(), ".json") { return nothing(), error("config: %s: want a .toml or .json file", path) }
+    source, problem := os::read_file(path.clone())
+    if problem != noerr { return nothing(), error("config: cannot read %s: %s", path, problem.to_str()) }
+    return parse(source, is_toml)
+}

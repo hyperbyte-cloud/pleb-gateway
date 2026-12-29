@@ -1,0 +1,56 @@
+import std/os
+import std/str
+import std/testing
+
+# Tests for keys.pleb. Run testdata.py first.
+import keys
+
+func read(name: str) str {
+    text, problem := os::read_file("testdata/" + name)
+    if problem != noerr { return "" }
+    return text
+}
+
+func fails_with(t: &mut testing::T, label: str, cert: str, key: str, want: str) {
+    pair, problem := keys::load(cert, key, ["a.test"])
+    testing::assert_true(t, label.clone() + " fails", problem != noerr && pair.key.len() == 0)
+    testing::assert_eq_str(t, label, problem.to_str(), want)
+}
+
+func test_loads_what_openssl_writes() err {
+    t := testing::new("keys load")
+    p8, e := keys::load(read("a.pem"), read("a.key.pem"), ["a.test"])
+    testing::assert_true(&mut t, "pkcs8", e == noerr)
+    testing::assert_eq_int(&mut t, "key length", p8.key.len(), 32)
+    testing::assert_eq_int(&mut t, "chain length", p8.chain.len(), 2)
+    testing::assert_true(&mut t, "hosts", p8.hosts.len() == 1 && p8.hosts[0] == "a.test")
+    s1, f := keys::load(read("a.pem"), read("a.sec1.pem"), ["a.test"])
+    testing::assert_true(&mut t, "sec1", f == noerr)
+    testing::assert_eq_bytes(&mut t, "same key", &s1.key, &p8.key)
+    crlf, g := keys::load(str::replace_all(read("a.pem"), str::newline(), str::cr() +
+            str::newline()),
+            read("a.key.pem"), ["a.test"])
+    testing::assert_true(&mut t, "windows line endings", g == noerr)
+    testing::assert_eq_int(&mut t, "windows chain", crlf.chain.len(), 2)
+    return testing::finish(&t)
+}
+
+func test_says_what_is_wrong() err {
+    t           := testing::new("keys errors")
+    a           := read("a.pem")
+    k           := read("a.key.pem")
+    unsupported := "keys: only ECDSA P-256 private keys are supported"
+    fails_with(&mut t, "rsa pkcs8", read("rsa.pem"), read("rsa.key.pem"), unsupported.clone())
+    fails_with(&mut t, "rsa pkcs1", read("rsa.pem"), read("rsa1.key.pem"), unsupported.clone())
+    fails_with(&mut t, "p384", a.clone(), read("p384.key.pem"), unsupported)
+    fails_with(&mut t, "other key", a.clone(), read("wild.key.pem"),
+            "keys: the private key does not belong to the certificate")
+    fails_with(&mut t, "rsa certificate", read("rsa.pem"), k.clone(),
+            "keys: the private key does not belong to the certificate")
+    fails_with(&mut t, "no certificate", "", k.clone(), "keys: no certificate found")
+    fails_with(&mut t, "no key", a.clone(), a.clone(), "keys: no private key found")
+    fails_with(&mut t, "cut certificate", a.slice(0, 200), k.clone(),
+            "keys: a PEM block has no end")
+    fails_with(&mut t, "cut key", a, k.slice(0, 100), "keys: a PEM block has no end")
+    return testing::finish(&t)
+}

@@ -1,0 +1,123 @@
+import std/net
+import std/sync
+import std/task
+import std/time
+
+# Finding out by themselves whether endpoints work, for services that ask for it.
+
+import config
+import http1
+
+# What the checks of an endpoint have shown: whether it counts as up, and how many of the last ones in a row say
+# the opposite.
+struct State {
+    up:  bool,
+    run: int,
+}
+
+# Tells whether a result that says the opposite, after run others like it, is reason enough to change: two passes
+# bring an endpoint up, and three failures take it down.
+func enough(up: bool, run: int) bool { return run + 1 >= (if up { 3 } else { 2 }) }
+
+func step(s: State, passed: bool) State {
+    if passed == s.up { return State{up: s.up, run: 0} }
+    if enough(s.up.clone(), s.run.clone()) { return State{up: passed, run: 0} }
+    return State{up: s.up, run: s.run + 1}
+}
+
+# Whether an endpoint is down, for all threads to see: it is while there is something in the channel.
+func new() channel<bool> { return sync::channel<bool>(8) }
+func is_down(mark: &channel<bool>) bool { return mark.len() > 0 }
+
+func set_down(mark: &channel<bool>, down: bool) err {
+    if down { return if mark.len() == 0 { mark.send(true) } else { noerr } }
+    for mark.len() > 0 {
+        seen, problem := mark.recv()
+        if problem != noerr { return problem }
+    }
+    return noerr
+}
+
+# Asks an endpoint once. Without a path it is enough that it takes the connection.
+func works(e: &config::Endpoint, h: &config::Health, words: &http1::Words) bool {
+    deadline := time::monotonic_ms() + h.timeout
+    conn, e1 := net::dial_tcp_within(e.host.clone(), e.port.clone(), h.timeout.clone())
+    if e1 != noerr { return false }
+    good := h.path == ""
+    if !good { good = answers(&conn, e, h, deadline, words) }
+    e2 := net::tcp_close(&mut conn)
+    if e2 != noerr { return false }
+    return good
+}
+
+# Sends a GET and tells whether the answer is good, from its first line and headers.
+func answers(
+    conn:     &net::TcpConn,
+    e:        &config::Endpoint,
+    h:        &config::Health,
+    deadline: int,
+    words:    &http1::Words
+) bool {
+    nl   := http1::crlf()
+    text := "GET " + h.path.clone() + " HTTP/1.1" + nl + "Host: " + config::written(e.host.clone(),
+            e.port.clone()) + nl + "User-Agent: pleb-gateway health check" + nl +
+            "Connection: close" +
+            nl + nl
+    data := text.bytes()
+    e1   := net::tcp_write_all(conn, &data)
+    if e1 != noerr { return false }
+    buf: list<byte>
+    for {
+        end := http1::head_end(&buf, 0, words)
+        if end > 0 {
+            r := http1::parse_response(&buf, end.clone(), false, words)
+            if r.bad != 0 { return false }
+            if r.status >= 200 { return r.status < 400 }
+            # Something like 103 before the answer.
+            buf = buf.slice(end, buf.len())
+            continue
+        }
+        left := deadline - time::monotonic_ms()
+        if left <= 0 || buf.len() > 65536 { return false }
+        events, e2 := net::poll_fd(conn.fd.clone(), net::poll_in(), left)
+        if e2 != noerr || events == 0 { return false }
+        more, empty, eof, e3 := net::tcp_read_nb(conn, 65536)
+        if e3 != noerr || eof { return false }
+        if !empty { http1::append_all(&mut buf, &more) }
+    }
+}
+
+# Checks one endpoint again and again while going is open, and keeps mark up to date.
+func watch(e: config::Endpoint, h: config::Health, mark: channel<bool>, going: channel<bool>) err {
+    words := http1::words()
+    s     := State{up: !is_down(&mark), run: 0}
+    for {
+        s = step(s, works(&e, &h, &words))
+        if !going.open() { return noerr }
+        if s.up == is_down(&mark) {
+            problem := set_down(&mark, !s.up)
+            if problem != noerr { return problem }
+        }
+        # In short naps, so that a task that is no longer needed ends soon.
+        for slept := 0; slept < h.interval && going.open(); slept = slept + 500 {
+            nap     := if h.interval - slept < 500 { h.interval - slept } else { 500 }
+            problem := time::sleep(time::ms(nap))
+            if problem != noerr { return problem }
+        }
+        if !going.open() { return noerr }
+    }
+}
+
+law two_failures_are_not_enough {
+    !enough(true, 0) && !enough(true, 1) && enough(true, 2)
+}
+proof {
+    done
+}
+
+law one_pass_is_not_enough {
+    !enough(false, 0) && enough(false, 1)
+}
+proof {
+    done
+}

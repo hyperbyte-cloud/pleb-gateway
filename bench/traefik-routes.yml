@@ -1,0 +1,11 @@
+http:
+  routers:
+    web: {rule: "PathPrefix(`/`)", entryPoints: [web], service: backend}
+    websecure: {rule: "PathPrefix(`/`)", entryPoints: [websecure], service: backend, tls: {}}
+  services:
+    backend:
+      loadBalancer:
+        servers: [{url: "http://127.0.0.1:19001"}]
+tls:
+  stores: {default: {defaultCertificate: {certFile: /w/default.pem, keyFile: /w/default.key.pem}}}
+  options: {default: {minVersion: VersionTLS13}}

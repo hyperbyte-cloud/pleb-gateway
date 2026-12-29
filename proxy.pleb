@@ -1,0 +1,1298 @@
+import std/bytes
+import std/crypto/rand
+import std/math/bits
+import std/net
+import std/sync
+import std/time
+
+# One client connection: reads requests, picks a backend for each, and passes both bodies along as they
+# come.
+#
+# It runs in a task, so waiting costs no thread. Sockets don't block; every wait is a poll with a time limit.
+
+import change
+import config
+import http1
+import log
+import metrics
+import route
+import tls13
+import upstream
+
+# What became of waiting for a peer.
+const ready  = 0
+const ended  = 1
+const late   = 2
+const broken = 3
+
+# Why a request may be tried again: the backend closed a connection that was used before just as the request came, or
+# the answer is one that the rule doesn't want.
+const stale    = 1
+const unwanted = 2
+
+# What can go wrong with a request, and what the log says of it.
+const no_answer   = 1
+const bad_answer  = 2
+const client_gone = 3
+const bad_body    = 4
+const cut_off     = 5
+const long_head   = 6
+const late_head   = 7
+const none_up     = 8
+const malformed   = 9
+const no_rule     = 10
+const no_backends = 11
+const refused     = 12
+const hung_up     = 13
+
+# Everything that is made from one reading of the configuration.
+struct Version {
+    settings: config::Config,
+    # The connections kept for each endpoint, by service.
+    pools: list<list<upstream::Pool>>,
+    # What the TLS side of a connection starts as. A copy costs nothing until it changes.
+    fresh: tls13::Server,
+    # Closed once there is a newer version. Looking at it is cheap.
+    valid: channel<bool>,
+    # For each listener that was ever open its place in the settings, or -1 if it is no longer there.
+    doors:   list<int>,
+    numbers: Numbers,
+}
+
+# Under which numbers metrics.pleb knows the listeners, routes and endpoints of the settings, by their places there.
+struct Numbers {
+    listeners: list<int>,
+    routes:    list<int>,
+    # Where the numbers of a route or an endpoint begin in a book.
+    route_slots:    list<int>,
+    endpoint_slots: list<list<int>>,
+    # What the log calls them.
+    listener_names: list<list<byte>>,
+    route_names:    list<list<byte>>,
+    endpoint_names: list<list<list<byte>>>,
+    # The end of a line for one good attempt.
+    endpoint_ends: list<list<list<byte>>>,
+}
+
+# What the connections of one thread share.
+struct Shared {
+    words: http1::Words,
+    # Always holds one list with one version, but for the moment in which that is replaced.
+    now: channel<list<Version>>,
+    # Open until the program is to stop.
+    going: channel<bool>,
+    # Room for connections that this thread keeps for its next ones: see leave() in main.pleb.
+    spare: channel<int>,
+    # Always holds the book of this thread, but for moments.
+    book: channel<metrics::Book>,
+    # The same for its page of the access log.
+    page: channel<log::Page>,
+    # For writing its lines.
+    parts:    log::Parts,
+    problems: list<list<byte>>,
+    # Pieces of the access log for the thread that writes it.
+    pieces: channel<list<byte>>,
+}
+
+# A client's connection. buf holds what it sent and nobody has used yet, decrypted.
+struct Client {
+    conn: net::TcpConn,
+    tls:  bool,
+    # Its listener: see Version.
+    door: int,
+    # That listener is gone, so the connection ends after the next answer.
+    leaving: bool,
+    link:    tls13::Server,
+    buf:     list<byte>,
+    # What the backend is told about it.
+    about: list<byte>,
+    # It may be sending what nobody is going to read.
+    unread: bool,
+    # For picking backends. Not for secrets.
+    dice: int,
+    ip:   list<byte>,
+    # It has sent something.
+    heard: bool,
+
+    # Requests that are not in the book yet, by how many microseconds they took. They all have the same key and went
+    # to the same endpoint, and since is when the first of them ended. One entry for several costs less.
+    unbooked: list<int>,
+    key:      int,
+    slot:     int,
+    end_slot: int,
+    since:    int,
+
+    # From here on it is about the request at hand, for the metrics and the log. start is when its first byte was
+    # there, in microseconds.
+    start:  int,
+    status: int,
+    # The place of its rule, or -1.
+    rule: int,
+    # Where it went last: a service and one of its endpoints, or -1.
+    service:  int,
+    endpoint: int,
+    # When a WebSocket was opened, or 0.
+    opened: int,
+    # The endpoint gave no proper answer.
+    failed: bool,
+    # What went wrong: see problems().
+    problem: int,
+    # The rest is only kept if there is a log: bytes both ways, attempts, and what request_part() in log.pleb
+    # says, or nothing if the request was not even read.
+    logged:   bool,
+    received: int,
+    sent:     int,
+    attempts: int,
+    words:    list<byte>,
+    # Lines that the thread does not have yet. They go along with unbooked.
+    page: log::Page,
+    # How a line starts, and the key that this was made for.
+    log_start: list<byte>,
+    log_key:   int,
+}
+
+# Forgets what the next request may not say anew. In a loop over many requests that are alike nothing changes here,
+# and that is on purpose: writing to c costs more than looking at it.
+func start_over(c: &mut Client, logged: bool) {
+    if c.failed { c.failed = false }
+    if c.problem != 0 { c.problem = 0 }
+    if logged || c.logged {
+        c.logged = logged
+        c.received = 0
+        c.sent = 0
+        c.attempts = 0
+        c.words = []
+    }
+}
+
+func note_status(c: &mut Client, status: int) {
+    if c.status != status { c.status = status }
+}
+
+# Notes that no rule was found, and no endpoint.
+func nowhere_yet(c: &mut Client) {
+    c.rule = -1
+    note_endpoint(c, 0, -1)
+}
+
+# Notes where the request went: -1 for no endpoint.
+func note_endpoint(c: &mut Client, service: int, endpoint: int) {
+    if c.service != service { c.service = service }
+    if c.endpoint != endpoint { c.endpoint = endpoint }
+}
+
+func problems() list<list<byte>> {
+    out: list<list<byte>>
+    for text in ["",
+            "the backend did not answer in time",
+            "the backend sent no proper answer",
+            "the client went away",
+            "the request body is bad or late",
+            "the answer was cut off",
+            "the request head is too long",
+            "the request head is late",
+            "no endpoint is up",
+            "the request is malformed",
+            "no rule is for this",
+            "the rule has no backends",
+            "no endpoint takes connections",
+            "the backend closed the connection"] {
+        out.push(text.bytes())
+    }
+    return out
+}
+
+func most_spare() int { return 8 }
+
+# There is no version until renew() brings one.
+func shared_new(
+    words:  http1::Words,
+    going:  channel<bool>,
+    pieces: channel<list<byte>>
+) (Shared, err) {
+    now := sync::channel<list<Version>>(1)
+    none: list<Version>
+    book := sync::channel<metrics::Book>(1)
+    out  := Shared{words: words, now: now, going: going, spare: sync::channel<int>(most_spare()),
+            book: book,
+            page: sync::channel<log::Page>(1), parts: log::parts(),
+            problems: problems(), pieces: pieces}
+    e1 := out.now.send(none)
+    if e1 != noerr { return out, e1 }
+    e2 := out.book.send(metrics::book_new())
+    if e2 != noerr { return out, e2 }
+    e3 := out.page.send(log::page_new())
+    return out, e3
+}
+
+# Makes a new version the one that holds. Requests that have begun keep the old one, and connections to endpoints
+# that are still there stay in use.
+func renew(
+    shared:   &Shared,
+    settings: config::Config,
+    fresh:    tls13::Server,
+    doors:    list<int>,
+    marks:    &map<str, channel<bool>>,
+    names:    &metrics::Names,
+    numbers:  Numbers
+) err {
+    # Everything new has a place in the book before the first request can need it.
+    book, e0 := shared.book.recv()
+    if e0 != noerr { return e0 }
+    metrics::grow(&mut book, names)
+    e4 := shared.book.send(book)
+    if e4 != noerr { return e4 }
+    old, e1 := shared.now.recv()
+    if e1 != noerr { return e1 }
+    services: list<config::Service>
+    before: list<list<upstream::Pool>>
+    if old.len() > 0 {
+        services = old[0].settings.services.clone()
+        before = old[0].pools.clone()
+    }
+    pools, rest := upstream::pools_next(&settings.services, &services, &before, marks)
+    next: list<Version>
+    next.push(Version{settings: settings, pools: pools, fresh: fresh,
+            valid: sync::channel<bool>(1), doors: doors, numbers: numbers})
+    e2 := shared.now.send(next)
+    if e2 != noerr { return e2 }
+    if old.len() == 0 { return noerr }
+    e3 := old[0].valid.close()
+    if e3 != noerr { return e3 }
+    for pool in rest { upstream::retire(&pool) }
+    return noerr
+}
+
+# Returns the version that holds now.
+func current(shared: &Shared) (list<Version>, err) {
+    v, e1 := shared.now.recv()
+    if e1 != noerr { return [], e1 }
+    e2 := shared.now.send(v.clone())
+    return v, e2
+}
+
+func max_head() int { return 65536 }
+
+# Returns how long to wait, given the usual time and the moment to be done by, which is 0 for none.
+func within(wait: int, until: int) int {
+    if until == 0 { return wait }
+    left := until - upstream::now_ms()
+    if left <= 0 { return 0 }
+    return if left < wait { left } else { wait }
+}
+
+func is_past(until: int) bool { return until > 0 && upstream::now_ms() >= until }
+
+# Sends all of data, as long as the peer takes some of it every wait milliseconds.
+func send(conn: &net::TcpConn, data: &list<byte>, wait: int) err {
+    sent, full, problem := net::tcp_write_nb(conn, data.clone())
+    if problem != noerr { return problem }
+    if sent == data.len() { return noerr }
+    none: list<byte>
+    return send_both(conn, &none, data, sent, data.len(), wait.clone())
+}
+
+# Sends first and then data[from..to].
+func send_both(
+    conn:  &net::TcpConn,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    head := first.clone()
+    for {
+        sent, full, e1 := net::tcp_write_two_nb(conn, &head, data, from.clone(), to.clone())
+        if e1 != noerr { return e1 }
+        if sent == head.len() + to - from { return noerr }
+        if sent < head.len() { head = head.slice(sent.clone(), head.len()) } else {
+            from = from + sent - head.len()
+            head = []
+        }
+        events, e2 := net::poll_fd(conn.fd.clone(), net::poll_out(), wait.clone())
+        if e2 != noerr { return e2 }
+        if events == 0 { return error("proxy: the peer stopped reading") }
+    }
+}
+
+# Waits up to wait milliseconds for something to read, and reads it. With 0 it only looks.
+func receive(conn: &net::TcpConn, wait: int) (list<byte>, int) {
+    for {
+        if wait > 0 {
+            events, e1 := net::poll_fd(conn.fd.clone(), net::poll_in(), wait.clone())
+            if e1 != noerr { return [], broken }
+            if events == 0 { return [], late }
+        }
+        data, empty, eof, e2 := net::tcp_read_nb(conn, 65536)
+        if e2 != noerr { return [], broken }
+        if eof { return [], ended }
+        if !empty { return data, ready }
+        if wait == 0 { return [], late }
+    }
+}
+
+# Adds what the client sends next to its buffer, if that comes within limit milliseconds. Answers the TLS
+# handshake along the way.
+func fill(c: &mut Client, limit: int, wait: int) int {
+    if !c.tls {
+        data, got := receive(&c.conn, limit.clone())
+        if got != ready { return got }
+        if c.logged { c.received = c.received + data.len() }
+        if c.buf.len() == 0 { c.buf = data } else { http1::append_all(&mut c.buf, &data) }
+        return ready
+    }
+    # Records that carry no data don't hold off the deadline.
+    deadline := upstream::now_ms() + limit
+    left     := limit
+    for {
+        data, got := receive(&c.conn, left.clone())
+        if got != ready { return got }
+        c.heard = true
+        out, plain, problem := tls13::feed(&mut c.link, &mut data)
+        failed := problem != noerr
+        if out.len() > 0 {
+            e1 := send(&c.conn, &out, wait.clone())
+            if e1 != noerr { return broken }
+        }
+        if failed { return broken }
+        if plain.len() > 0 {
+            if c.logged { c.received = c.received + plain.len() }
+            if c.buf.len() == 0 { c.buf = plain } else { http1::append_all(&mut c.buf, &plain) }
+            return ready
+        }
+        if tls13::peer_closed(&c.link) { return ended }
+        left = deadline - upstream::now_ms()
+        if left <= 0 { return late }
+    }
+}
+
+func reply(c: &mut Client, data: list<byte>, wait: int) err {
+    if c.logged { c.sent = c.sent + data.len() }
+    if !c.tls { return send(&c.conn, &data, wait.clone()) }
+    none: list<byte>
+    if c.logged { c.sent = c.sent - data.len() }
+    return reply_both(c, &none, &data, 0, data.len(), wait.clone())
+}
+
+# Sends first and then data[from..to] to the client.
+func reply_both(
+    c:     &mut Client,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    if c.logged { c.sent = c.sent + first.len() + to - from }
+    if !c.tls { return send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
+    out, problem := tls13::write(&mut c.link, first, data, from.clone(), to.clone())
+    if problem != noerr { return problem }
+    return send(&c.conn, &out, wait.clone())
+}
+
+# Says goodbye. Closing with unread bytes from the client would reset the connection, and could cost it our last
+# answer, so it gets a second to read that if it may still be sending.
+func hang_up(c: &mut Client) {
+    if c.tls && tls13::established(&c.link) {
+        bye, e1 := tls13::close_notify(&mut c.link)
+        if e1 != noerr { return }
+        e2 := send(&c.conn, &bye, 1000)
+        if e2 != noerr { return }
+    }
+    if !c.unread && c.buf.len() == 0 { return }
+    e3 := net::tcp_shutdown(&c.conn, net::shut_wr())
+    if e3 != noerr { return }
+    deadline := upstream::now_ms() + 1000
+    for {
+        left := deadline - upstream::now_ms()
+        if left <= 0 { return }
+        data, got := receive(&c.conn, left.clone())
+        if got != ready { return }
+    }
+}
+
+func reason(status: int) str {
+    if status == 301 { return "Moved Permanently" }
+    if status == 302 { return "Found" }
+    if status == 303 { return "See Other" }
+    if status == 307 { return "Temporary Redirect" }
+    if status == 308 { return "Permanent Redirect" }
+    if status == 400 { return "Bad Request" }
+    if status == 404 { return "Not Found" }
+    if status == 408 { return "Request Timeout" }
+    if status == 431 { return "Request Header Fields Too Large" }
+    if status == 501 { return "Not Implemented" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 502 { return "Bad Gateway" }
+    if status == 503 { return "Service Unavailable" }
+    return "Gateway Timeout"
+}
+
+# Answers for ourselves. Returns whether the connection can go on.
+func refuse(c: &mut Client, status: int, is_head: bool, keep: bool, wait: int) bool {
+    return say(c, status, [], is_head, keep, wait)
+}
+
+# The same, with more header lines.
+func say(
+    c:       &mut Client,
+    status:  int,
+    more:    list<byte>,
+    is_head: bool,
+    keep:    bool,
+    wait:    int
+) bool {
+    note_status(c, status.clone())
+    nl   := http1::crlf()
+    body := status.to_str() + " " + reason(status.clone()) + nl
+    out  := ("HTTP/1.1 " + body.clone() + "Content-Type: text/plain" + nl + "Content-Length: " +
+            body.bytes().len().to_str() + nl).bytes()
+    http1::append_all(&mut out, &more)
+    rest := ("Connection: " + (if keep { "keep-alive" } else { "close" }) + nl + nl +
+            (if is_head { "" } else { body })).bytes()
+    http1::append_all(&mut out, &rest)
+    problem := reply(c, out, wait.clone())
+    if problem != noerr { return false }
+    if !keep { c.unread = true }
+    return keep
+}
+
+# Wraps data as one chunk. An empty one would end the body, so there is none for it.
+func chunk(data: &list<byte>) list<byte> {
+    if data.len() == 0 { return [] }
+    digits := "0123456789abcdef"
+    size   := data.len()
+    hex    := ""
+    for size > 0 {
+        d := size % 16
+        hex = digits.slice(d.clone(), d + 1) + hex
+        size = size / 16
+    }
+    out := (hex + http1::crlf()).bytes()
+    http1::append_all(&mut out, data)
+    out.push(0x0d)
+    out.push(0x0a)
+    return out
+}
+
+func last_chunk() list<byte> { return ("0" + http1::crlf() + http1::crlf()).bytes() }
+
+# Waits for the client or the backend to send something. Returns whether the backend did, and what became of
+# the wait.
+func backend_speaks(client_fd: int, backend: &net::TcpConn, wait: int) (bool, int) {
+    fds    := [backend.fd.clone(), client_fd]
+    events := [net::poll_in(), net::poll_in()]
+    seen, problem := net::poll_many(fds.clone(), events.clone(), wait.clone())
+    if problem != noerr || seen.len() != 2 { return false, broken }
+    if seen[0] != 0 { return true, ready }
+    if seen[1] == 0 { return false, late }
+    return false, ready
+}
+
+# Passes the request's body on, after head, which is what to send first. What there is of it so far starts at
+# c.buf[from]. Returns 0 when all of it is sent, 1 when the backend answered or hung up before that, or the status
+# to refuse the request with, -1 for none.
+func upload(
+    c:       &mut Client,
+    backend: &net::TcpConn,
+    h:       &http1::Head,
+    head:    list<byte>,
+    from:    int,
+    wait:    int,
+    until:   int
+) int {
+    left := h.size.clone()
+    c_in: list<http1::Chunks>
+    out := head
+    for {
+        finished := h.framing == http1::no_body()
+        if !finished && c.buf.len() > from {
+            if h.framing == http1::by_length() {
+                have := c.buf.len() - from
+                take := if left < have { left.clone() } else { have }
+                if take > 4096 {
+                    problem := send_both(backend, &out, &c.buf, from.clone(), from + take,
+                            within(wait.clone(), until.clone()))
+                    if problem != noerr { return 1 }
+                    out = []
+                } else { bytes::append(&mut out, &c.buf, from.clone(), from + take) }
+                c.buf = if from + take == c.buf.len() { [] } else { c.buf.slice(from + take, c.buf.len()) }
+                from = 0
+                left = left.clone() - take
+                finished = left == 0
+            } else {
+                if c_in.len() == 0 { c_in.push(http1::chunks_new()) }
+                plain, used, last, problem := http1::chunk_feed(&mut c_in[0], &c.buf)
+                if problem != noerr { return 400 }
+                c.buf = c.buf.slice(used.clone(), c.buf.len())
+                piece := chunk(&plain)
+                http1::append_all(&mut out, &piece)
+                if last {
+                    end := last_chunk()
+                    http1::append_all(&mut out, &end)
+                }
+                finished = last
+            }
+        }
+        if out.len() > 0 {
+            problem := send(backend, &out, within(wait.clone(), until.clone()))
+            if problem != noerr { return 1 }
+            out = []
+        }
+        if finished { return 0 }
+        # As long as the client is faster, there is no need to wait.
+        there := fill(c, 0, within(wait.clone(), until.clone()))
+        if there == ready { continue }
+        if there != late { return -1 }
+        early, got := backend_speaks(c.conn.fd.clone(), backend, within(wait.clone(),
+                until.clone()))
+        if got == late { return if is_past(until.clone()) { 504 } else { 408 } }
+        if got != ready { return -1 }
+        if early { return 1 }
+        more := fill(c, within(wait.clone(), until.clone()), within(wait.clone(), until.clone()))
+        if more == late { return if is_past(until.clone()) { 504 } else { 408 } }
+        if more != ready { return -1 }
+    }
+}
+
+# Reads the backend's answer up to the end of its head at least, leaving out interim ones. Returns the head,
+# the bytes, where the head ends in them, and 0, the status to answer with instead, or -1 if the backend hung
+# up without a word.
+func read_answer(
+    backend: &net::TcpConn,
+    is_head: bool,
+    socket:  bool,
+    words:   &http1::Words,
+    wait:    int,
+    until:   int
+) (http1::Head, list<byte>, int, int) {
+    none := http1::no_head(502)
+    buf: list<byte>
+    seen   := 0
+    silent := true
+    for {
+        end := http1::head_end(&buf, seen.clone(), words)
+        if end < 0 {
+            if buf.len() > max_head() { return none, [], 0, 502 }
+            seen = buf.len()
+            data, got := receive(backend, within(wait.clone(), until.clone()))
+            if got == late { return none, [], 0, 504 }
+            if got != ready { return none, [], 0, if silent { -1 } else { 502 } }
+            silent = false
+            if buf.len() == 0 { buf = data } else { http1::append_all(&mut buf, &data) }
+            continue
+        }
+        r := http1::parse_response(&buf, end.clone(), is_head.clone(), words)
+        if r.bad != 0 { return none, [], 0, 502 }
+        # Nobody may switch to something else unasked.
+        if r.status == 101 && !(socket && r.websocket) { return none, [], 0, 502 }
+        if r.status == 101 { return r, buf, end, 0 }
+        if r.status >= 200 { return r, buf, end, 0 }
+        buf = buf.slice(end.clone(), buf.len())
+        seen = 0
+    }
+}
+
+# Passes the answer's body on, after out, which is what to send first. data[from..] is what has been read of it.
+# Returns whether all of it came and went, and whether the backend sent nothing beyond it.
+func download(
+    c:       &mut Client,
+    backend: &net::TcpConn,
+    h:       &http1::Head,
+    chunked: bool,
+    out:     list<byte>,
+    data:    list<byte>,
+    from:    int,
+    wait:    int,
+    until:   int
+) (bool, bool) {
+    left := h.size.clone()
+    b_in: list<http1::Chunks>
+    clean := true
+    for {
+        finished := h.framing == http1::no_body() || (h.framing == http1::by_length() && left == 0)
+        have     := data.len() - from
+        if finished && have > 0 { clean = false }
+        if !finished && have > 0 {
+            if h.framing == http1::by_length() {
+                take := if left < have { left.clone() } else { have.clone() }
+                if take.clone() < have { clean = false }
+                if take > 4096 {
+                    problem := reply_both(c, &out, &data, from.clone(), from + take,
+                            within(wait.clone(), until.clone()))
+                    if problem != noerr { return false, false }
+                    out = []
+                } else if out.len() == 0 && from == 0 && take == have { out = data } else {
+                    bytes::append(&mut out, &data, from.clone(), from + take)
+                }
+                left = left.clone() - take
+                finished = left == 0
+            } else if h.framing == http1::by_chunks() {
+                rest := if from == 0 { data } else { data.slice(from.clone(), data.len()) }
+                if b_in.len() == 0 { b_in.push(http1::chunks_new()) }
+                part, used, last, problem := http1::chunk_feed(&mut b_in[0], &rest)
+                if problem != noerr { return false, false }
+                if last && used < rest.len() { clean = false }
+                if chunked { part = chunk(&part) }
+                http1::append_all(&mut out, &part)
+                finished = last
+            } else {
+                rest := data.slice(from.clone(), data.len())
+                if chunked { rest = chunk(&rest) }
+                http1::append_all(&mut out, &rest)
+            }
+        }
+        if finished && chunked {
+            end := last_chunk()
+            http1::append_all(&mut out, &end)
+        }
+        if out.len() > 0 {
+            problem := reply(c, out.clone(), within(wait.clone(), until.clone()))
+            if problem != noerr { return false, false }
+            out = []
+        }
+        if finished { return true, clean }
+        more, got := receive(backend, within(wait.clone(), until.clone()))
+        data = more
+        from = 0
+        if got != ready {
+            # Only a body without a length may end with the connection.
+            if got != ended || h.framing != http1::until_close() { return false, false }
+            if chunked {
+                problem := reply(c, last_chunk(), within(wait.clone(), until.clone()))
+                if problem != noerr { return false, false }
+            }
+            return true, false
+        }
+    }
+}
+
+# Passes bytes both ways until both sides are done, one of them fails, nothing has come for idle milliseconds, or
+# the program is to stop. down is what the backend has sent already.
+#
+# One task looks after both directions, so it never waits for only one of them: two peers that both send first and
+# read later would hold each other up.
+func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int, shared: &Shared) {
+    # What is on its way to the backend, and what is on its way to the client, encrypted if need be.
+    up := c.buf.clone()
+    c.buf = []
+    none: list<byte>
+    if c.logged { c.sent = c.sent + down.len() }
+    if c.tls && down.len() > 0 {
+        sealed, e1 := tls13::write(&mut c.link, &none, &down, 0, down.len())
+        if e1 != noerr { return }
+        down = sealed
+    }
+    # Whether a side has said that it will send no more, and whether the other side has been told.
+    client_done  := false
+    backend_done := false
+    client_told  := false
+    backend_told := false
+    quiet        := 0
+    for {
+        if up.len() > 0 {
+            sent, full, e2 := net::tcp_write_nb(backend, up.clone())
+            if e2 != noerr { return }
+            up = up.slice(sent, up.len())
+        }
+        if down.len() > 0 {
+            sent, full, e3 := net::tcp_write_nb(&c.conn, down.clone())
+            if e3 != noerr { return }
+            down = down.slice(sent, down.len())
+        }
+        if client_done && up.len() == 0 && !backend_told {
+            backend_told = true
+            e4 := net::tcp_shutdown(backend, net::shut_wr())
+            if e4 != noerr { return }
+        }
+        if backend_done && down.len() == 0 && !client_told {
+            client_told = true
+            if c.tls {
+                bye, e5 := tls13::close_notify(&mut c.link)
+                if e5 != noerr { return }
+                down = bye
+                continue
+            }
+            e6 := net::tcp_shutdown(&c.conn, net::shut_wr())
+            if e6 != noerr { return }
+        }
+        if backend_told && client_told && down.len() == 0 { return }
+        # Only look at what can be acted on. Each side is read once its last bytes are gone, so that no more than one
+        # piece waits in each direction.
+        fds: list<int>
+        events: list<int>
+        client := (if up.len() == 0 && !client_done { net::poll_in() } else { 0 }) +
+                (if down.len() > 0 { net::poll_out() } else { 0 })
+        if client > 0 {
+            fds.push(c.conn.fd.clone())
+            events.push(client.clone())
+        }
+        other := (if down.len() == 0 && !backend_done { net::poll_in() } else { 0 }) +
+                (if up.len() > 0 { net::poll_out() } else { 0 })
+        if other > 0 {
+            fds.push(backend.fd.clone())
+            events.push(other.clone())
+        }
+        calm := if idle - quiet < 1000 { idle - quiet } else { 1000 }
+        if calm <= 0 || !shared.going.open() || fds.len() == 0 { return }
+        seen, e7 := net::poll_many(fds, events, calm.clone())
+        if e7 != noerr { return }
+        some := false
+        for s in seen.clone() {
+            if s != 0 { some = true }
+        }
+        if !some {
+            quiet = quiet + calm
+            continue
+        }
+        quiet = 0
+        if up.len() == 0 && !client_done && seen[0] != 0 && client > 0 {
+            data, got := receive(&c.conn, 0)
+            if got == broken { return }
+            if got == ended { client_done = true }
+            if got == ready {
+                if c.tls {
+                    out, plain, bad := tls13::feed(&mut c.link, &mut data)
+                    if out.len() > 0 { http1::append_all(&mut down, &out) }
+                    if bad != noerr { return }
+                    up = plain
+                    if tls13::peer_closed(&c.link) { client_done = true }
+                } else { up = data }
+                if c.logged { c.received = c.received + up.len() }
+            }
+        }
+        if down.len() == 0 && !backend_done && seen[seen.len() - 1] != 0 && other > 0 {
+            data, got := receive(backend, 0)
+            if got == broken { return }
+            if got == ended { backend_done = true }
+            if got == ready {
+                if c.logged { c.sent = c.sent + data.len() }
+                if c.tls {
+                    sealed, e8 := tls13::write(&mut c.link, &none, &data, 0, data.len())
+                    if e8 != noerr { return }
+                    down = sealed
+                } else { down = data }
+            }
+        }
+    }
+}
+
+# The next number of a sequence that looks random (xorshift).
+func roll(c: &mut Client) int {
+    x := c.dice.clone()
+    if x == 0 {
+        seed, problem := rand::u32()
+        x = if problem == noerr { seed + 1 } else { 1 }
+    }
+    x = bits::bit_xor(x.clone(), bits::bit_and(bits::shl(x.clone(), 13), 4294967295))
+    x = bits::bit_xor(x.clone(), bits::shr(x.clone(), 17))
+    x = bits::bit_xor(x.clone(), bits::bit_and(bits::shl(x.clone(), 5), 4294967295))
+    c.dice = x.clone()
+    return x.clone()
+}
+
+# Passes one request on, and its answer back. Returns whether the client's connection can go on, whether the
+# backend's can, and why the request may be tried again, or 0. retry says that the rule still allows it. head is
+# what the backend gets, and what there is of the body starts at c.buf[from]. used says that the connection to the
+# backend was used before.
+func forward(
+    c:       &mut Client,
+    h:       &http1::Head,
+    head:    list<byte>,
+    from:    int,
+    backend: &net::TcpConn,
+    used:    bool,
+    wait:    int,
+    until:   int,
+    idle:    int,
+    rule:    &config::Rule,
+    retry:   bool,
+    shared:  &Shared
+) (bool, bool, int) {
+    if h.expects && h.framing != http1::no_body() && c.buf.len() == from && h.minor == 1 {
+        go := ("HTTP/1.1 100 Continue" + http1::crlf() + http1::crlf()).bytes()
+        e1 := reply(c, go.clone(), wait.clone())
+        if e1 != noerr { return false, false, 0 }
+    }
+    sent := upload(c, backend, h, head, from.clone(), wait.clone(), until.clone())
+    if sent < 0 {
+        # What nginx says for a client that is gone.
+        note_status(c, 499)
+        c.problem = client_gone
+        return false, false, 0
+    }
+    if sent > 1 {
+        c.problem = bad_body
+        return refuse(c, sent.clone(), h.is_head.clone(), false, wait.clone()), false, 0
+    }
+    # Without a body, nothing of the request is left to lose or to read, even if the backend hung up.
+    keep := h.keep_alive && (sent == 0 || h.framing == http1::no_body()) && shared.going.open() &&
+            !c.leaving
+    if sent == 1 { c.unread = true }
+    answer, data, end, status := read_answer(backend, h.is_head.clone(), h.websocket.clone(),
+            &shared.words,
+            wait.clone(), until.clone())
+    # The program may be about to stop by now.
+    if !shared.going.open() { keep = false }
+    if status == -1 && used { return keep, false, stale }
+    if status == -1 { status = 502 }
+    if status > 0 {
+        c.failed = true
+        c.problem = if status == 504 { no_answer } else { bad_answer }
+    }
+    # Nothing has gone to the client yet, so another attempt can still take the place of this one.
+    if retry && (status > 0 || answer.status >= 500) {
+        got := if status > 0 { status.clone() } else { answer.status.clone() }
+        for s in rule.retry_on.clone() {
+            if s == got { return keep, false, unwanted }
+        }
+    }
+    if status != 0 { return refuse(c, status.clone(), h.is_head.clone(), keep.clone(), wait.clone()), false, 0 }
+    if answer.status == 101 {
+        note_status(c, 101)
+        c.opened = time::monotonic_us()
+        first := http1::response_head(&answer, &data, true, http1::no_body(), &rule.response,
+                &shared.words)
+        e2 := reply(c, first, wait.clone())
+        if e2 != noerr { return false, false, 0 }
+        book(c, shared, false)
+        count(shared, metrics::tunnels(), 1)
+        tunnel(c, backend, data.slice(end, data.len()), idle, shared)
+        count(shared, metrics::tunnels(), -1)
+        return false, false, 0
+    }
+    # Whatever came after a request for a WebSocket was meant for that, and must not be taken for a request.
+    if h.websocket && c.buf.len() > 0 { keep = false }
+    # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
+    chunked := answer.framing >= http1::by_chunks() && h.minor == 1
+    if answer.framing >= http1::by_chunks() && !chunked { keep = false }
+    framing := answer.framing.clone()
+    if framing >= http1::by_chunks() { framing = if chunked { http1::by_chunks() } else { http1::until_close() } }
+    note_status(c, answer.status.clone())
+    out := http1::response_head(&answer, &data, keep.clone(), framing.clone(), &rule.response,
+            &shared.words)
+    whole, clean := download(c, backend, &answer, chunked.clone(), out, data, end, wait.clone(),
+            until.clone())
+    if !whole {
+        c.problem = cut_off
+        # Cut it off, without the close_notify that would make a short body look whole.
+        e3 := net::tcp_shutdown(&c.conn, net::shut_rdwr())
+        if e3 != noerr { return false, false, 0 }
+        return false, false, 0
+    }
+    return keep, clean && sent == 0 && answer.keep_alive, 0
+}
+
+# Waits for the next request and reads its head into c.buf. Returns where the head ends, -1 if there is none
+# and the connection is done, or -2 if the client has just been told what is wrong.
+func next_head(c: &mut Client, shared: &Shared, waits: &config::Waits, first: bool) int {
+    wait := waits.progress.clone()
+    if first {
+        # Whoever connects has mostly sent something by the time that we get here.
+        got := fill(c, 0, wait.clone())
+        if got != ready && got != late { return -1 }
+    }
+    limit  := if first { waits.head.clone() } else { waits.idle.clone() }
+    waited := 0
+    for c.buf.len() == 0 {
+        # Nobody who waits here may hold up the end of the program for long.
+        calm := if limit - waited < 1000 { limit - waited } else { 1000 }
+        if calm <= 0 || !shared.going.open() { return -1 }
+        if c.unbooked.len() > 0 && calm > 200 { calm = 200 }
+        got := fill(c, calm.clone(), wait.clone())
+        if got == ready { break }
+        if got != late { return -1 }
+        book(c, shared, false)
+        waited = waited + calm
+    }
+    c.start = time::monotonic_us()
+    seen     := 0
+    deadline := 0
+    for {
+        # Empty lines in front of a request are to be ignored (RFC 9112 section 2.2).
+        for seen == 0 && c.buf.len() >= 2 && c.buf[0] == 0x0d && c.buf[1] == 0x0a {
+            c.buf = c.buf.slice(2, c.buf.len())
+        }
+        end := http1::head_end(&c.buf, seen.clone(), &shared.words)
+        if end > max_head() || (end < 0 && c.buf.len() > max_head()) {
+            c.problem = long_head
+            gone := refuse(c, 431, false, false, wait.clone())
+            return -2
+        }
+        if end >= 0 { return end }
+        seen = c.buf.len()
+        # Most heads come in one piece, and need no clock.
+        if deadline == 0 { deadline = upstream::now_ms() + waits.head - (if first { waited } else { 0 }) }
+        left := deadline - upstream::now_ms()
+        got  := if left > 0 { fill(c, left.clone(), wait.clone()) } else { late }
+        if got == late && c.buf.len() > 0 {
+            c.problem = late_head
+            gone := refuse(c, 408, false, false, wait.clone())
+            return -2
+        }
+        if got != ready { return -1 }
+    }
+}
+
+# Answers for a service without an endpoint that could be used.
+func nowhere(c: &mut Client, is_head: bool, keep: bool, wait: int) bool {
+    note_endpoint(c, 0, -1)
+    c.problem = none_up
+    return refuse(c, 503, is_head, keep, wait)
+}
+
+# Books an attempt at the endpoint with this slot, for one that the request did not end with.
+func count_attempt(shared: &Shared, slot: int, failed: bool, retried: bool) {
+    book, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    metrics::add_attempts(&mut book, slot.clone(), 1, failed)
+    if retried { metrics::add_retry(&mut book, slot) }
+    e2 := shared.book.send(book)
+    if e2 != noerr { return }
+}
+
+func count(shared: &Shared, which: int, n: int) {
+    book, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    metrics::add_plain(&mut book, which, n)
+    e2 := shared.book.send(book)
+    if e2 != noerr { return }
+}
+
+# Counts and logs a request that is over. now is the time in microseconds.
+func record(c: &mut Client, shared: &Shared, v: &Version, now: int) {
+    us     := now - c.start
+    number := -1
+    slot   := -1
+    route  := -1
+    if c.rule >= 0 {
+        route = v.settings.rules[c.rule.clone()].route.clone()
+        number = v.numbers.routes[route.clone()].clone()
+        slot = v.numbers.route_slots[route.clone()].clone()
+    }
+    key := metrics::request_key(v.numbers.listeners[v.doors[c.door.clone()].clone()].clone(),
+            number,
+            c.status.clone())
+    end_slot := -1
+    if c.endpoint >= 0 { end_slot = v.numbers.endpoint_slots[c.service.clone()][c.endpoint.clone()].clone() }
+    if c.unbooked.len() > 0 {
+        if key != c.key || end_slot != c.end_slot || c.failed || now - c.since > 200000 || c.unbooked.len() >= 64 { book(c, shared, false) }
+    }
+    if c.unbooked.len() == 0 {
+        c.key = key
+        c.slot = slot
+        c.end_slot = end_slot
+        c.since = now.clone()
+    }
+    # The time of a WebSocket is the time that it took to open it.
+    c.unbooked.push(if c.opened > 0 { c.opened - c.start } else { us.clone() })
+    if c.logged { write_line(c, shared, v, route, us, now) }
+    if c.failed { book(c, shared, false) }
+}
+
+# Puts the requests that have been waiting for it in the book, and the end of the connection if closing.
+func book(c: &mut Client, shared: &Shared, closing: bool) {
+    if c.page.count > 0 { hand_in(c, shared) }
+    if c.unbooked.len() == 0 && !closing { return }
+    b, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    if c.unbooked.len() > 0 {
+        metrics::add_requests(&mut b, c.key.clone(), c.slot.clone(), &c.unbooked)
+        if c.end_slot >= 0 { metrics::add_attempts(&mut b, c.end_slot.clone(), c.unbooked.len(), c.failed.clone()) }
+    }
+    if closing { metrics::add_plain(&mut b, metrics::connections(), -1) }
+    e2 := shared.book.send(b)
+    c.unbooked = []
+    if e2 != noerr { return }
+}
+
+func write_line(
+    c:      &mut Client,
+    shared: &Shared,
+    v:      &Version,
+    route:  int,
+    us:     int,
+    now:    int
+) {
+    # A new connection does not know the time of day.
+    if c.page.offset == 0 { hand_in(c, shared) }
+    # The first problem is none, and its text is empty.
+    if c.log_key != c.key || c.log_start.len() == 0 {
+        door := v.doors[c.door.clone()].clone()
+        name := if route < 0 { shared.problems[0].clone() } else { v.numbers.route_names[route].clone() }
+        c.log_start = log::start_part(&c.ip, &v.numbers.listener_names[door], &name, &shared.parts)
+        c.log_key = c.key.clone()
+    }
+    end := shared.problems[0].clone()
+    if c.endpoint >= 0 && c.attempts == 1 && c.problem == 0 {
+        # The usual end is ready made.
+        end = v.numbers.endpoint_ends[c.service.clone()][c.endpoint.clone()].clone()
+    } else {
+        endpoint := if c.endpoint < 0 { end } else { v.numbers.endpoint_names[c.service.clone()][c.endpoint.clone()].clone() }
+        end = log::end_part(&endpoint, c.attempts.clone(), &shared.problems[c.problem.clone()],
+                &shared.parts)
+    }
+    start    := c.log_start.clone()
+    words    := c.words.clone()
+    status   := c.status.clone()
+    received := c.received.clone()
+    sent     := c.sent.clone()
+    log::line(&mut c.page, &start, &words, status, received, sent, us, &end, now, &shared.parts)
+    # Long lines don't wait for others.
+    if c.page.lines.len() > 8192 { hand_in(c, shared) }
+}
+
+# Moves the lines of a connection to the page of the thread.
+func hand_in(c: &mut Client, shared: &Shared) {
+    page, e1 := shared.page.recv()
+    if e1 != noerr { return }
+    log::collect(&mut page, &mut c.page)
+    lost := if page.lines.len() >= log::enough() { log::hand_over(&mut page, &shared.pieces) } else { 0 }
+    e2 := shared.page.send(page)
+    if e2 != noerr { return }
+    if lost > 0 { count(shared, metrics::lost(), lost) }
+}
+
+# Answers the request whose head is c.buf[0..end]. Returns whether another may follow.
+func answer(c: &mut Client, shared: &Shared, v: &Version, end: int) bool {
+    wait := v.settings.waits.progress.clone()
+    h    := http1::parse_request(&c.buf, end.clone(), &shared.words)
+    if h.bad != 0 {
+        nowhere_yet(c)
+        c.problem = malformed
+        return refuse(c, h.bad.clone(), false, false, wait.clone())
+    }
+    # An unread body would be taken for the next request.
+    keep     := h.keep_alive && h.framing == http1::no_body() && shared.going.open() && !c.leaving
+    path_end := h.target.clone()
+    for path_end < h.target_end && c.buf[path_end] != 0x3f { path_end = path_end + 1 }
+    r, matched := route::find(&v.settings.table, v.doors[c.door.clone()].clone(), &c.buf, &h,
+            path_end.clone(), &shared.words)
+    if c.rule != r { c.rule = r.clone() }
+    if c.logged {
+        c.words = log::request_part(&c.buf, &h, path_end.clone(), &shared.parts)
+    }
+    if r < 0 {
+        nowhere_yet(c)
+        c.problem = no_rule
+        c.buf = c.buf.slice(end.clone(), c.buf.len())
+        return refuse(c, 404, h.is_head.clone(), keep.clone(), wait.clone())
+    }
+    if v.settings.rules[r].redirect.status > 0 {
+        return redirect(c, &v.settings.rules[r].redirect, &h, end, path_end, matched, keep, wait)
+    }
+    return follow(c, shared, v, &v.settings.rules[r], &h, end, path_end, matched, keep)
+}
+
+func redirect(
+    c:        &mut Client,
+    to:       &change::Redirect,
+    h:        &http1::Head,
+    end:      int,
+    path_end: int,
+    matched:  int,
+    keep:     bool,
+    wait:     int
+) bool {
+    note_endpoint(c, 0, -1)
+    # Without a Host, as in HTTP/1.0, there may be nowhere to redirect to.
+    if h.host_end <= h.host && to.host.len() == 0 { return refuse(c, 400, h.is_head.clone(), false, wait) }
+    where := change::location(to, c.tls.clone(), matched, &c.buf, h, path_end)
+    line  := "Location: ".bytes()
+    http1::append_all(&mut line, &where)
+    line.push(0x0d)
+    line.push(0x0a)
+    c.buf = c.buf.slice(end, c.buf.len())
+    return say(c, to.status.clone(), line, h.is_head.clone(), keep, wait)
+}
+
+# Sends a request where its rule says. Returns whether another may follow.
+func follow(
+    c:        &mut Client,
+    shared:   &Shared,
+    v:        &Version,
+    rule:     &config::Rule,
+    h:        &http1::Head,
+    end:      int,
+    path_end: int,
+    matched:  int,
+    keep:     bool
+) bool {
+    wait := v.settings.waits.progress.clone()
+    target: list<byte>
+    if rule.rewrite.kind != change::keep() {
+        target = change::target(rule.rewrite.kind.clone(), &rule.rewrite.path, matched, &c.buf,
+                h.target.clone(), path_end, h.target_end.clone())
+    }
+    head := http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &rule.request, &c.about,
+            &shared.words)
+    # The start of a long body can go out from where it is.
+    from := if h.framing == http1::by_length() { end.clone() } else { 0 }
+    if from == 0 { c.buf = if end == c.buf.len() { [] } else { c.buf.slice(end.clone(), c.buf.len()) } }
+    if rule.targets.len() == 0 {
+        note_endpoint(c, 0, -1)
+        c.problem = no_backends
+        return refuse(c, 500, h.is_head.clone(), keep, wait)
+    }
+    s := rule.targets[0].service.clone()
+    if rule.targets.len() > 1 {
+        picks := route::order(&rule.weights, roll(c))
+        if picks.len() == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
+        s = rule.targets[picks[0]].service.clone()
+    } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
+    return deliver(c, shared, s.clone(), &v.settings.waits, rule, &v.settings.services[s].endpoints,
+            &v.pools[s],
+            &v.numbers.endpoint_slots[s], h, head, from, keep)
+}
+
+# Passes a request on to one of these endpoints, and to others if need be and the rule allows it. Returns whether
+# another may follow. For head and from see forward().
+func deliver(
+    c:         &mut Client,
+    shared:    &Shared,
+    service:   int,
+    waits:     &config::Waits,
+    rule:      &config::Rule,
+    endpoints: &list<config::Endpoint>,
+    pools:     &list<upstream::Pool>,
+    slots:     &list<int>,
+    h:         &http1::Head,
+    head:      list<byte>,
+    from:      int,
+    keep:      bool
+) bool {
+    wait := waits.progress.clone()
+    now  := c.start / 1000
+    # Connections that are kept may close just as we send on them.
+    sure    := h.repeatable && h.framing == http1::no_body()
+    used    := true
+    total   := if rule.request_limit > 0 { now + rule.request_limit } else { 0 }
+    retries := if sure { rule.retries.clone() } else { 0 }
+    tried: list<int>
+    for {
+        until := total.clone()
+        if rule.attempt_limit > 0 {
+            until = upstream::now_ms() + rule.attempt_limit
+            if total > 0 && total < until { until = total.clone() }
+        }
+        backend   := upstream::nobody()
+        connected := false
+        old       := false
+        which     := 0
+        limit     := within(waits.connect.clone(), until.clone())
+        if upstream::is_simple(endpoints, pools) {
+            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], limit, used.clone(),
+                    sure.clone(),
+                    now.clone())
+            backend = conn
+            connected = ok
+            old = was
+            if !connected { count_attempt(shared, slots[0].clone(), true, false) }
+        } else {
+            order := upstream::order(endpoints, pools, roll(c))
+            if order.len() == 0 { return nowhere(c, h.is_head.clone(), keep.clone(), wait.clone()) }
+            for e in upstream::untried_first(order, &tried) {
+                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], limit.clone(),
+                        used.clone(),
+                        sure.clone(), now.clone())
+                if ok {
+                    backend = conn
+                    connected = true
+                    old = was
+                    which = e
+                    break
+                }
+                count_attempt(shared, slots[e].clone(), true, false)
+                if c.logged { c.attempts = c.attempts + 1 }
+                limit = within(waits.connect.clone(), until.clone())
+            }
+        }
+        if c.logged { c.attempts = c.attempts + 1 }
+        if !connected {
+            note_endpoint(c, 0, -1)
+            c.problem = refused
+            status := if is_past(until.clone()) { 504 } else { 502 }
+            return refuse(c, status, h.is_head.clone(), keep.clone(), wait.clone())
+        }
+        note_endpoint(c, service.clone(), which.clone())
+        more, clean, again := forward(c, h, head.clone(), from.clone(), &backend, old.clone(),
+                wait.clone(), until.clone(), waits.tunnel.clone(), rule, retries > 0 &&
+                !is_past(total.clone()), shared)
+        if clean {
+            now = upstream::now_ms()
+            e2 := upstream::put_back(&pools[which], backend, now.clone())
+            if e2 != noerr { return false }
+            return more
+        }
+        e3 := net::tcp_close(&mut backend)
+        if e3 != noerr { return false }
+        if again == 0 { return more }
+        now = upstream::now_ms()
+        if again == unwanted {
+            count_attempt(shared, slots[which.clone()].clone(), c.failed.clone(), true)
+            c.failed = false
+            c.problem = 0
+            note_endpoint(c, service.clone(), -1)
+            retries = retries - 1
+            tried.push(which)
+            continue
+        }
+        # Whatever cannot be sent twice ends here: the backend may have acted on it.
+        if !sure {
+            c.failed = true
+            c.problem = hung_up
+            return refuse(c, 502, h.is_head.clone(), false, wait.clone())
+        }
+        used = false
+        note_endpoint(c, service.clone(), -1)
+        if c.logged { c.attempts = c.attempts - 1 }
+    }
+}
+
+# Serves a connection that came in at a door until either side is done with it. v is the version that holds.
+func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err {
+    place := v[0].doors[door.clone()].clone()
+    if place < 0 { return net::tcp_close(&mut conn) }
+    tls   := v[0].settings.listeners[place].tls.clone()
+    host  := conn.peer_host.bytes()
+    about := http1::about_client(&host, tls.clone(), &shared.words)
+    c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: false,
+            link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0, ip: host,
+            heard: false,
+            unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
+            start: 0, status: 0, rule: -1, service: -1, endpoint: -1,
+            failed: false, problem: 0, opened: 0, logged: false, received: 0, sent: 0, attempts: 0,
+            words: [],
+            page: log::page_new(), log_start: [], log_key: -1}
+    count(shared, metrics::connections(), 1)
+    first := true
+    for {
+        start_over(&mut c, v[0].settings.access_log.clone())
+        end := next_head(&mut c, shared, &v[0].settings.waits, first.clone())
+        # A connection that nothing came over was no attempt at a handshake.
+        if first && c.tls {
+            if tls13::established(&c.link) || tls13::peer_closed(&c.link) { count(shared, metrics::shaken(), 1) } else if c.heard { count(shared, metrics::not_shaken(), 1) }
+        }
+        if end < 0 {
+            if end == -2 {
+                nowhere_yet(&mut c)
+                record(&mut c, shared, &v[0], time::monotonic_us())
+            }
+            break
+        }
+        # A request keeps the version that holds when its head is there.
+        if !v[0].valid.open() {
+            next, e2 := current(shared)
+            if e2 != noerr { break }
+            if next[0].doors[door.clone()] < 0 { c.leaving = true } else { v = next }
+        }
+        more := answer(&mut c, shared, &v[0], end)
+        record(&mut c, shared, &v[0], time::monotonic_us())
+        if !more { break }
+        first = false
+    }
+    hang_up(&mut c)
+    book(&mut c, shared, true)
+    return net::tcp_close(&mut c.conn)
+}

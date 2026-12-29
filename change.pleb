@@ -1,0 +1,104 @@
+import std/bytes
+import std/math/bits
+
+# What a rule does to a request's target, and where it redirects to.
+
+import http1
+
+struct Rewrite {
+    kind: int,
+    path: list<byte>,
+    # Empty to leave the host as it is.
+    host: list<byte>,
+}
+
+struct Redirect {
+    # 0 if the rule is no redirect.
+    status: int,
+    # Empty, or 0, for what the request has.
+    scheme: str,
+    host:   list<byte>,
+    port:   int,
+    kind:   int,
+    path:   list<byte>,
+}
+
+# How a path is replaced: not at all, all of it, or only the part that the rule matched.
+func keep() int { return 0 }
+func whole() int { return 1 }
+func prefix() int { return 2 }
+
+func no_rewrite() Rewrite { return Rewrite{kind: keep(), path: [], host: []} }
+
+func no_redirect() Redirect {
+    return Redirect{status: 0, scheme: "", host: [], port: 0, kind: keep(), path: []}
+}
+
+# Returns the target data[from..to] with its path replaced. The path ends at path_end, and the rule matched the
+# first matched bytes of it.
+func target(
+    kind:     int,
+    path:     &list<byte>,
+    matched:  int,
+    data:     &list<byte>,
+    from:     int,
+    path_end: int,
+    to:       int
+) list<byte> {
+    # OPTIONS * has no path.
+    if kind == keep() || data[from.clone()] != 0x2f { return data.slice(from, to) }
+    out  := path.clone()
+    rest := path_end
+    if kind == prefix() {
+        # What follows a prefix starts with a slash, so there is none before it.
+        if out[out.len() - 1] == 0x2f { out = out.slice(0, out.len() - 1) }
+        rest = from + matched
+        if out.len() == 0 {
+            if rest >= to { out.push(0x2f) } else if data[rest.clone()] != 0x2f { out.push(0x2f) }
+        }
+    }
+    bytes::append(&mut out, data, rest, to)
+    return out
+}
+
+# Returns the port at the end of the host data[from..to], with its colon, or nothing.
+func port_of(data: &list<byte>, from: int, to: int) list<byte> {
+    at := to.clone()
+    for at > from {
+        b := bits::byte_to_int(data[at.clone() - 1].clone())
+        if b == 58 { return data.slice(at - 1, to) }
+        if b < 48 || b > 57 { return [] }
+        at = at - 1
+    }
+    return []
+}
+
+# Returns the address that a redirect leads to. Without a scheme and a port of its own it keeps the ones that the
+# client used, as only the client knows them if ports are mapped on the way.
+func location(
+    r:        &Redirect,
+    tls:      bool,
+    matched:  int,
+    data:     &list<byte>,
+    h:        &http1::Head,
+    path_end: int
+) list<byte> {
+    scheme := if tls { "https" } else { "http" }
+    if r.scheme != "" { scheme = r.scheme.clone() }
+    out   := (scheme.clone() + "://").bytes()
+    given := port_of(data, h.host.clone(), h.host_end.clone())
+    if r.host.len() > 0 { http1::append_all(&mut out, &r.host) } else {
+        bytes::append(&mut out, data, h.host.clone(), h.host_end - given.len())
+    }
+    if r.port > 0 {
+        usual := (scheme == "http" && r.port == 80) || (scheme == "https" && r.port == 443)
+        if !usual {
+            port := (":" + r.port.to_str()).bytes()
+            http1::append_all(&mut out, &port)
+        }
+    } else if r.scheme == "" { http1::append_all(&mut out, &given) }
+    to := target(r.kind.clone(), &r.path, matched, data, h.target.clone(), path_end,
+            h.target_end.clone())
+    http1::append_all(&mut out, &to)
+    return out
+}

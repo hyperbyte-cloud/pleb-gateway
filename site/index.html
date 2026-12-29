@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pleb-gateway: an HTTP gateway written in Pleb</title>
+<meta name="description" content="An HTTP gateway written entirely in Pleb, with routing, health checks, retries, metrics and its own TLS 1.3 server.">
+<meta name="theme-color" content="#08090a">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2308090a'/%3E%3Cpath d='M6 16h8m0 0 9-7m-9 7 9 7' stroke='%23f7f8f8' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav"><div class="wrap">
+  <a class="brand" href="index.html">pleb-gateway</a>
+  <nav aria-label="Main"><a href="docs.html">Docs</a><a href="#speed">Speed</a><a href="https://github.com/hyperbyte-cloud/pleb-gateway">GitHub</a></nav>
+</div></header>
+
+<main id="main">
+<div class="wrap hero">
+  <div>
+    <h1>An HTTP gateway, written in Pleb</h1>
+    <p class="lead">pleb-gateway routes HTTP, HTTPS and WebSockets to your backends. It is one program with one settings file, and everything in it, down to TLS 1.3, is written for <a class="link" href="https://pleblang.github.io/pleb/">Pleb</a>.</p>
+    <div class="actions">
+      <a class="button main" href="docs.html#install">Install</a>
+      <a class="button" href="docs.html">Read the docs</a>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="bar"><span>gateway.toml</span></div>
+<pre><code class="toml">[[listeners]]
+name = "web"
+address = "[::]:8080"
+
+[services.api]
+endpoints = [
+  { address = "10.0.0.1:9000", weight = 3 },
+  { address = "10.0.0.2:9000" },
+]
+health = { path = "/healthz" }
+
+[[routes]]
+name = "api"
+hosts = ["api.example.com"]
+
+[[routes.rules]]
+matches = [{ path = "/v1" }]
+backends = [{ service = "api" }]
+retry = { attempts = 2 }</code></pre>
+  </div>
+</div>
+
+<div class="wrap" style="padding-bottom: 76px">
+  <p class="notice"><strong>Not for real traffic yet.</strong> The cryptography is new, partly in machine code, and nobody independent has reviewed it. Please don't use it with real keys or on the internet.</p>
+</div>
+
+<section><div class="wrap">
+  <div class="head"><h2>What it does</h2></div>
+  <div class="cells">
+    <div><h3>Routing</h3><p>By host, path, method, header and query. Rules can share traffic out by weight, rewrite requests, change headers and redirect.</p></div>
+    <div><h3>Reloading without dropped requests</h3><p>Send <code>SIGHUP</code> and it reads its settings and certificates again. If anything is wrong with them, the old ones stay in use.</p></div>
+    <div><h3>Health checks and retries</h3><p>Endpoints that fail stop getting requests until they recover. Failed requests can go to another endpoint, if repeating them is safe.</p></div>
+    <div><h3>TLS 1.3</h3><p>With AES-128-GCM or ChaCha20-Poly1305, X25519 or P-256, and ECDSA certificates picked by host name.</p></div>
+    <div><h3>WebSockets</h3><p>Passed through in both directions, with a limit on how long they may stay silent.</p></div>
+    <div><h3>Metrics and logs</h3><p>Prometheus metrics, readiness for load balancers, and one line of JSON for each request.</p></div>
+  </div>
+</div></section>
+
+<section id="cost"><div class="wrap">
+  <div class="head"><h2>What 10,000 requests a second cost</h2><p>What each gateway needs for the steady traffic of an ordinary REST service: 100 clients, four out of five requests fetching 1 KB of JSON, and the rest sending some.</p></div>
+<!-- cost -->
+<div class="charts two"><div class="chart"><h3>Processors, HTTPS</h3><p>vCPUs busy, less is better</p><div class="bars" role="img" aria-label="Processors, HTTPS, vCPUs busy, less is better: pleb-gateway 0.78 vCPUs, nginx 0.92 vCPUs, Traefik 2.33 vCPUs"><div class="row ours" title="pleb-gateway: 0.78 vCPUs"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:33.5%"></span><span class="value">0.78</span></span></div><div class="row" title="nginx: 0.92 vCPUs"><span class="who">nginx</span><span class="track"><span class="fill" style="width:39.5%"></span><span class="value">0.92</span></span></div><div class="row" title="Traefik: 2.33 vCPUs"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">2.33</span></span></div></div></div>
+<div class="chart"><h3>Memory, HTTPS</h3><p>less is better</p><div class="bars" role="img" aria-label="Memory, HTTPS, less is better: pleb-gateway 8 MB, nginx 35 MB, Traefik 156 MB"><div class="row ours" title="pleb-gateway: 8 MB"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:5.1%"></span><span class="value">8 MB</span></span></div><div class="row" title="nginx: 35 MB"><span class="who">nginx</span><span class="track"><span class="fill" style="width:22.4%"></span><span class="value">35 MB</span></span></div><div class="row" title="Traefik: 156 MB"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">156 MB</span></span></div></div></div>
+<div class="chart"><h3>Processors, plain HTTP</h3><p>vCPUs busy, less is better</p><div class="bars" role="img" aria-label="Processors, plain HTTP, vCPUs busy, less is better: pleb-gateway 0.71 vCPUs, nginx 0.72 vCPUs, Traefik 2.25 vCPUs"><div class="row ours" title="pleb-gateway: 0.71 vCPUs"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:31.4%"></span><span class="value">0.71</span></span></div><div class="row" title="nginx: 0.72 vCPUs"><span class="who">nginx</span><span class="track"><span class="fill" style="width:31.8%"></span><span class="value">0.72</span></span></div><div class="row" title="Traefik: 2.25 vCPUs"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">2.25</span></span></div></div></div>
+<div class="chart"><h3>Memory, plain HTTP</h3><p>less is better</p><div class="bars" role="img" aria-label="Memory, plain HTTP, less is better: pleb-gateway 7 MB, nginx 32 MB, Traefik 145 MB"><div class="row ours" title="pleb-gateway: 7 MB"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:4.8%"></span><span class="value">7 MB</span></span></div><div class="row" title="nginx: 32 MB"><span class="who">nginx</span><span class="track"><span class="fill" style="width:22.1%"></span><span class="value">32 MB</span></span></div><div class="row" title="Traefik: 145 MB"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">145 MB</span></span></div></div></div></div>
+<!-- /cost -->
+  <p class="small">One vCPU is one hardware thread kept busy all the time. Memory that processes share is counted once.</p>
+</div></section>
+
+<section id="speed"><div class="wrap">
+  <div class="head"><h2>Next to nginx and Traefik</h2><p>The most requests per second that each can do, so longer is better. Every server was tuned and had the same 12 hardware threads.</p></div>
+<!-- charts -->
+<div class="charts"><div class="chart"><h3>HTTPS, 11-byte answers</h3><p>128 connections</p><div class="bars" role="img" aria-label="HTTPS, 11-byte answers, 128 connections: pleb-gateway 368,211 requests a second, nginx 322,177 requests a second, Traefik 123,630 requests a second"><div class="row ours" title="pleb-gateway: 368,211 requests a second, 32,536 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">368,211</span></span></div><div class="row" title="nginx: 322,177 requests a second, 27,631 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:87.5%"></span><span class="value">322,177</span></span></div><div class="row" title="Traefik: 123,630 requests a second, 10,417 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:33.6%"></span><span class="value">123,630</span></span></div></div></div>
+<div class="chart"><h3>HTTPS, 100 KB answers</h3><p>32 connections</p><div class="bars" role="img" aria-label="HTTPS, 100 KB answers, 32 connections: pleb-gateway 71,333 requests a second, nginx 56,235 requests a second, Traefik 48,052 requests a second"><div class="row ours" title="pleb-gateway: 71,333 requests a second, 7,031 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">71,333</span></span></div><div class="row" title="nginx: 56,235 requests a second, 5,145 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:78.8%"></span><span class="value">56,235</span></span></div><div class="row" title="Traefik: 48,052 requests a second, 4,083 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:67.4%"></span><span class="value">48,052</span></span></div></div></div>
+<div class="chart"><h3>HTTPS, a new connection each time</h3><p>32 connections</p><div class="bars" role="img" aria-label="HTTPS, a new connection each time, 32 connections: pleb-gateway 13,141 requests a second, nginx 11,535 requests a second, Traefik 13,307 requests a second"><div class="row ours" title="pleb-gateway: 13,141 requests a second, 2,876 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:98.8%"></span><span class="value">13,141</span></span></div><div class="row" title="nginx: 11,535 requests a second, 1,983 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:86.7%"></span><span class="value">11,535</span></span></div><div class="row" title="Traefik: 13,307 requests a second, 1,943 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">13,307</span></span></div></div></div>
+<div class="chart"><h3>HTTP, 11-byte answers</h3><p>128 connections</p><div class="bars" role="img" aria-label="HTTP, 11-byte answers, 128 connections: pleb-gateway 416,078 requests a second, nginx 415,276 requests a second, Traefik 122,352 requests a second"><div class="row ours" title="pleb-gateway: 416,078 requests a second, 37,202 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">416,078</span></span></div><div class="row" title="nginx: 415,276 requests a second, 37,114 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:99.8%"></span><span class="value">415,276</span></span></div><div class="row" title="Traefik: 122,352 requests a second, 10,597 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:29.4%"></span><span class="value">122,352</span></span></div></div></div>
+<div class="chart"><h3>HTTP, 11-byte answers</h3><p>1,000 connections</p><div class="bars" role="img" aria-label="HTTP, 11-byte answers, 1,000 connections: pleb-gateway 436,343 requests a second, nginx 451,796 requests a second, Traefik 124,786 requests a second"><div class="row ours" title="pleb-gateway: 436,343 requests a second, 36,677 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:96.6%"></span><span class="value">436,343</span></span></div><div class="row" title="nginx: 451,796 requests a second, 38,084 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">451,796</span></span></div><div class="row" title="Traefik: 124,786 requests a second, 10,517 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:27.6%"></span><span class="value">124,786</span></span></div></div></div>
+<div class="chart"><h3>HTTP, a new connection each time</h3><p>32 connections</p><div class="bars" role="img" aria-label="HTTP, a new connection each time, 32 connections: pleb-gateway 54,566 requests a second, nginx 54,320 requests a second, Traefik 44,832 requests a second"><div class="row ours" title="pleb-gateway: 54,566 requests a second, 13,496 for each second of processor time"><span class="who">pleb-gateway</span><span class="track"><span class="fill" style="width:100.0%"></span><span class="value">54,566</span></span></div><div class="row" title="nginx: 54,320 requests a second, 14,061 for each second of processor time"><span class="who">nginx</span><span class="track"><span class="fill" style="width:99.5%"></span><span class="value">54,320</span></span></div><div class="row" title="Traefik: 44,832 requests a second, 5,219 for each second of processor time"><span class="who">Traefik</span><span class="track"><span class="fill" style="width:82.2%"></span><span class="value">44,832</span></span></div></div></div></div>
+<!-- /charts -->
+  <p class="small">Medians of five rounds on an AMD EPYC 7413 on 28 December 2026, over the loopback interface with one backend. Your network and processor will give other numbers. <a class="link" href="docs.html#speed">All 18 tests</a>, including those that nginx wins.</p>
+</div></section>
+
+<section><div class="wrap">
+  <div class="head"><h2>Why it exists</h2><p>Pleb is a young language, and a gateway asks a lot of one: thousands of connections at once, cryptography, bytes from strangers, and speed. This one is here to show what Pleb can do, and it has already made Pleb better.</p></div>
+  <div class="cells">
+    <div><span class="figure">40 of 40</span><p>mandatory rules of the HTTP and TLS standards passed in our tests. nginx passes 37 with the setup of our benchmark.</p></div>
+    <div><span class="figure">0</span><p>third-party dependencies. It is one file, with nothing else to install.</p></div>
+    <div><span class="figure">4</span><p>of our changes are part of Pleb already, among them faster memory for threads and faster encryption.</p></div>
+  </div>
+</div></section>
+</main>
+
+<footer><div class="wrap"><span>pleb-gateway, MIT licence</span><a href="docs.html">Docs</a><a href="https://github.com/hyperbyte-cloud/pleb-gateway">GitHub</a><a href="https://pleblang.github.io/pleb/">Pleb</a></div></footer>
+<script src="site.js"></script>
+</body>
+</html>

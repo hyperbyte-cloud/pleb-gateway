@@ -1,0 +1,212 @@
+# pleb-gateway
+
+An HTTP gateway written entirely in [Pleb](https://pleblang.github.io/pleb/), with its own TLS 1.3 server. It routes HTTP/1.x, HTTPS and WebSockets to backends, with health checks, retries, header changes, metrics and an access log, all set in one file. It has no third-party dependencies. See [Speed](#speed) for how it compares with nginx and Traefik.
+
+[Website](https://pleb-gateway.hyperbyte.cloud) · [Documentation](https://pleb-gateway.hyperbyte.cloud/docs.html)
+
+**Don't use it with real keys or on the internet yet.** The cryptography, partly in machine code, is new and nobody has audited it. It is written so that timing should not depend on secrets, but that has not been measured or proven.
+
+## Run it
+
+It runs on Linux on x86-64 and ARM64, and needs nothing else installed.
+
+HTTPS is fast on x86-64 processors with AES, SHA, BMI2 and ADX instructions, as AMD has had since Zen and Intel servers since Ice Lake. On other x86-64 processors and on ARM64 it works, but encryption is much slower, as there is no code made for them yet. Plain HTTP doesn't depend on this.
+
+```sh
+file=pleb-gateway-linux-$(uname -m).tar.gz       # x86_64 or aarch64
+from=https://github.com/hyperbyte-cloud/pleb-gateway/releases/latest/download
+curl -fsSLO $from/$file
+curl -fsSL $from/SHA256SUMS | grep $file | sha256sum -c -
+tar xzf $file
+cd pleb-gateway
+./pleb-gateway check --config example.toml    # says what is wrong with a file, if anything
+./pleb-gateway --config example.toml
+```
+
+[example.toml](example.toml) takes HTTP on port 8080 and sends it to servers on ports 9001 and 9002.
+
+| To do this | Do that |
+|---|---|
+| Read the configuration and the certificates again | `kill -HUP` |
+| Stop | SIGTERM or SIGINT. Idle connections and WebSockets end within a second, and requests in progress have nine seconds |
+
+**A reload drops no requests.** Each request keeps the settings that it started with, and connections to backends stay open. If anything is wrong with the file, or a new address can't be opened, the old settings stay in use and standard error says why. Nothing is reloaded unless you ask: a renewed certificate needs a `kill -HUP` too.
+
+## Configuration
+
+TOML in a file that ends in `.toml`, or JSON of the same shape in one that ends in `.json`. Settings that don't exist are errors. TOML floats, dates and strings over several lines are not supported.
+
+```toml
+[[listeners]]
+name = "web"
+address = "[::]:80"               # "::" takes IPv4 connections too
+
+[[listeners]]
+name = "secure"
+address = "[::]:443"
+protocol = "https"                # the default is http
+
+[[certificates]]                  # the first is for clients that name no known host
+hosts = ["example.com", "*.example.com"]
+cert = "/etc/pleb-gateway/example.pem"
+key = "/etc/pleb-gateway/example.key"
+
+[services.api]
+endpoints = [{ address = "10.0.0.1:9000" }, { address = "10.0.0.2:9000", weight = 2 }]
+health = { path = "/healthz" }
+
+[[routes]]
+name = "api"
+hosts = ["api.example.com"]
+listeners = ["secure"]
+
+[[routes.rules]]
+matches = [{ path = "/v1" }]
+backends = [{ service = "api" }]
+rewrite = { prefix = "/" }
+retry = { attempts = 2 }
+
+[[routes]]
+name = "to-https"
+listeners = ["web"]
+
+[[routes.rules]]
+redirect = { scheme = "https", status = 301 }
+```
+
+### Services
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `endpoints` | `address` and `weight`. Weight 0 gets no requests | weight 1 |
+| `health.path` | Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough | |
+| `health.interval_ms`, `health.timeout_ms` | How often to check, and how long to wait | 5000, 2000 |
+
+Without `health` there are no checks. With it, three failures in a row take an endpoint out and two passes bring it back. If all are out, requests get a 503. Also without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.
+
+### Routes
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `name` | For metrics and the log. Every route needs its own | |
+| `hosts` | `a.example.com`, `*.example.com`, which also covers `b.a.example.com`, or `*` | `*` |
+| `listeners` | Names of the listeners that it is for | all |
+| `rules` | See below | |
+
+A rule can have:
+
+| Setting | Meaning |
+|---|---|
+| `matches` | A list of which one has to fit: `path` (a prefix of whole segments) or `path_exact`, `method`, `headers` and `query`, with exact values. Without it, everything fits |
+| `backends` | A list of `service` and `weight` |
+| `request_headers`, `response_headers` | `set`, `add` and `remove`. Not for headers that the gateway writes itself, such as `Host` and `X-Forwarded-For`, and not for answers of its own |
+| `rewrite` | `host`, and `path` for the whole path or `prefix` for the part that matched |
+| `redirect` | `scheme`, `host`, `port`, `path` or `prefix`, and `status` (302). In place of `backends` |
+| `retry` | `attempts` (1), and `on`, a list of statuses (502, 503 and 504). Only for GET, HEAD and OPTIONS without a body, and only before the client has got anything |
+| `timeouts` | `request_ms` for everything and `backend_ms` for each attempt. Off by default |
+
+The best fit wins: first an exact host, then the longest wildcard, then `*`. Then an exact path, the longest prefix, a method, more headers, more query parameters, and the first in the file.
+
+### Everything else
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `admin.address` | Where to serve `/metrics` for Prometheus, `/healthz` and `/readyz`. **It asks for no password, so keep it private** | off |
+| `log.access` | `json` for a line on standard output for each request, or `off`. Queries are left out. If nobody reads the lines in time they are dropped and counted, and requests don't wait | `json` |
+| `limits.connections` | Connections open at once, up to 30,000. More wait to be accepted | 10000 |
+| `timeouts.head_ms` | Time to send a whole request head, TLS handshake included | 10000 |
+| `timeouts.idle_ms` | Time an open connection may wait for its next request | 15000 |
+| `timeouts.connect_ms` | Time a backend may take to accept a connection. Then the next is tried | 5000 |
+| `timeouts.progress_ms` | Time a body or a backend may make no progress | 60000 |
+| `timeouts.tunnel_idle_ms` | Time nothing may come over a WebSocket | 3600000 |
+
+`limits.connections` and `admin.address` only change with a restart.
+
+## Limits
+
+- Certificates must be ECDSA P-256. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
+- No HTTP/2, TLS to backends, DNS names for backends, authentication or rate limits.
+- `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
+- Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
+- Every connection has a task of its own, which stays on one thread. Each thread has its own listeners and its own connections to the backends.
+- Metrics may be up to a fifth of a second behind, and longer for a connection that is busy with one long request.
+
+## Speed
+
+The most requests per second, next to nginx 1.27.5 and Traefik 3.8.3, all tuned and with the same 12 hardware threads. The last three columns are requests per second of CPU time.
+
+| Test | pleb-gateway | nginx | Traefik | pleb-gateway, per CPU s | nginx, per CPU s | Traefik, per CPU s |
+|---|---|---|---|---|---|---|
+| HTTP, 11 bytes, 1 connection | 14,524 | 13,432 | 5,197 | 27,072 | 26,293 | 4,314 |
+| HTTP, 11 bytes, 32 connections | 275,280 | 272,168 | 112,100 | 32,220 | 32,797 | 9,770 |
+| HTTP, 11 bytes, 128 connections | 416,078 | 415,276 | 122,352 | 37,202 | 37,114 | 10,597 |
+| HTTP, 11 bytes, 1,000 connections | 436,343 | 451,796 | 124,786 | 36,677 | 38,084 | 10,517 |
+| HTTP, 1 KB, 128 connections | 405,857 | 407,316 | 127,225 | 36,122 | 36,708 | 10,792 |
+| HTTP, 100 KB, 32 connections | 98,877 | 92,954 | 62,812 | 10,672 | 10,450 | 5,298 |
+| HTTP, 1 KB sent, 128 connections | 389,846 | 374,122 | 114,177 | 33,999 | 32,980 | 9,640 |
+| HTTP, 100 KB sent, 32 connections | 92,064 | 92,384 | 55,446 | 10,453 | 9,450 | 4,772 |
+| HTTP, 11 bytes, a new connection each, 32 connections | 54,566 | 54,320 | 44,832 | 13,496 | 14,061 | 5,219 |
+| HTTPS, 11 bytes, 1 connection | 12,534 | 11,087 | 5,233 | 23,693 | 19,497 | 4,626 |
+| HTTPS, 11 bytes, 32 connections | 261,971 | 229,300 | 118,060 | 29,429 | 24,775 | 10,048 |
+| HTTPS, 11 bytes, 128 connections | 368,211 | 322,177 | 123,630 | 32,536 | 27,631 | 10,417 |
+| HTTPS, 11 bytes, 1,000 connections | 390,431 | 335,424 | 117,244 | 32,829 | 28,340 | 9,903 |
+| HTTPS, 1 KB, 128 connections | 363,903 | 314,303 | 121,001 | 31,803 | 27,059 | 10,256 |
+| HTTPS, 100 KB, 32 connections | 71,333 | 56,235 | 48,052 | 7,031 | 5,145 | 4,083 |
+| HTTPS, 1 KB sent, 128 connections | 342,945 | 318,025 | 107,554 | 30,168 | 27,235 | 9,116 |
+| HTTPS, 100 KB sent, 32 connections | 62,654 | 64,558 | 41,798 | 6,453 | 6,321 | 3,620 |
+| HTTPS, 11 bytes, a new connection each, 32 connections | 13,141 | 11,535 | 13,307 | 2,876 | 1,983 | 1,943 |
+
+- **HTTPS** is 8 to 27% ahead of nginx, except for 100 KB uploads, where it is 3% behind.
+- **Plain HTTP** is close to nginx. nginx is 3% ahead with 1,000 connections, and needs 4% less processor time for new connections.
+- **Traefik** is ahead in one test, new HTTPS connections, by 1% and with more processor time. In the others pleb-gateway does 1.2 to 3.5 times as many requests.
+
+`bench/run.sh` counts a test as won with at least 98% of the other's requests, both per second and per second of CPU time. That makes 15 of 18 against nginx and 18 of 18 against Traefik. In earlier runs against nginx alone it was 14 of 18 with 1,000 host names, and 12 of 18 with access logs on.
+
+What a steady 10,000 requests per second cost, as an ordinary REST service gets them: 100 clients with open connections, four out of five requests fetching 1 KB of JSON, and the fifth sending 512 bytes:
+
+| | pleb-gateway | nginx | Traefik |
+|---|---|---|---|
+| vCPUs, HTTP | 0.71 | 0.72 | 2.25 |
+| vCPUs, HTTPS | 0.78 | 0.92 | 2.33 |
+| Memory, HTTP | 7 MB | 32 MB | 145 MB |
+| Memory, HTTPS | 8 MB | 35 MB | 156 MB |
+
+At full speed pleb-gateway took 5 to 33 MB of memory, nginx 30 to 55 MB and Traefik 123 to 438 MB. Memory that processes share is counted once.
+
+Measured on 28 December 2026 on an AMD EPYC 7413, in containers on the loopback interface, with one backend. Each number is the median of five rounds. Access logs were off for all, and metrics on for pleb-gateway only. [bench/history](bench/history) has every round. A real network, other processors, and features that the others have and this has not would all give other numbers.
+
+## Tests
+
+- **Unit tests** use published vectors from RFCs 8439 and 8448.
+- **End-to-end tests**, 96 of them, connect with OpenSSL, curl and Python, reload a hundred times under load, and throw thousands of damaged requests, handshakes and settings at it.
+- **A soak test** runs it under load with failing backends.
+- `route.pleb` and `health.pleb` have laws that Pleb's compiler proves, such as that an endpoint with weight 0 is never chosen.
+
+### Compliance
+
+| | MUST | SHOULD |
+|---|---|---|
+| pleb-gateway | 40 of 40 | 6 of 7 |
+| nginx 1.27.5 | 37 of 40 | 4 of 7 |
+
+pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names, in both directions, and takes a 103 for the final answer.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `main.pleb`, `proxy.pleb` | Start, reload and stop; one connection from start to end |
+| `toml.pleb`, `config.pleb` | Reading the configuration |
+| `route.pleb`, `change.pleb` | Which rule a request falls under; rewrites and redirects |
+| `upstream.pleb`, `health.pleb` | Connections to endpoints; which of them to use |
+| `metrics.pleb`, `log.pleb`, `admin.pleb` | Counting, the access log, and the admin address |
+| `http1.pleb` | HTTP/1 messages |
+| `tls13.pleb`, `tlsmsg.pleb` | The TLS 1.3 server, which takes and returns bytes and never touches a socket |
+| `aead.pleb`, `keys.pleb` | ChaCha20-Poly1305; certificates and keys. The rest of the cryptography is in `std/crypto` |
+| [bench](bench), [compliance](compliance) | The comparison with nginx and Traefik, and the RFC tests |
+| `ascii.pleb` | A text search that doesn't crash on non-ASCII text, and a faster way to lower case |
+| [site](site) | The website. `python3 site/build.py` makes its docs from `docs.md` |
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).

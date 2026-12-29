@@ -1,0 +1,75 @@
+# Builds, tests and publishes a release when a tag such as v0.1.0 is pushed. Run by hand, it does all but publish.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the compiler
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.COMPILER_REPOSITORY }}
+          ref: ${{ secrets.COMPILER_REF }}
+          ssh-key: ${{ secrets.COMPILER_KEY }}
+          path: .compiler
+          persist-credentials: false
+      - name: Unit tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
+          chmod +x .compiler/pleb
+          /usr/bin/python3 testdata.py
+          PLEB="$PWD/.compiler/pleb" ./test.sh ./*_test.pleb
+      - name: Build for x86-64 and ARM64
+        run: |
+          mkdir -p built/x86_64 built/aarch64
+          for program in main tls_echo; do
+            .compiler/pleb build $program.pleb -O2 --no-cache -o built/x86_64/$program
+            .compiler/pleb linux-aarch64 $program.pleb built/aarch64/$program -O2
+          done
+      - uses: actions/upload-artifact@v4
+        with: {name: built, path: built}
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    name: test (${{ matrix.arch }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: built, path: built}
+      - name: End-to-end tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
+          /usr/bin/python3 testdata.py
+          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 e2e.py
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: built, path: built}
+      - run: ./release.sh built/x86_64/main built/aarch64/main
+      - uses: actions/upload-artifact@v4
+        with: {name: release, path: dist}
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "pleb-gateway $GITHUB_REF_NAME" --generate-notes --verify-tag

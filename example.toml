@@ -1,0 +1,47 @@
+# An example. https://pleb-gateway.hyperbyte.cloud/docs.html has everything there is to set.
+
+[[listeners]]
+name = "web"
+address = "0.0.0.0:8080"
+
+# For HTTPS, take the # off and name your certificate. It has to be ECDSA P-256.
+#
+# [[listeners]]
+# name = "secure"
+# address = "0.0.0.0:8443"
+# protocol = "https"
+#
+# [[certificates]]
+# hosts = ["example.com"]
+# cert = "example.pem"
+# key = "example.key"
+
+[services.app]
+endpoints = [{ address = "127.0.0.1:9001" }]
+
+[services.api]
+endpoints = [
+  { address = "127.0.0.1:9001", weight = 3 },
+  { address = "127.0.0.1:9002" },
+]
+
+[[routes]]
+name = "app"
+hosts = ["localhost"]
+
+[[routes.rules]]
+backends = [{ service = "app" }]
+
+# Requests for /api go to the other service.
+[[routes.rules]]
+matches = [{ path = "/api" }]
+backends = [{ service = "api" }]
+
+[limits]
+connections = 10000
+
+[timeouts]
+head_ms = 10000
+idle_ms = 15000
+connect_ms = 5000
+progress_ms = 60000

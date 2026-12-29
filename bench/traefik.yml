@@ -1,0 +1,12 @@
+# Traefik as a plain, well tuned reverse proxy: kept connections to the backend, no access log, no metrics.
+entryPoints:
+  web:
+    address: "127.0.0.1:28080"
+  websecure:
+    address: "127.0.0.1:28443"
+providers:
+  file: {filename: /w/traefik-routes.yml, watch: false}
+serversTransport:
+  maxIdleConnsPerHost: 1024
+log: {level: ERROR}
+global: {checkNewVersion: false, sendAnonymousUsage: false}

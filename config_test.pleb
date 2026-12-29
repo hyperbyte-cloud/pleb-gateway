@@ -1,0 +1,173 @@
+import std/str
+import std/testing
+
+# Tests for config.pleb. Run testdata.py first.
+import config
+import route
+
+func good() str {
+    return str::join(str::newline(), ["listeners = [",
+            "{ name = 'web', address = '127.0.0.1:8080' },",
+            "{ name = 'secure', address = '127.0.0.1:8443', protocol = 'https' },", "]",
+            "certificates = [{ hosts = ['a.test'], cert = 'testdata/a.pem', key = 'testdata/a.key.pem' }]",
+            "[services.one]",
+            "endpoints = [{ address = '127.0.0.1:9001', weight = 3 }, { address = '10.0.0.2:80' }]",
+            "[services.two]", "endpoints = [{ address = '127.0.0.1:9002' }]", "[[routes]]",
+            "name = 'api'",
+            "hosts = ['A.test', '*.b.test']", "listeners = ['secure']", "[[routes.rules]]",
+            "matches = [{ path = '/api/', method = 'GET', headers = { X-One = 'Yes' }, query = { v = '1' } }, { path_exact = '/x/' }]",
+            "backends = [{ service = 'two', weight = 9 }, { service = 'one' }]", "[[routes]]",
+            "name = 'rest'", "[[routes.rules]]", "backends = [{ service = 'one' }]", "[limits]",
+            "connections = 4",
+            "[timeouts]", "progress_ms = 700", ""])
+}
+
+func test_reads_everything() err {
+    t := testing::new("config")
+    c, e := config::parse(good(), true)
+    testing::assert_true(&mut t, "no error: " + e.to_str(), e == noerr)
+    if c.rules.len() != 2 || c.services.len() != 2 || c.listeners.len() != 2 {
+        testing::assert_true(&mut t, "everything is there", false)
+        return testing::finish(&t)
+    }
+    testing::assert_true(&mut t, "listeners", !c.listeners[0].tls && c.listeners[1].tls)
+    testing::assert_eq_int(&mut t, "port", c.listeners[1].port.clone(), 8443)
+    testing::assert_eq_int(&mut t, "connections", c.connections.clone(), 4)
+    testing::assert_eq_int(&mut t, "usual connect timeout", c.waits.connect.clone(), 5000)
+    testing::assert_eq_int(&mut t, "usual head timeout", c.waits.head.clone(), 10000)
+    testing::assert_eq_int(&mut t, "usual idle timeout", c.waits.idle.clone(), 15000)
+    testing::assert_eq_int(&mut t, "progress timeout", c.waits.progress.clone(), 700)
+    testing::assert_eq_int(&mut t, "certificates", c.certs.len(), 1)
+    testing::assert_eq_int(&mut t, "weight", c.services[0].endpoints[0].weight.clone(), 3)
+    testing::assert_eq_int(&mut t, "usual weight", c.services[0].endpoints[1].weight.clone(), 1)
+    testing::assert_eq_str(&mut t, "address", c.services[0].endpoints[1].host.clone(), "10.0.0.2")
+    testing::assert_eq_int(&mut t, "a target", c.rules[0].targets[0].service.clone(), 1)
+    testing::assert_eq_int(&mut t, "its weight", c.rules[0].weights[0].clone(), 9)
+    testing::assert_true(&mut t, "hosts", c.table.names.get("a.test").is_some &&
+            c.table.wild.get(".b.test").is_some)
+    m := c.table.groups[0][1].fits.clone()
+    testing::assert_true(&mut t, "path", m.path == "/api".bytes() && !m.exact && m.method ==
+            "GET".bytes())
+    testing::assert_true(&mut t, "header", m.headers == [("x-one".bytes(), "Yes".bytes())])
+    first := c.table.groups[0][0].fits.clone()
+    testing::assert_true(&mut t, "exact path first", first.exact && first.path == "/x/".bytes())
+    testing::assert_true(&mut t, "only on one listener", c.table.groups[0][0].listeners == [false,
+            true])
+    testing::assert_eq_str(&mut t, "route", c.route_names[1].clone(), "rest")
+    return testing::finish(&t)
+}
+
+func test_ipv6() err {
+    t := testing::new("config ipv6")
+    for item in [("[::1]:80", "::1", 80), ("[2001:db8::1]:443", "2001:db8::1", 443), ("10.0.0.1:1",
+            "10.0.0.1", 1)] {
+        host, port, e := config::address(item.0.clone(), "x")
+        testing::assert_true(&mut t, item.0.clone(), e == noerr && host == item.1 && port == item.2)
+        testing::assert_eq_str(&mut t, "and back", config::written(host, port), item.0.clone())
+    }
+    return testing::finish(&t)
+}
+
+func test_names_the_mistake() err {
+    t := testing::new("config errors")
+    for item in [("'127.0.0.1:9001'", "'localhost:9001'",
+            "services.one.endpoints[0].address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("'127.0.0.1:9001'", "'127.0.0.1'",
+            "services.one.endpoints[0].address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("'127.0.0.1:9001'", "'127.0.0.1:0'",
+            "services.one.endpoints[0].address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("10.0.0.2:80", "127.0.0.1:9001",
+            "services.one.endpoints[1].address: \"127.0.0.1:9001\" is taken already"),
+            ("127.0.0.1:9001", "::1:80",
+            "services.one.endpoints[0].address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("127.0.0.1:9001", "[::1::]:80",
+            "services.one.endpoints[0].address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("weight = 3", "weight = -1",
+            "services.one.endpoints[0].weight: want a whole number from 0 to 1000000"),
+            ("weight = 3", "wieght = 3", "services.one.endpoints[0].wieght: unknown setting"),
+            ("'/api/'", "'api'", "routes[0].rules[0].matches[0].path: must start with /"),
+            ("'/api/'", "'/a?b'",
+            "routes[0].rules[0].matches[0].path: must not have spaces or a ?"),
+            ("path = '/api/'", "path = '/a', path_exact = '/b'",
+            "routes[0].rules[0].matches[0].path: set this or path_exact, not both"),
+            ("'GET'", "'G T'", "routes[0].rules[0].matches[0].method: not a method"),
+            ("X-One", "\"X One\"",
+            "routes[0].rules[0].matches[0].headers.X One: not a header name"),
+            ("'Yes'", "1", "routes[0].rules[0].matches[0].headers.X-One: want a string"),
+            ("'*.b.test'", "'a.*.test'",
+            "routes[0].hosts[1]: want a host such as a.example.com, *.example.com or *"),
+            ("'*.b.test'", "''",
+            "routes[0].hosts[1]: want a host such as a.example.com, *.example.com or *"),
+            ("'*.b.test'", "'b.test:80'",
+            "routes[0].hosts[1]: want a host such as a.example.com, *.example.com or *"),
+            ("['secure']", "['nope']", "routes[0].listeners: there is no listener \"nope\""),
+            ("'two', weight", "'none', weight",
+            "routes[0].rules[0].backends[0].service: there is no service \"none\""),
+            ("'rest'", "'api'", "routes[1].name: \"api\" is taken already"),
+            ("name = 'secure'", "name = 'web'", "listeners[1].name: \"web\" is taken already"),
+            ("127.0.0.1:8443", "127.0.0.1:8080",
+            "listeners[1].address: \"127.0.0.1:8080\" is taken already"),
+            ("'https'", "'tls'", "listeners[1].protocol: want http or https"),
+            ("progress_ms = 700", "tunnel_idle_ms = 0",
+            "timeouts.tunnel_idle_ms: want a whole number from 1 to 86400000"),
+            ("connections = 4", "connections = 0",
+            "limits.connections: want a whole number from 1 to 30000"),
+            ("name = 'web'", "name = 8080", "listeners[0].name: want a string"),
+            ("testdata/a.pem", "testdata/none.pem",
+            "certificates[0].cert: cannot read testdata/none.pem"),
+            ("testdata/a.key.pem", "testdata/wild.key.pem",
+            "certificates[0]: keys: the private key does not belong to the certificate"),
+            ("[{ hosts = ['a.test'], cert = 'testdata/a.pem', key = 'testdata/a.key.pem' }]", "[]",
+            "certificates: https needs at least one"),
+            ("[limits]", "[log]" + str::newline() + "access = 'text'" + str::newline() + "[limits]",
+            "log.access: want json or off"),
+            ("[limits]", "[admin]" + str::newline() + "address = ':1'" + str::newline() +
+            "[limits]",
+            "admin.address: want an IP address and a port, such as 10.0.0.1:80 or [::1]:80"),
+            ("[limits]", "[limit]", "limit: unknown setting")] {
+        c, e := config::parse(str::replace(good(), item.0.clone(), item.1.clone(), 1), true)
+        testing::assert_true(&mut t, item.2.clone() + " fails", e != noerr && c.rules.len() == 0)
+        testing::assert_eq_str(&mut t, item.0.clone(), e.to_str(), "config: " + item.2.clone())
+    }
+    # A part of a rule, and what is wrong with it.
+    for item in [("request_headers = { set = { x = \"a\\nb\" } }",
+            "request_headers.set.x: control character in the value"),
+            ("request_headers = { set = { x = \"a\\u0000\" } }",
+            "request_headers.set.x: control character in the value"),
+            ("response_headers = { add = { 'a b' = 'c' } }",
+            "response_headers.add.a b: not a header name"),
+            ("request_headers = { set = { Host = 'c' } }",
+            "request_headers.set.Host: the gateway writes this header itself"),
+            ("request_headers = { remove = ['X-Forwarded-For'] }",
+            "request_headers.remove.X-Forwarded-For: the gateway writes this header itself"),
+            ("rewrite = { path = '/a', prefix = '/b' }",
+            "rewrite.path: set this or prefix, not both"),
+            ("rewrite = { path = 'a' }",
+            "rewrite.path: want a path that starts with /, without spaces, ? or #"),
+            ("rewrite = { host = '*.a' }", "rewrite.host: must not have a *"),
+            ("redirect = { scheme = 'https' }",
+            "redirect: a rule has this or backends, not both"),
+            ("redirect = { status = 304 }",
+            "redirect.status: want a whole number that is 301, 302, 303, 307 or 308"),
+            ("retry = { attempts = 11 }", "retry.attempts: want a whole number from 0 to 10"),
+            ("retry = { on = [404] }", "retry.on: want a list of statuses from 500 to 599"),
+            ("timeouts = { backend_ms = 0 }",
+            "timeouts.backend_ms: want a whole number from 1 to 86400000"),
+            ("timeouts = { idle_ms = 1 }", "timeouts.idle_ms: unknown setting"),
+            ("redirect = { port = 0 }", "redirect.port: want a whole number from 1 to 65535")] {
+        c, e := config::parse(str::replace(good(), "[limits]", item.0.clone() + str::newline() +
+                "[limits]", 1), true)
+        testing::assert_true(&mut t, item.1.clone() + " fails", e != noerr && c.rules.len() == 0)
+        testing::assert_eq_str(&mut t, item.0.clone(), e.to_str(), "config: routes[1].rules[0]." +
+                item.1.clone())
+    }
+    half, e := config::parse("{\"limits\": {\"connections\": 1.5}}", false)
+    testing::assert_eq_str(&mut t, "not a whole number", e.to_str(),
+            "config: limits.connections: want a whole number from 1 to 30000")
+    testing::assert_true(&mut t, "and nothing comes of it", e != noerr && half.rules.len() == 0)
+    for item in ["{}", "nonsense", "{\"listeners\": []}"] {
+        c, e := config::parse(item.clone(), false)
+        testing::assert_true(&mut t, item, e != noerr && c.rules.len() == 0)
+    }
+    return testing::finish(&t)
+}
