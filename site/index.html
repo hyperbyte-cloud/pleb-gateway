@@ -20,7 +20,7 @@
 <div class="wrap hero">
   <div>
     <h1>An HTTP gateway, written in Pleb</h1>
-    <p class="lead">pleb-gateway routes HTTP, HTTPS and WebSockets to your backends. It is one program with one settings file, and everything in it, down to TLS 1.3, is written for <a class="link" href="https://pleblang.github.io/pleb/">Pleb</a>.</p>
+    <p class="lead">pleb-gateway routes HTTP, HTTPS and WebSockets to your backends, from one settings file or as a Kubernetes ingress. Everything in it, down to TLS 1.3, is written for <a class="link" href="https://pleblang.github.io/pleb/">Pleb</a>.</p>
     <div class="actions">
       <a class="button main" href="docs.html#install">Install</a>
       <a class="button" href="docs.html">Read the docs</a>
@@ -60,8 +60,8 @@ retry = { attempts = 2 }</code></pre>
     <div><h3>Routing</h3><p>By host, path, method, header and query. Rules can share traffic out by weight, rewrite requests, change headers and redirect.</p></div>
     <div><h3>Reloading without dropped requests</h3><p>Send <code>SIGHUP</code> and it reads its settings and certificates again. If anything is wrong with them, the old ones stay in use.</p></div>
     <div><h3>Health checks and retries</h3><p>Endpoints that fail stop getting requests until they recover. Failed requests can go to another endpoint, if repeating them is safe.</p></div>
-    <div><h3>TLS 1.3</h3><p>With AES-128-GCM or ChaCha20-Poly1305, X25519 or P-256, and ECDSA certificates picked by host name.</p></div>
-    <div><h3>WebSockets</h3><p>Passed through in both directions, with a limit on how long they may stay silent.</p></div>
+    <div><h3>TLS 1.3</h3><p>With AES-128-GCM or ChaCha20-Poly1305, X25519 or P-256, and RSA or ECDSA certificates picked by host name.</p></div>
+    <div><h3>Kubernetes</h3><p>Serves the Ingress objects of a cluster, and goes on if the API is gone. <a class="link" href="docs.html#kubernetes">Install it</a> with one command.</p></div>
     <div><h3>Metrics and logs</h3><p>Prometheus metrics, readiness for load balancers, and one line of JSON for each request.</p></div>
   </div>
 </div></section>

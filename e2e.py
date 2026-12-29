@@ -1,4 +1,4 @@
-"""End-to-end tests with real clients: python3 e2e.py [tls|proxy|gateway] [test ...]. Needs testdata.py run first."""
+"""End-to-end tests with real clients: python3 e2e.py [tls|client|proxy|gateway] [test ...]. Needs testdata.py run first."""
 import concurrent.futures
 import datetime
 import http.client
@@ -26,7 +26,7 @@ DATA = DIR / "testdata"
 PLEB = os.environ.get("PLEB", os.path.expanduser("~/.local/bin/pleb"))
 # A folder with programs that are built already, for testing exactly what will be released.
 BUILT = os.environ.get("BUILT")
-TESTS = {"tls": [], "proxy": [], "gateway": []}
+TESTS = {"tls": [], "client": [], "proxy": [], "gateway": []}
 
 
 class Skip(Exception):
@@ -89,6 +89,133 @@ def read_exactly(s, n):
     return out
 
 
+# ---- The TLS client, against OpenSSL ----
+
+class Server:
+    """An openssl s_server that shows a page."""
+
+    def __init__(self, chain, *options):
+        self.port = free_port()
+        file = DATA / f"chain-{chain}"
+        self.proc = subprocess.Popen(["openssl", "s_server", "-accept", f"127.0.0.1:{self.port}", "-cert", f"{file}.pem", "-cert_chain", f"{file}.pem",
+                                      "-key", f"{file}.key.pem", "-www", *options],
+                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(200):
+            if f":{self.port:04X} 00000000:0000 0A" in pathlib.Path("/proc/net/tcp").read_text():
+                return
+            time.sleep(0.02)
+        raise RuntimeError("openssl s_server doesn't start")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.proc.kill()
+        self.proc.communicate()
+
+
+def tls_get(port, name="api.test", roots="roots.pem"):
+    r = subprocess.run([DIR / "bin" / "tls_get", str(port), name, DATA / roots], capture_output=True, timeout=20)
+    return r.stdout.decode() if r.returncode == 0 else "failed: " + r.stderr.decode()
+
+
+@test("client")
+def trusts_the_right_ones():
+    for chain in ("ec", "rsa", "ec-middle", "rsa-middle", "ec-both", "rsa-both", "rsa-sha384", "rsa-sha512", "mixed", "alone"):
+        with Server(chain) as s:
+            for name in ("api.test", "API.test", "x.some.test", "10.96.0.1", "fd00::1", "fd00:0:0::0:1"):
+                got = tls_get(s.port, name)
+                assert "200 ok" in got and "TLSv1.3" in got, (chain, name, got)
+            for name in ("some.test", "a.b.some.test", "test", "10.96.0.2", "fd00::2", "127.0.0.1"):
+                assert f"not for {name}" in tls_get(s.port, name), (chain, name)
+
+
+@test("client")
+def trusts_nobody_else():
+    for kind in ("ec", "rsa"):
+        for chain, why in {"gap": "no trusted", "expired": "expired", "early": "not valid yet", "usage": "not for servers", "forged": "no trusted",
+                           "deep": "no trusted", "weak": "no trusted", "strange": "not for servers", "false": "no trusted"}.items():
+            with Server(f"{kind}-{chain}") as s:
+                got = tls_get(s.port)
+                assert got.startswith("failed") and why in got, (kind, chain, got)
+    with Server("ec") as s:
+        assert "no trusted" in tls_get(s.port, roots="ca.pem")
+
+
+@test("client")
+def every_cipher_group_and_question():
+    for cipher in ("TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"):
+        for group in ("X25519", "P-256"):
+            for more in ((), ("-verify", "1")):
+                with Server("rsa", "-ciphersuites", cipher, "-groups", group, *more) as s:
+                    got = tls_get(s.port)
+                    assert cipher in got, (cipher, group, more, got)
+    for options, why in ((("-ciphersuites", "TLS_AES_256_GCM_SHA384"), "alert 40"), (("-groups", "P-384"), "alert 40"), (("-tls1_2",), "alert 70")):
+        with Server("ec", *options) as s:
+            got = tls_get(s.port)
+            assert got.startswith("failed") and why in got, (options, got)
+
+
+@test("client")
+def pieces_and_damaged_answers():
+    c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    c.load_cert_chain(DATA / "chain-ec.pem", DATA / "chain-ec.key.pem")
+    for whole in (True, False):
+        with socket.create_server(("127.0.0.1", 0)) as door:
+            run = subprocess.Popen([DIR / "bin" / "tls_get", str(door.getsockname()[1]), "api.test", DATA / "roots.pem"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            raw = door.accept()[0]
+            with c.wrap_socket(raw, server_side=True) as conn:
+                assert conn.recv(100).startswith(b"GET / ")
+                sizes = [1, 2, 16384, 16385, 100000, 3]
+                for n in sizes:
+                    conn.sendall(b"x" * n)
+                    time.sleep(0.02)
+                if whole:
+                    conn.settimeout(0.5)
+                    try:
+                        conn.unwrap()
+                    except OSError:
+                        pass
+        out, why = run.communicate(timeout=10)
+        # Without a goodbye, somebody may have cut the answer short.
+        assert (out.strip() == b"x" * sum(sizes)) if whole else (out == b"" and b"closed the connection" in why), (len(out), why)
+    rnd = random.Random(7)
+    with Server("ec") as s:
+        for _ in range(150):
+            # A server in between that damages one byte.
+            port, at = free_port(), rnd.randrange(1300)
+            door = socket.create_server(("127.0.0.1", port))
+
+            def between():
+                a, _ = door.accept()
+                b = socket.create_connection(("127.0.0.1", s.port))
+                seen = 0
+                with a, b:
+                    while True:
+                        for side in select.select([a, b], [], [], 5)[0] or [None]:
+                            data = bytearray(side.recv(65536)) if side else b""
+                            if not data:
+                                return
+                            if side is b:
+                                if seen <= at < seen + len(data):
+                                    data[at - seen] ^= 1 << rnd.randrange(8)
+                                seen += len(data)
+                            (b if side is a else a).sendall(data)
+
+            t = threading.Thread(target=lambda: suppress(between), daemon=True)
+            t.start()
+            got = tls_get(port)
+            door.close()
+            assert got.startswith("failed: ") and "Pleb" not in got or at >= 1000, (at, got)
+
+
+def suppress(f):
+    try:
+        f()
+    except OSError:
+        pass
+
+
 # ---- TLS, against tls_echo ----
 
 ECHO = None
@@ -133,6 +260,18 @@ def unknown_or_no_sni_gets_the_first_certificate():
         with socket.create_connection(("127.0.0.1", echo_port()), 10) as raw:
             with c.wrap_socket(raw, server_hostname=host) as s:
                 assert s.getpeercert()["subject"][0][0][1] == "localhost"
+
+
+@test("tls")
+def rsa_certificates():
+    assert served_name("rsa.test") == "rsa.test"
+    assert served_name("rsa3072.test") == "rsa3072.test"
+    out = s_client("-servername", "both.test", "-sigalgs", "rsa_pss_rsae_sha256", hold=0.2)
+    assert "RSA-PSS" in out or "rsa_pss" in out.lower(), out
+    out = s_client("-servername", "both.test", "-sigalgs", "ecdsa_secp256r1_sha256", hold=0.2)
+    assert "ECDSA" in out or "ecdsa" in out, out
+    out = s_client("-sigalgs", "rsa_pss_rsae_sha384", hold=0.2)
+    assert "alert number 40" in out, out
 
 
 @test("tls")
@@ -929,7 +1068,7 @@ class Gateway:
     """A gateway with settings of its own. services maps names to backends, and rules is short for one route."""
     running = []
 
-    def __init__(self, services, rules=None, routes=None, start=True, **settings):
+    def __init__(self, services, rules=None, routes=None, start=True, options=(), **settings):
         self.http, self.https = free_port(), free_port()
         self.folder = tempfile.mkdtemp(prefix="pleb-gateway-")
         self.path = pathlib.Path(self.folder) / "gateway.json"
@@ -940,6 +1079,7 @@ class Gateway:
             "routes": routes or [{"name": "all", "rules": rules}]} | settings
         self.write()
         self.proc = self.stdout = None
+        self.options = options
         Gateway.running.append(self)
         if start:
             self.start()
@@ -954,7 +1094,7 @@ class Gateway:
     def start(self):
         self.out = self.stdout or open(pathlib.Path(self.folder) / "out", "wb+")
         self.err = open(pathlib.Path(self.folder) / "err", "wb+")
-        self.proc = subprocess.Popen([DIR / "bin" / "main", "--config", str(self.path)], stdout=self.out, stderr=self.err)
+        self.proc = subprocess.Popen([DIR / "bin" / "main", "--config", str(self.path), *self.options], stdout=self.out, stderr=self.err)
         for listener in self.conf["listeners"]:
             wait_for(int(listener["address"].rsplit(":", 1)[1]))
 
@@ -1950,12 +2090,66 @@ def ipv6_from_end_to_end(scheme):
         soon(lambda: g.ask().status == 503)
 
 
+@test("gateway")
+def watches_its_file():
+    a, b = Backend("a"), Backend("b")
+    g = Gateway({"a": [a], "b": [b]}, [{"backends": [{"service": "a"}]}], options=["--watch"])
+    assert g.ask().body == b"a"
+
+    def change(service):
+        g.conf["routes"][0]["rules"][0]["backends"][0]["service"] = service
+        part = g.path.with_suffix(".part")
+        part.write_text(json.dumps(g.conf))
+        part.rename(g.path)
+    change("b")
+    soon(lambda: g.ask().body == b"b")
+    change("nowhere")
+    soon(lambda: "reload refused" in g.said())
+    assert g.ask().body == b"b"
+    change("a")
+    soon(lambda: g.ask().body == b"a")
+    said = g.said()
+    time.sleep(0.6)
+    assert g.said() == said, "reloads without a change"
+
+
+@test("gateway")
+def drains_when_told_to_stop():
+    a = Backend("a")
+    g = Gateway({"a": [a]}, [{"backends": [{"service": "a"}]}], timeouts={"drain_ms": 1500})
+    for scheme in ("http", "https"):
+        c = g.client(scheme)
+        assert "Connection" not in g.ask(c=c).headers or g.ask(c=c).headers["Connection"] != "close"
+        g.kept = getattr(g, "kept", []) + [c]
+    start = time.time()
+    g.proc.send_signal(signal.SIGTERM)
+    time.sleep(0.3)
+    for c in g.kept:
+        r = g.ask(c=c)
+        assert r.status == 200 and r.headers["Connection"] == "close", r.headers
+    while time.time() - start < 1.2:
+        r = g.ask()
+        assert r.status == 200 and r.headers["Connection"] == "close", r.headers
+    assert g.proc.wait(5) == 0 and 1.4 < time.time() - start < 3.5, time.time() - start
+
+
+@test("gateway")
+def wildcards_for_one_label():
+    a, b = Backend("a"), Backend("b")
+    g = Gateway({"a": [a], "b": [b]}, routes=[
+        {"name": "one", "hosts": ["*.x.test"], "one_label": True, "rules": [{"backends": [{"service": "a"}]}]},
+        {"name": "all", "hosts": ["*.y.test"], "rules": [{"backends": [{"service": "b"}]}]}])
+    for host, want in (("a.x.test", b"a"), ("b.a.x.test", 404), ("x.test", 404), ("a.y.test", b"b"), ("b.a.y.test", b"b"), ("y.test", 404)):
+        r = g.ask(host=host)
+        assert (r.body if r.status == 200 else r.status) == want, (host, r.status, r.body)
+
+
 def main():
     groups = [a for a in sys.argv[1:] if a in TESTS] or list(TESTS)
     only = [a for a in sys.argv[1:] if a not in TESTS]
     for g in TESTS:
         TESTS[g] = [f for f in TESTS[g] if not only or f.__name__ in only]
-    for name in {"tls": ["tls_echo"], "proxy": ["main"], "gateway": ["main"]}[groups[0]] if len(groups) == 1 else ["tls_echo", "main"]:
+    for name in dict.fromkeys({"tls": "tls_echo", "client": "tls_get", "proxy": "main", "gateway": "main"}[g] for g in groups):
         build(name)
     failed = skipped = 0
     try:

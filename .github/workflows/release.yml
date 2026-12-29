@@ -1,4 +1,5 @@
-# Builds, tests and publishes a release when a tag such as v0.1.0 is pushed. Run by hand, it does all but publish.
+# Builds, tests and publishes a release when a tag such as v0.1.0 is pushed: programs, an image and a chart. Run by hand,
+# it does all but publish.
 name: Release
 on:
   push:
@@ -6,6 +7,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  IMAGE: ghcr.io/hyperbyte-cloud/pleb-gateway
 
 jobs:
   build:
@@ -28,10 +31,10 @@ jobs:
           PLEB="$PWD/.compiler/pleb" ./test.sh ./*_test.pleb
       - name: Build for x86-64 and ARM64
         run: |
-          mkdir -p built/x86_64 built/aarch64
-          for program in main tls_echo; do
-            .compiler/pleb build $program.pleb -O2 --no-cache -o built/x86_64/$program
-            .compiler/pleb linux-aarch64 $program.pleb built/aarch64/$program -O2
+          mkdir -p built/amd64 built/arm64
+          for program in main tls_echo tls_get; do
+            .compiler/pleb build $program.pleb -O2 --no-cache -o built/amd64/$program
+            .compiler/pleb linux-aarch64 $program.pleb built/arm64/$program -O2
           done
       - uses: actions/upload-artifact@v4
         with: {name: built, path: built}
@@ -42,8 +45,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {arch: x86_64, runner: ubuntu-24.04}
-          - {arch: aarch64, runner: ubuntu-24.04-arm}
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
     runs-on: ${{ matrix.runner }}
     name: test (${{ matrix.arch }})
     steps:
@@ -56,20 +59,65 @@ jobs:
           /usr/bin/python3 testdata.py
           BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 e2e.py
 
-  publish:
-    needs: test
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+  cluster:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    name: cluster (${{ matrix.arch }})
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: {name: built, path: built}
-      - run: ./release.sh built/x86_64/main built/aarch64/main
+      - name: Install kind
+        run: |
+          curl -fsSLo kind "https://github.com/kubernetes-sigs/kind/releases/download/v0.29.0/kind-linux-${{ matrix.arch }}"
+          curl -fsSL "https://github.com/kubernetes-sigs/kind/releases/download/v0.29.0/kind-linux-${{ matrix.arch }}.sha256sum" | sed 's/kind-linux.*/kind/' | sha256sum -c -
+          sudo install kind /usr/local/bin/kind
+          kind version; helm version --short; kubectl version --client
+      - name: Install and use it in a cluster
+        run: |
+          docker build -q -f deploy/Dockerfile --build-arg TARGETARCH=${{ matrix.arch }} -t $IMAGE:test built
+          python3 cluster_test.py $IMAGE:test
+
+  publish:
+    needs: [test, cluster]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: built, path: built}
+      - name: Pack the programs, the chart and the manifest
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || version=0.0.0
+          ./release.sh built/amd64/main built/arm64/main
+          sed -i "s/^version: .*/version: $version/; s/^appVersion: .*/appVersion: $version/" deploy/chart/Chart.yaml
+          deploy/render.sh
+          cp deploy/pleb-gateway.yaml dist/
+          helm package deploy/chart -d chart
+          grep "image: " dist/pleb-gateway.yaml
+          (cd dist && sha256sum pleb-gateway.yaml >> SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with: {name: release, path: dist}
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image for both processors
+        run: docker buildx build -f deploy/Dockerfile --platform linux/amd64,linux/arm64 built
       - name: Publish
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "pleb-gateway $GITHUB_REF_NAME" --generate-notes --verify-tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build -f deploy/Dockerfile --platform linux/amd64,linux/arm64 --push -t "$IMAGE:$version" -t "$IMAGE:latest" built
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push chart/*.tgz oci://ghcr.io/hyperbyte-cloud/charts
+          gh release create "$GITHUB_REF_NAME" dist/* --title "pleb-gateway $GITHUB_REF_NAME" --generate-notes --verify-tag

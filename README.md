@@ -30,7 +30,68 @@ cd pleb-gateway
 | Read the configuration and the certificates again | `kill -HUP` |
 | Stop | SIGTERM or SIGINT. Idle connections and WebSockets end within a second, and requests in progress have nine seconds |
 
-**A reload drops no requests.** Each request keeps the settings that it started with, and connections to backends stay open. If anything is wrong with the file, or a new address can't be opened, the old settings stay in use and standard error says why. Nothing is reloaded unless you ask: a renewed certificate needs a `kill -HUP` too.
+**A reload drops no requests.** Each request keeps the settings that it started with, and connections to backends stay open. If anything is wrong with the file, or a new address can't be opened, the old settings stay in use and standard error says why. Nothing is reloaded unless you ask: a renewed certificate needs a `kill -HUP` too. With `--watch` it also reloads whenever the settings file changes, but it doesn't look at the certificates.
+
+## Kubernetes
+
+It serves the `Ingress` objects of a cluster, from Kubernetes 1.25 on. Install it with Helm, or without:
+
+```sh
+helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway \
+  --namespace pleb-gateway --create-namespace
+```
+
+```sh
+kubectl apply -f https://github.com/hyperbyte-cloud/pleb-gateway/releases/latest/download/pleb-gateway.yaml
+```
+
+Then give an Ingress the class `pleb`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+spec:
+  ingressClassName: pleb
+  tls:
+  - hosts: [shop.example.com]
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: shop, port: {number: 80}}}
+```
+
+Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager works as usual. `Exact`, `Prefix` and `ImplementationSpecific` paths (the last as `Prefix`), wildcard hosts, default backends and ports by name all work. If two Ingresses want the same path of a host, the older one has it.
+
+| Annotation of an Ingress | Meaning | Default |
+|---|---|---|
+| `pleb-gateway.hyperbyte.cloud/ssl-redirect` | Whether HTTP redirects to HTTPS, for hosts that have a certificate | `"true"` |
+| `pleb-gateway.hyperbyte.cloud/rewrite-prefix` | What replaces the path of the rule | |
+| `pleb-gateway.hyperbyte.cloud/request-timeout-ms` | Time for a whole request | none |
+| `pleb-gateway.hyperbyte.cloud/retries` | How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS | `"0"` |
+
+Annotations of other ingresses are ignored. ExternalName services are not supported.
+
+| Value of the chart | Meaning | Default |
+|---|---|---|
+| `replicas` | How many pods | 2 |
+| `ingressClass.name`, `ingressClass.default` | The class, and whether Ingresses without one are for it | `pleb`, `false` |
+| `service.type`, `service.annotations` | How traffic gets in | `LoadBalancer` |
+| `service.externalTrafficPolicy` | `Local` keeps the addresses of clients. `Cluster` takes traffic on every node | `Local` |
+| `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
+| `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
+| `accessLog` | One line of JSON for each request | `false` |
+| `drainSeconds` | How long a pod goes on taking connections once it is told to stop | 10 |
+| `resources`, `autoscaling`, `podDisruptionBudget`, `tolerations` and more | As usual: see `helm show values` | |
+
+**How it runs.** Each pod has two containers. `kube` has the credentials, watches the cluster and writes settings to a folder in memory. `gateway` takes the traffic, has no credentials, and reads the settings again when they change. If the API or `kube` is gone, traffic goes on with the last settings. Pods don't depend on each other. They run as a normal user with a read-only file system and no capabilities, and fit the "restricted" pod security standard.
+
+**If something doesn't work,** `kubectl -n pleb-gateway logs deploy/pleb-gateway -c kube` says what is wrong with which Ingress. A mistake in one leaves out only that part. What has a rule but no ready endpoints answers 503.
 
 ## Configuration
 
@@ -90,6 +151,7 @@ Without `health` there are no checks. With it, three failures in a row take an e
 |---|---|---|
 | `name` | For metrics and the log. Every route needs its own | |
 | `hosts` | `a.example.com`, `*.example.com`, which also covers `b.a.example.com`, or `*` | `*` |
+| `one_label` | Whether `*` in its hosts stands for a single label, so that `*.example.com` leaves out `b.a.example.com` | false |
 | `listeners` | Names of the listeners that it is for | all |
 | `rules` | See below | |
 
@@ -119,12 +181,13 @@ The best fit wins: first an exact host, then the longest wildcard, then `*`. The
 | `timeouts.connect_ms` | Time a backend may take to accept a connection. Then the next is tried | 5000 |
 | `timeouts.progress_ms` | Time a body or a backend may make no progress | 60000 |
 | `timeouts.tunnel_idle_ms` | Time nothing may come over a WebSocket | 3600000 |
+| `timeouts.drain_ms` | Time to go on taking connections after SIGTERM, while `/readyz` already says 503 and answers ask clients to go elsewhere | 0 |
 
 `limits.connections` and `admin.address` only change with a restart.
 
 ## Limits
 
-- Certificates must be ECDSA P-256. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
+- Certificates must be RSA of 2048 to 4096 bits or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
 - No HTTP/2, TLS to backends, DNS names for backends, authentication or rate limits.
 - `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
@@ -178,7 +241,8 @@ Measured on 28 December 2026 on an AMD EPYC 7413, in containers on the loopback 
 ## Tests
 
 - **Unit tests** use published vectors from RFCs 8439 and 8448.
-- **End-to-end tests**, 96 of them, connect with OpenSSL, curl and Python, reload a hundred times under load, and throw thousands of damaged requests, handshakes and settings at it.
+- **End-to-end tests**, more than 100, connect with OpenSSL, curl and Python, reload a hundred times under load, and throw thousands of damaged requests, handshakes and settings at it.
+- **Cluster tests** (`kube_test.py`) run it against a real Kubernetes API server, with broken objects, expired tokens, an API that goes away, and 1,000 Ingresses. For each release, `cluster_test.py` installs it in a whole cluster on x86-64 and ARM64, and replaces the pods of an app and of the gateway under load without losing a request.
 - **A soak test** runs it under load with failing backends.
 - `route.pleb` and `health.pleb` have laws that Pleb's compiler proves, such as that an endpoint with weight 0 is never chosen.
 
@@ -201,6 +265,9 @@ pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names,
 | `upstream.pleb`, `health.pleb` | Connections to endpoints; which of them to use |
 | `metrics.pleb`, `log.pleb`, `admin.pleb` | Counting, the access log, and the admin address |
 | `http1.pleb` | HTTP/1 messages |
+| `kube.pleb`, `ingress.pleb`, `kubeapi.pleb` | Watching a cluster; turning its objects into settings; asking its API |
+| `tlsclient.pleb`, `x509.pleb` | The TLS client for the API, and checking certificates |
+| [deploy](deploy) | The Helm chart and the image |
 | `tls13.pleb`, `tlsmsg.pleb` | The TLS 1.3 server, which takes and returns bytes and never touches a socket |
 | `aead.pleb`, `keys.pleb` | ChaCha20-Poly1305; certificates and keys. The rest of the cryptography is in `std/crypto` |
 | [bench](bench), [compliance](compliance) | The comparison with nginx and Traefik, and the RFC tests |

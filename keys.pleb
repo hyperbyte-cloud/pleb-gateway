@@ -1,21 +1,32 @@
 import std/bytes
 import std/crypto/p256
+import std/crypto/rsa
+import std/crypto/sha256
 import std/encoding/base64
 import std/math/bits
 import std/str
 
-# Certificates and ECDSA P-256 private keys, from PEM files as OpenSSL and cert-manager write them.
+# Certificates and private keys, ECDSA P-256 or RSA, from PEM files as OpenSSL and cert-manager write them.
 
-# A certificate chain in DER, leaf first, its 32-byte private key, the names it is served for, and the table
-# that p256 signs with.
+# A certificate chain in DER, leaf first, its private key, and the names it is served for. An ECDSA key is 32 bytes in
+# key. For RSA key is empty and rsa has it. table is what p256 works with, and all pairs share one.
 struct KeyPair {
     hosts: list<str>,
     chain: list<list<byte>>,
     key:   list<byte>,
+    rsa:   rsa::Private,
     table: p256::Tables,
+    # What mark() says about the files that it came from.
+    mark: str,
 }
 
-func no_pair() KeyPair { return KeyPair{hosts: [], chain: [], key: [], table: p256::Tables{native: [], plain: []}} }
+# What p256 works with. It takes a moment to make, so keep it.
+func table() p256::Tables { return p256::tables() }
+
+func no_pair() KeyPair {
+    return KeyPair{hosts: [], chain: [], key: [], rsa: rsa::no_private(),
+            table: p256::Tables{native: [], plain: []}, mark: ""}
+}
 
 # Returns every PEM block as its label and contents.
 func pem_blocks(text: str) (list<(str, list<byte>)>, err) {
@@ -88,7 +99,8 @@ func sequence(data: &list<byte>) (list<(int, int, int)>, err) {
     return children(data, start, end)
 }
 
-func unsupported() err { return error("keys: only ECDSA P-256 private keys are supported") }
+func foreign() err { return error("keys: the private key does not belong to the certificate") }
+func unsupported() err { return error("keys: only RSA and ECDSA P-256 private keys are supported") }
 
 # Reads RFC 5915 ECPrivateKey. The caller checks the curve by checking the public key.
 func sec1_key(data: &list<byte>) (list<byte>, err) {
@@ -100,21 +112,58 @@ func sec1_key(data: &list<byte>) (list<byte>, err) {
     return key, noerr
 }
 
-# Reads RFC 5208 PrivateKeyInfo.
-func pkcs8_key(data: &list<byte>) (list<byte>, err) {
+# Reads an RSAPrivateKey (RFC 8017 appendix A.1.2).
+func rsa_key(data: &list<byte>) (rsa::Private, err) {
     parts, problem := sequence(data)
-    if problem != noerr { return [], problem }
-    if parts.len() < 3 || parts[1].0 != 0x30 || parts[2].0 != 0x04 {
-        return [], error("keys: bad PKCS#8 private key")
+    if problem != noerr { return rsa::no_private(), problem }
+    if parts.len() != 9 { return rsa::no_private(), error("keys: bad RSA private key") }
+    n: list<list<byte>>
+    for part in parts {
+        if part.0 != 0x02 { return rsa::no_private(), error("keys: bad RSA private key") }
+        n.push(data.slice(part.1, part.2))
     }
-    # The OIDs id-ecPublicKey and prime256v1, one after the other.
-    want: list<byte> = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
-            0x86,
-            0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+    # version, modulus, public exponent, private exponent, both primes, their exponents, and a coefficient
+    return rsa::private_key(&n[1], &n[2], &n[4], &n[5], &n[6], &n[7], &n[8])
+}
+
+# The object identifier rsaEncryption, and the NULL behind it.
+func rsa_algorithm() list<byte> {
+    return [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]
+}
+
+# Reads RFC 5208 PrivateKeyInfo.
+func pkcs8_key(data: &list<byte>) (list<byte>, rsa::Private, err) {
+    none := rsa::no_private()
+    parts, problem := sequence(data)
+    if problem != noerr { return [], none, problem }
+    if parts.len() < 3 || parts[1].0 != 0x30 || parts[2].0 != 0x04 {
+        return [], none, error("keys: bad PKCS#8 private key")
+    }
+    inner     := data.slice(parts[2].1.clone(), parts[2].2.clone())
     algorithm := data.slice(parts[1].1.clone(), parts[1].2.clone())
-    if !bytes::equal(&algorithm, &want) { return [], unsupported() }
-    inner := data.slice(parts[2].1.clone(), parts[2].2.clone())
-    return sec1_key(&inner)
+    if algorithm == rsa_algorithm() {
+        key, wrong := rsa_key(&inner)
+        return [], key, wrong
+    }
+    if algorithm != p256_algorithm() { return [], none, unsupported() }
+    key, wrong := sec1_key(&inner)
+    return key, none, wrong
+}
+
+# The object identifiers id-ecPublicKey and prime256v1, one after the other.
+func p256_algorithm() list<byte> {
+    return [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+            0xce, 0x3d, 0x03, 0x01, 0x07]
+}
+
+# Reads an RSAPublicKey (RFC 8017 appendix A.1.1).
+func rsa_public(data: &list<byte>) (rsa::Public, err) {
+    parts, problem := sequence(data)
+    if problem != noerr { return rsa::no_public(), problem }
+    if parts.len() != 2 || parts[0].0 != 0x02 || parts[1].0 != 0x02 { return rsa::no_public(), error("keys: bad RSA public key") }
+    n := data.slice(parts[0].1.clone(), parts[0].2.clone())
+    e := data.slice(parts[1].1.clone(), parts[1].2.clone())
+    return rsa::public_key(&n, &e)
 }
 
 # Returns the public key bits of a certificate.
@@ -135,40 +184,63 @@ func certificate_key(cert: &list<byte>) (list<byte>, err) {
     return cert.slice(info[1].1.clone() + 1, info[1].2.clone()), noerr
 }
 
-# Reads a certificate chain and its private key, and checks that they belong together.
-func load(cert_pem: str, key_pem: str, hosts: list<str>) (KeyPair, err) {
-    none := no_pair()
-    certs, e1 := pem_blocks(cert_pem)
-    if e1 != noerr { return none, e1 }
-    chain: list<list<byte>>
-    for block in certs {
-        if block.0 == "CERTIFICATE" { chain.push(block.1.clone()) }
+# Returns the certificates in a PEM file.
+func certificates(pem: str) (list<list<byte>>, err) {
+    blocks, problem := pem_blocks(pem)
+    if problem != noerr { return [], problem }
+    out: list<list<byte>>
+    for block in blocks {
+        if block.0 == "CERTIFICATE" { out.push(block.1.clone()) }
     }
-    if chain.len() == 0 { return none, error("keys: no certificate found") }
+    if out.len() == 0 { return [], error("keys: no certificate found") }
+    return out, noerr
+}
+
+# Returns a text that no other certificate and key have.
+func mark(cert_pem: &str, key_pem: &str) str {
+    both := (sha256::hex_str(cert_pem.clone()) + sha256::hex_str(key_pem.clone()))
+    return sha256::hex_str(both)
+}
+
+# Reads a certificate chain and its private key, and checks that they belong together.
+func load(cert_pem: str, key_pem: str, hosts: list<str>, table: p256::Tables) (KeyPair, err) {
+    none := no_pair()
+    name := mark(&cert_pem, &key_pem)
+    chain, e1 := certificates(cert_pem)
+    if e1 != noerr { return none, e1 }
     blocks, e2 := pem_blocks(key_pem)
     if e2 != noerr { return none, e2 }
     key: list<byte>
+    rsa := rsa::no_private()
     for block in blocks {
-        if block.0 == "RSA PRIVATE KEY" { return none, unsupported() }
+        if block.0 == "RSA PRIVATE KEY" {
+            found, problem := rsa_key(&block.1)
+            if problem != noerr { return none, problem }
+            rsa = found
+        }
         if block.0 == "EC PRIVATE KEY" {
             found, problem := sec1_key(&block.1)
             if problem != noerr { return none, problem }
             key = found
         }
         if block.0 == "PRIVATE KEY" {
-            found, problem := pkcs8_key(&block.1)
+            found, other, problem := pkcs8_key(&block.1)
             if problem != noerr { return none, problem }
             key = found
+            rsa = other
         }
     }
-    if key.len() == 0 { return none, error("keys: no private key found") }
-    table := p256::tables()
-    public, e3 := p256::public_key(&table, &key)
-    if e3 != noerr { return none, e3 }
     named, e4 := certificate_key(&chain[0])
     if e4 != noerr { return none, e4 }
-    if !bytes::equal(&public, &named) {
-        return none, error("keys: the private key does not belong to the certificate")
-    }
-    return KeyPair{hosts: hosts, chain: chain, key: key, table: table}, noerr
+    if key.len() > 0 {
+        public, e3 := p256::public_key(&table, &key)
+        if e3 != noerr { return none, e3 }
+        if !bytes::equal(&public, &named) { return none, foreign() }
+    } else if rsa.public.size > 0 {
+        public, e3 := rsa_public(&named)
+        if e3 != noerr { return none, foreign() }
+        if public.modulus != rsa.public.modulus || public.exponent != rsa.public.exponent { return none, foreign() }
+    } else { return none, error("keys: no private key found") }
+    return KeyPair{hosts: hosts, chain: chain, key: key, rsa: rsa, table: table,
+            mark: name}, noerr
 }

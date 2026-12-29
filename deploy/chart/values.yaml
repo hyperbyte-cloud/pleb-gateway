@@ -1,0 +1,68 @@
+# How many pods take traffic. With more than one, updates and lost nodes cost no requests.
+replicas: 2
+
+image:
+  repository: ghcr.io/hyperbyte-cloud/pleb-gateway
+  # The version of the chart if empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+ingressClass:
+  # What Ingresses have in spec.ingressClassName.
+  name: pleb
+  # Whether Ingresses without a class are for this one.
+  default: false
+  controller: pleb-gateway.hyperbyte.cloud/ingress
+
+service:
+  type: LoadBalancer
+  annotations: {}
+  # Local keeps the addresses of clients, and only sends traffic to nodes with a pod. Cluster hides them.
+  externalTrafficPolicy: Local
+  loadBalancerClass: ""
+  # Only for the types NodePort and LoadBalancer, and picked by Kubernetes if empty.
+  nodePorts: {http: "", https: ""}
+
+# What goes into the status of Ingresses in place of the addresses of the service, such as [203.0.113.7].
+publishAddresses: []
+
+# "namespace/name" of a TLS secret, for clients that ask for a host without a certificate of its own.
+defaultCertificate: ""
+
+# One line of JSON for each request, on standard output.
+accessLog: false
+
+# How many connections each pod takes at a time.
+connections: 10000
+
+# How long a pod goes on taking connections once it is told to stop, while load balancers notice.
+drainSeconds: 10
+
+resources:
+  # gateway takes the traffic. It starts a thread for each CPU of its limit, or of the node if there is none.
+  gateway:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {memory: 512Mi}
+  # kube watches the cluster.
+  kube:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+# In place of spreading the pods over nodes.
+affinity: {}
+priorityClassName: ""

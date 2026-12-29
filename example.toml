@@ -4,7 +4,7 @@
 name = "web"
 address = "0.0.0.0:8080"
 
-# For HTTPS, take the # off and name your certificate. It has to be ECDSA P-256.
+# For HTTPS, take the # off and name your certificate. It can be RSA or ECDSA P-256.
 #
 # [[listeners]]
 # name = "secure"

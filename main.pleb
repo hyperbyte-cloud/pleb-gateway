@@ -6,12 +6,15 @@ import std/sync
 import std/task
 import std/time
 
-# pleb-gateway: an HTTP/1.x and HTTPS load balancer. Usage: pleb-gateway [serve | check] --config FILE
+# pleb-gateway: an HTTP/1.x and HTTPS gateway. Usage: pleb-gateway [serve | check] --config FILE [--watch]
+# or, in a Kubernetes cluster, pleb-gateway kube
 
 import admin
 import config
 import health
 import http1
+import keys
+import kube
 import log
 import metrics
 import proxy
@@ -30,6 +33,8 @@ struct Door {
 # What the main thread keeps.
 struct Server {
     path:        str,
+    certs:       list<keys::KeyPair>,
+    drain:       int,
     connections: int,
     workers:     list<proxy::Shared>,
     room:        sync::Semaphore,
@@ -41,6 +46,8 @@ struct Server {
     # Shared with admin.pleb.
     names: channel<metrics::Names>,
     admin: str,
+    # The program has been told to stop, and is still taking requests.
+    last: bool,
 }
 
 # Starts the checks that settings ask for, in place of the old ones. Endpoints that were checked before stay up or
@@ -229,7 +236,7 @@ func apply(s: &mut Server, settings: config::Config) err {
     if e3 != noerr { return e3 }
     for w in s.workers.clone() {
         problem := proxy::renew(&w, settings.clone(), fresh.clone(), places.clone(), &s.marks,
-                &names, numbers.clone())
+                &names, numbers.clone(), s.last.clone())
         if problem != noerr { return problem }
     }
     for k := 0; k < s.doors.len(); k = k + 1 {
@@ -254,17 +261,20 @@ func apply(s: &mut Server, settings: config::Config) err {
 func reload(s: &mut Server) str {
     said := "reloaded"
     good := true
-    settings, e1 := config::load(s.path.clone())
+    settings, e1 := config::load(s.path.clone(), s.certs.clone())
     if e1 != noerr {
         good = false
         said = "reload refused: " + e1.to_str()
     } else {
         if settings.connections != s.connections { said = said + "; limits.connections needs a restart" }
         if settings.admin != s.admin { said = said + "; admin.address needs a restart" }
-        e2 := apply(s, settings)
+        e2 := apply(s, settings.clone())
         if e2 != noerr {
             good = false
             said = "reload refused: " + e2.to_str()
+        } else {
+            s.certs = settings.certs
+            s.drain = settings.waits.drain
         }
     }
     e3 := note_reload(&s.names, good)
@@ -303,6 +313,30 @@ func tend_pages(workers: list<proxy::Shared>) err {
     }
 }
 
+# Passes signals on as they come.
+func hear(signals: list<int>, out: channel<int>) err {
+    for {
+        signal, e1 := os::wait_signal(&signals)
+        if e1 != noerr { return e1 }
+        e2 := out.send(signal)
+        if e2 != noerr { return e2 }
+    }
+}
+
+# Asks for a reload whenever what is in the file has changed since it held text. It doesn't look at the certificates.
+func watch(path: str, text: str, out: channel<int>) err {
+    for {
+        e1 := time::sleep(time::ms(250))
+        if e1 != noerr { return e1 }
+        now, e2 := os::read_file(path.clone())
+        # It may be on its way to being replaced.
+        if e2 != noerr || now == text { continue }
+        text = now
+        e3 := out.send(1)
+        if e3 != noerr { return e3 }
+    }
+}
+
 # How many more connections there is room for.
 func free_room(s: &Server) int {
     n := s.room.permits.len()
@@ -316,17 +350,40 @@ func main() err {
     # The first word says what to do, if it is not an option.
     checking := false
     if argv.len() > 0 {
+        if argv[0] == "kube" { return kube::run(argv.slice(1, argv.len())) }
         checking = argv[0] == "check"
         if checking || argv[0] == "serve" { argv = argv.slice(1, argv.len()) }
     }
     flags := flag::new("pleb-gateway")
     flag::define_str(&mut flags, "config", "", "the configuration file")
+    flag::define_bool(&mut flags, "watch", false,
+            "reload whenever the file changes, and wait for it at the start")
     e2 := flag::parse(&mut flags, argv)
     if e2 != noerr { return e2 }
     path := flag::get_str(&flags, "config")
-    if path == "" { return error("usage: pleb-gateway [serve | check] --config FILE") }
-    settings, e3 := config::load(path.clone())
-    if e3 != noerr { return e3 }
+    if path == "" { return error("usage: pleb-gateway [serve | check] --config FILE [--watch]") }
+    watching := flag::get_bool(&flags, "watch")
+    # What the file held just before it was read. If it changes in between it is read once more, which does no harm.
+    text     := ""
+    settings := config::nothing()
+    said     := ""
+    for {
+        was, e20 := os::read_file(path.clone())
+        if e20 == noerr { text = was }
+        got, e3 := config::load(path.clone(), [])
+        if e3 == noerr {
+            settings = got
+            break
+        }
+        if !watching || checking { return e3 }
+        if said != e3.to_str() {
+            said = e3.to_str()
+            e21 := io::eprint("waiting: " + said.clone())
+            if e21 != noerr { return e21 }
+        }
+        e22 := time::sleep(time::ms(250))
+        if e22 != noerr { return e22 }
+    }
     if checking { return io::print(path + " is good") }
     # SIGHUP, SIGINT and SIGTERM.
     signals := [1, 2, 15]
@@ -342,9 +399,12 @@ func main() err {
     # the threads in turn.
     words := http1::words()
     going := sync::channel<bool>(1)
-    s     := Server{path: path, connections: settings.connections.clone(), workers: [], room: room,
+    ready := sync::channel<bool>(1)
+    s     := Server{path: path.clone(), certs: settings.certs.clone(),
+            drain: settings.waits.drain.clone(),
+            connections: settings.connections.clone(), workers: [], room: room,
             doors: [], marks: map<str, channel<bool>>{}, checking: sync::channel<bool>(1),
-            names: sync::channel<metrics::Names>(1), admin: settings.admin.clone()}
+            names: sync::channel<metrics::Names>(1), admin: settings.admin.clone(), last: false}
     e12 := s.names.send(metrics::names_new())
     if e12 != noerr { return e12 }
     pieces  := sync::channel<list<byte>>(log::most_waiting())
@@ -367,15 +427,38 @@ func main() err {
         if e15 != noerr { return error("cannot listen on %s: %s", s.admin.clone(), e15.to_str()) }
         books: list<channel<metrics::Book>>
         for w in s.workers.clone() { books.push(w.book) }
-        office := admin::Office{books: books, names: s.names.clone(), going: going.clone()}
+        office := admin::Office{books: books, names: s.names.clone(), ready: ready.clone()}
         desk   := task::spawn(admin::serve, listener, office)
     }
+    calls := sync::channel<int>(16)
+    ears  := sync::spawn(hear, signals, calls.clone())
+    if watching { eyes := task::spawn(watch, path, text, calls.clone()) }
     for {
-        signal, e8 := os::wait_signal(&signals)
+        signal, e8 := calls.recv()
         if e8 != noerr { return e8 }
         if signal != 1 { break }
         e9 := io::eprint(reload(&mut s))
         if e9 != noerr { return e9 }
+    }
+    # Load balancers in front take a moment to notice that this one is going. Until then it goes on as ever.
+    e23 := ready.close()
+    if e23 != noerr { return e23 }
+    if s.drain > 0 {
+        s.last = true
+        e27 := io::eprint("stopping: " + reload(&mut s))
+        if e27 != noerr { return e27 }
+    }
+    for slept := 0; slept < s.drain; slept = slept + 50 {
+        if calls.len() > 0 {
+            signal, e25 := calls.recv()
+            if e25 != noerr { return e25 }
+            # Told twice, it hurries.
+            if signal != 1 { break }
+            e26 := io::eprint(reload(&mut s))
+            if e26 != noerr { return e26 }
+        }
+        e24 := time::sleep(time::ms(50))
+        if e24 != noerr { return e24 }
     }
 
     # Stop: no new connections, and no new requests on the open ones. Those that are being answered have nine seconds.

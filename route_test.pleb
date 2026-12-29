@@ -10,7 +10,7 @@ func fits(path: str) route::Match {
 }
 
 func add(t: &mut route::Table, host: str, m: route::Match, rule: int) {
-    route::table_add(t, host, route::Entry{fits: m, rule: rule, listeners: []})
+    route::table_add(t, host, false, route::Entry{fits: m, rule: rule, listeners: []})
 }
 
 # Finds the rule for a request that is given as "METHOD target host", with more header lines after a "|".
@@ -111,7 +111,7 @@ func test_the_best_fit_wins() err {
 func test_listeners() err {
     t     := testing::new("route listeners")
     table := route::table_new()
-    route::table_add(&mut table, "a.test", route::Entry{fits: fits(""), rule: 1, listeners: [
+    route::table_add(&mut table, "a.test", false, route::Entry{fits: fits(""), rule: 1, listeners: [
             false, true]})
     add(&mut table, "*", fits(""), 2)
     route::table_done(&mut table)

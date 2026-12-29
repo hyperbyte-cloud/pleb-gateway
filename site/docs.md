@@ -1,5 +1,5 @@
 # Documentation
-pleb-gateway is an HTTP gateway for Linux. This page has everything there is to know to install, configure and run it.
+pleb-gateway is an HTTP gateway for Linux and a Kubernetes ingress. This page has everything there is to know to install, configure and run it.
 ! **Not for real traffic yet.** Nobody independent has reviewed the cryptography. Please don't use pleb-gateway with real keys or on the internet.
 @@ Start
 ## Install
@@ -34,6 +34,65 @@ backends = [{ service = "app" }]
 ./pleb-gateway --config gateway.toml
 curl http://127.0.0.1:8080/
 ```
+## Kubernetes
+It serves the Ingress objects of a cluster, from Kubernetes 1.25 on. Install it with Helm:
+```sh
+helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway \
+  --namespace pleb-gateway --create-namespace
+```
+Or without Helm:
+```sh
+kubectl apply -f https://github.com/hyperbyte-cloud/pleb-gateway/releases/latest/download/pleb-gateway.yaml
+```
+Then give an Ingress the class `pleb`:
+```yaml ingress.yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+spec:
+  ingressClassName: pleb
+  tls:
+  - hosts: [shop.example.com]
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: shop, port: {number: 80}}}
+```
+Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager works as usual. `Exact`, `Prefix` and `ImplementationSpecific` paths, wildcard hosts, default backends and ports by name all work. If two Ingresses want the same path of a host, the older one has it.
+| Annotation of an Ingress | Meaning | Default |
+|---|---|---|
+| `pleb-gateway.hyperbyte.cloud/ssl-redirect` | Whether HTTP redirects to HTTPS, for hosts that have a certificate | `"true"` |
+| `pleb-gateway.hyperbyte.cloud/rewrite-prefix` | What replaces the path of the rule | |
+| `pleb-gateway.hyperbyte.cloud/request-timeout-ms` | Time for a whole request | none |
+| `pleb-gateway.hyperbyte.cloud/retries` | How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS | `"0"` |
+Annotations of other ingresses are ignored. ExternalName services are not supported.
+| Value of the chart | Meaning | Default |
+|---|---|---|
+| `replicas` | How many pods | 2 |
+| `ingressClass.name`, `ingressClass.default` | The class, and whether Ingresses without one are for it | `pleb`, `false` |
+| `service.type`, `service.annotations` | How traffic gets in | `LoadBalancer` |
+| `service.externalTrafficPolicy` | `Local` keeps the addresses of clients. `Cluster` takes traffic on every node | `Local` |
+| `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
+| `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
+| `accessLog` | One line of JSON for each request | `false` |
+| `drainSeconds` | How long a pod goes on taking connections once it is told to stop | 10 |
+| `resources`, `autoscaling`, `podDisruptionBudget`, `tolerations` and more | As usual: see `helm show values` | |
+### How it runs
+- **Each pod has two containers.** `kube` has the credentials, watches the cluster and writes settings to a folder in memory. `gateway` takes the traffic, has no credentials, and reads the settings again when they change.
+- **Traffic doesn't depend on the API.** If the API or `kube` is gone, it goes on with the last settings.
+- **Pods are locked down.** They run as a normal user with a read-only file system and no capabilities, and fit the "restricted" pod security standard.
+- **Updates drop nothing.** A pod that has to stop says that it is not ready, goes on for ten seconds, and asks clients to go elsewhere.
+### If something doesn't work
+This says what is wrong with which Ingress. A mistake in one leaves out only that part.
+```sh
+kubectl -n pleb-gateway logs deploy/pleb-gateway -c kube
+```
+A 404 means that no rule fits, and a 503 that the service has no ready endpoints.
 @@ Configure
 ## The settings file | Settings file
 The file is TOML if its name ends in `.toml`, or JSON of the same shape if it ends in `.json`. A setting that doesn't exist is an error, and every message names the place, such as `routes[0].rules[1].retry.on`. TOML floats, dates and strings over several lines are not supported.
@@ -56,7 +115,7 @@ To try it out, make a certificate of your own:
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
   -keyout example.key -out example.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost
 ```
-Certificates have to be ECDSA P-256. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.
+Certificates can be RSA, of 2048 to 4096 bits, or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.
 ## Services
 A service is a group of endpoints that do the same job.
 ```toml
@@ -90,6 +149,7 @@ backends = [{ service = "api", weight = 9 }, { service = "api-next", weight = 1 
 |---|---|---|
 | `name` | For metrics and the log. Every route needs its own | |
 | `hosts` | `a.example.com`, `*.example.com`, or `*`. Here `*.example.com` covers every level below | `*` |
+| `one_label` | Whether `*` stands for a single label, so that `*.example.com` leaves out `b.a.example.com` | false |
 | `listeners` | Names of the listeners that the route is for | all |
 | `rules` | What to do with which requests | |
 A rule fits if one of its `matches` does. Each can ask for a `path`, which covers everything below it, or a `path_exact`, and for a `method`, `headers` and `query` with exact values. A rule without `matches` fits every request.
@@ -127,6 +187,7 @@ There are no retries unless you ask for them. They only happen for GET, HEAD and
 | `connect_ms` | A backend to accept a connection. Then the next is tried | 5000 |
 | `progress_ms` | Any progress of a body or a backend | 60000 |
 | `tunnel_idle_ms` | Anything to come over a WebSocket | 3600000 |
+| `drain_ms` | Going on after `SIGTERM`, while load balancers notice | 0 |
 @@ Operate
 ## Reloading and stopping | Reload and stop
 | Send | And it |
@@ -134,7 +195,7 @@ There are no retries unless you ask for them. They only happen for GET, HEAD and
 | `SIGHUP` | Reads its settings and certificates again |
 | `SIGTERM` or `SIGINT` | Stops. Idle connections end within a second, and requests in progress have nine seconds |
 **A reload drops no requests.** Each one keeps the settings that it started with, and connections to backends stay open. If something is wrong with the file, or a new address can't be opened, the old settings stay in use and standard error says why.
-Nothing is reloaded unless you ask. That goes for renewed certificates too.
+Nothing is reloaded unless you ask. That goes for renewed certificates too. With `--watch` it also reloads whenever the settings file changes, but it doesn't look at the certificates.
 `limits.connections`, which is 10,000 unless set and at most 30,000, and `admin.address` only change with a restart.
 ## Metrics and logs | Metrics
 ```toml

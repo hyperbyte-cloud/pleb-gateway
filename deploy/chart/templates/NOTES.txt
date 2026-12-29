@@ -1,0 +1,5 @@
+pleb-gateway serves every Ingress with ingressClassName: {{ .Values.ingressClass.name }}
+
+Its address: kubectl -n {{ .Release.Namespace }} get service {{ include "name" . }}
+
+Before you use it with real keys: nobody independent has reviewed its cryptography yet.

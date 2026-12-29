@@ -1,3 +1,4 @@
+import std/crypto/p256
 import std/encoding/json
 import std/math
 import std/math/bits
@@ -93,6 +94,8 @@ struct Waits {
     progress: int,
     # For a WebSocket that nothing comes over.
     tunnel: int,
+    # How long to go on taking new connections once the program is told to stop.
+    drain: int,
 }
 
 func no_rule() Rule {
@@ -105,7 +108,7 @@ func no_rule() Rule {
 func nothing() Config {
     return Config{listeners: [], certs: [], services: [], route_names: [], rules: [],
             table: route::table_new(), admin: "", access_log: true, connections: 0,
-            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0}}
+            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0, drain: 0}}
 }
 
 func wrong(field: str, why: str) err { return error("config: %s: %s", field, why) }
@@ -135,6 +138,16 @@ func text(value: json, name: str, usual: str, where: str) (str, err) {
         return "", wrong(where + name, "want a string")
     }
     return usual, noerr
+}
+
+func flag(value: json, name: str, where: str) (bool, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_bool(found.value)
+        if got.is_some { return got.value, noerr }
+        return false, wrong(where + name, "want true or false")
+    }
+    return false, noerr
 }
 
 func number(
@@ -590,7 +603,7 @@ func read_route(
     doors:    &map<str, int>,
     where:    str
 ) err {
-    e1 := only(value.clone(), ["name", "hosts", "listeners", "rules"], where.clone())
+    e1 := only(value.clone(), ["name", "hosts", "one_label", "listeners", "rules"], where.clone())
     if e1 != noerr { return e1 }
     name, e2 := text(value.clone(), "name", "", where.clone())
     if e2 != noerr { return e2 }
@@ -606,6 +619,8 @@ func read_route(
         if e != noerr { return e }
         hosts.push(host)
     }
+    single, e10 := flag(value.clone(), "one_label", where.clone())
+    if e10 != noerr { return e10 }
     wanted, e5 := texts(value.clone(), "listeners", [], where.clone())
     if e5 != noerr { return e5 }
     listeners: list<bool>
@@ -634,7 +649,7 @@ func read_route(
                     "].")
             if e9 != noerr { return e9 }
             for host in hosts.clone() {
-                route::table_add(&mut c.table, host, route::Entry{fits: m.clone(),
+                route::table_add(&mut c.table, host, single.clone(), route::Entry{fits: m.clone(),
                         rule: number.clone(),
                         listeners: listeners.clone()})
             }
@@ -643,7 +658,13 @@ func read_route(
     return noerr
 }
 
-func read_certificate(value: json, where: str) (keys::KeyPair, err) {
+# known has pairs that were read before, by keys::mark(), and saves reading and checking them again.
+func read_certificate(
+    value: json,
+    table: p256::Tables,
+    known: &map<str, keys::KeyPair>,
+    where: str
+) (keys::KeyPair, err) {
     none := keys::no_pair()
     e1   := only(value.clone(), ["hosts", "cert", "key"], where.clone())
     if e1 != noerr { return none, e1 }
@@ -664,13 +685,19 @@ func read_certificate(value: json, where: str) (keys::KeyPair, err) {
     if e5 != noerr { return none, wrong(where + "cert", "cannot read " + cert) }
     key_pem, e6 := os::read_file(key.clone())
     if e6 != noerr { return none, wrong(where + "key", "cannot read " + key) }
-    pair, e7 := keys::load(cert_pem, key_pem, hosts)
+    before := known.get(keys::mark(&cert_pem, &key_pem))
+    if before.is_some {
+        same := before.value
+        same.hosts = hosts
+        return same, noerr
+    }
+    pair, e7 := keys::load(cert_pem, key_pem, hosts, table)
     if e7 != noerr { return none, wrong(str::trim_suffix(where, "."), e7.to_str()) }
     return pair, noerr
 }
 
 # Reads everything in doc into c.
-func read(c: &mut Config, doc: json) err {
+func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
     e1 := only(doc.clone(), ["listeners", "certificates", "services", "routes", "limits",
             "timeouts", "admin", "log"], "")
     if e1 != noerr { return e1 }
@@ -682,7 +709,7 @@ func read(c: &mut Config, doc: json) err {
     c.connections = connections
     times := part(doc.clone(), "timeouts")
     e4    := only(times.clone(), ["head_ms", "idle_ms", "connect_ms", "progress_ms",
-            "tunnel_idle_ms"], "timeouts.")
+            "tunnel_idle_ms", "drain_ms"], "timeouts.")
     if e4 != noerr { return e4 }
     head, e5 := milliseconds(times.clone(), "head_ms", 10000, "timeouts.")
     if e5 != noerr { return e5 }
@@ -692,9 +719,12 @@ func read(c: &mut Config, doc: json) err {
     if e7 != noerr { return e7 }
     progress, e8 := milliseconds(times.clone(), "progress_ms", 60000, "timeouts.")
     if e8 != noerr { return e8 }
+    drain, e17 := milliseconds(times.clone(), "drain_ms", 0, "timeouts.")
+    if e17 != noerr { return e17 }
     tunnel, e16 := milliseconds(times, "tunnel_idle_ms", 3600000, "timeouts.")
     if e16 != noerr { return e16 }
-    c.waits = Waits{connect: connect, head: head, idle: idle, progress: progress, tunnel: tunnel}
+    c.waits = Waits{connect: connect, head: head, idle: idle, progress: progress, tunnel: tunnel,
+            drain: drain}
 
     admin := part(doc.clone(), "admin")
     e12   := only(admin.clone(), ["address"], "admin.")
@@ -733,12 +763,19 @@ func read(c: &mut Config, doc: json) err {
     }
     certs, e10 := items(doc.clone(), "certificates", "")
     if e10 != noerr { return e10 }
+    table := p256::Tables{native: [], plain: []}
+    if certs.len() > 0 { table = if old.len() > 0 { old[0].table.clone() } else { p256::tables() } }
+    known := map<str, keys::KeyPair>{}
+    for pair in old.clone() { known.put(pair.mark.clone(), pair) }
     for i := 0; i < certs.len(); i = i + 1 {
-        pair, e := read_certificate(certs[i.clone()].clone(), "certificates[" + i.to_str() + "].")
+        pair, e := read_certificate(certs[i.clone()].clone(), table.clone(), &known,
+                "certificates[" +
+                i.to_str() + "].")
         if e != noerr { return e }
         c.certs.push(pair)
     }
-    if secure && c.certs.len() == 0 { return wrong("certificates", "https needs at least one") }
+    # An empty list says that there are none for now, and refuses every handshake.
+    if secure && c.certs.len() == 0 && !json::obj_get(doc.clone(), "certificates").is_some { return wrong("certificates", "https needs at least one") }
 
     services := map<str, int>{}
     group, is_table := entries(part(doc.clone(), "services"))
@@ -751,9 +788,9 @@ func read(c: &mut Config, doc: json) err {
         if f != noerr { return f }
         c.services.push(s)
     }
-    routes, e11 := items(doc, "routes", "")
+    routes, e11 := items(doc.clone(), "routes", "")
     if e11 != noerr { return e11 }
-    if routes.len() == 0 { return wrong("routes", "want at least one") }
+    if routes.len() == 0 && !json::obj_get(doc.clone(), "routes").is_some { return wrong("routes", "want at least one") }
     names := map<str, int>{}
     for i := 0; i < routes.len(); i = i + 1 {
         e := read_route(c, routes[i.clone()].clone(), &mut names, &services, &doors, "routes[" +
@@ -765,7 +802,10 @@ func read(c: &mut Config, doc: json) err {
 }
 
 # Reads a configuration, as TOML or as JSON.
-func parse(source: str, is_toml: bool) (Config, err) {
+func parse(source: str, is_toml: bool) (Config, err) { return parse_after(source, is_toml, []) }
+
+# The same, after a configuration that had these certificates.
+func parse_after(source: str, is_toml: bool, old: list<keys::KeyPair>) (Config, err) {
     doc := json.jnull
     if is_toml {
         got, problem := toml::parse(source)
@@ -777,16 +817,16 @@ func parse(source: str, is_toml: bool) (Config, err) {
         doc = got
     }
     c := nothing()
-    e := read(&mut c, doc)
+    e := read(&mut c, doc, &old)
     if e != noerr { return nothing(), e }
     return c, noerr
 }
 
-# Reads a file. Its name says what is in it.
-func load(path: str) (Config, err) {
+# Reads a file after a configuration that had these certificates. Its name says what is in it.
+func load(path: str, old: list<keys::KeyPair>) (Config, err) {
     is_toml := str::ends_with(path.clone(), ".toml")
     if !is_toml && !str::ends_with(path.clone(), ".json") { return nothing(), error("config: %s: want a .toml or .json file", path) }
     source, problem := os::read_file(path.clone())
     if problem != noerr { return nothing(), error("config: cannot read %s: %s", path, problem.to_str()) }
-    return parse(source, is_toml)
+    return parse_after(source, is_toml, old)
 }

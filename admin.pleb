@@ -16,8 +16,8 @@ struct Office {
     books: list<channel<metrics::Book>>,
     # Always holds the names, but for moments.
     names: channel<metrics::Names>,
-    # Open until the program is to stop.
-    going: channel<bool>,
+    # Open until the program is told to stop.
+    ready: channel<bool>,
 }
 
 func report(o: &Office) (str, err) {
@@ -76,7 +76,7 @@ func answer(conn: net::TcpConn, o: Office) err {
         status = "200 OK"
         body = "alive" + str::newline()
     } else if asked == "GET /readyz" {
-        ready := o.going.open()
+        ready := o.ready.open()
         status = if ready { "200 OK" } else { "503 Service Unavailable" }
         body = (if ready { "ready" } else { "stopping" }) + str::newline()
     }

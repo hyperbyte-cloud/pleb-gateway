@@ -21,6 +21,7 @@
 <p>Start</p>
 <a href="#install">Install</a>
 <a href="#run">Run</a>
+<a href="#kubernetes">Kubernetes</a>
 <p>Configure</p>
 <a href="#settings-file">Settings file</a>
 <a href="#listeners">Listeners</a>
@@ -38,7 +39,7 @@
 </nav></aside>
 <main class="text" id="main">
 <h1>Documentation</h1>
-<p>pleb-gateway is an HTTP gateway for Linux. This page has everything there is to know to install, configure and run it.</p>
+<p>pleb-gateway is an HTTP gateway for Linux and a Kubernetes ingress. This page has everything there is to know to install, configure and run it.</p>
 <p class="notice"><strong>Not for real traffic yet.</strong> Nobody independent has reviewed the cryptography. Please don't use pleb-gateway with real keys or on the internet.</p>
 <h2 id="install">Install</h2>
 <p>It runs on Linux on x86-64 and ARM64, and needs nothing else installed.</p>
@@ -66,6 +67,59 @@ backends = [{ service = "app" }]</code></pre></div>
 <div class="panel"><pre><code class="sh">./pleb-gateway check --config gateway.toml    # says what is wrong, if anything
 ./pleb-gateway --config gateway.toml
 curl http://127.0.0.1:8080/</code></pre></div>
+<h2 id="kubernetes">Kubernetes</h2>
+<p>It serves the Ingress objects of a cluster, from Kubernetes 1.25 on. Install it with Helm:</p>
+<div class="panel"><pre><code class="sh">helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway \
+  --namespace pleb-gateway --create-namespace</code></pre></div>
+<p>Or without Helm:</p>
+<div class="panel"><pre><code class="sh">kubectl apply -f https://github.com/hyperbyte-cloud/pleb-gateway/releases/latest/download/pleb-gateway.yaml</code></pre></div>
+<p>Then give an Ingress the class <code>pleb</code>:</p>
+<div class="panel"><div class="bar"><span>ingress.yaml</span></div><pre><code class="yaml">apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+spec:
+  ingressClassName: pleb
+  tls:
+  - hosts: [shop.example.com]
+    secretName: shop-tls
+  rules:
+  - host: shop.example.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: shop, port: {number: 80}}}</code></pre></div>
+<p>Certificates come from Secrets of type <code>kubernetes.io/tls</code>, so cert-manager works as usual. <code>Exact</code>, <code>Prefix</code> and <code>ImplementationSpecific</code> paths, wildcard hosts, default backends and ports by name all work. If two Ingresses want the same path of a host, the older one has it.</p>
+<div class="table"><table><thead><tr><th>Annotation of an Ingress</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/ssl-redirect</code></td><td>Whether HTTP redirects to HTTPS, for hosts that have a certificate</td><td><code>"true"</code></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/rewrite-prefix</code></td><td>What replaces the path of the rule</td><td></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/request-timeout-ms</code></td><td>Time for a whole request</td><td>none</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/retries</code></td><td>How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS</td><td><code>"0"</code></td></tr>
+</tbody></table></div>
+<p>Annotations of other ingresses are ignored. ExternalName services are not supported.</p>
+<div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
+<tr><td><code>replicas</code></td><td>How many pods</td><td>2</td></tr>
+<tr><td><code>ingressClass.name</code>, <code>ingressClass.default</code></td><td>The class, and whether Ingresses without one are for it</td><td><code>pleb</code>, <code>false</code></td></tr>
+<tr><td><code>service.type</code>, <code>service.annotations</code></td><td>How traffic gets in</td><td><code>LoadBalancer</code></td></tr>
+<tr><td><code>service.externalTrafficPolicy</code></td><td><code>Local</code> keeps the addresses of clients. <code>Cluster</code> takes traffic on every node</td><td><code>Local</code></td></tr>
+<tr><td><code>publishAddresses</code></td><td>What to put into the status of Ingresses, if not the addresses of the service</td><td></td></tr>
+<tr><td><code>defaultCertificate</code></td><td><code>namespace/name</code> of a TLS secret, for hosts without a certificate of their own</td><td></td></tr>
+<tr><td><code>accessLog</code></td><td>One line of JSON for each request</td><td><code>false</code></td></tr>
+<tr><td><code>drainSeconds</code></td><td>How long a pod goes on taking connections once it is told to stop</td><td>10</td></tr>
+<tr><td><code>resources</code>, <code>autoscaling</code>, <code>podDisruptionBudget</code>, <code>tolerations</code> and more</td><td>As usual: see <code>helm show values</code></td><td></td></tr>
+</tbody></table></div>
+<h3>How it runs</h3>
+<ul>
+<li><strong>Each pod has two containers.</strong> <code>kube</code> has the credentials, watches the cluster and writes settings to a folder in memory. <code>gateway</code> takes the traffic, has no credentials, and reads the settings again when they change.</li>
+<li><strong>Traffic doesn't depend on the API.</strong> If the API or <code>kube</code> is gone, it goes on with the last settings.</li>
+<li><strong>Pods are locked down.</strong> They run as a normal user with a read-only file system and no capabilities, and fit the "restricted" pod security standard.</li>
+<li><strong>Updates drop nothing.</strong> A pod that has to stop says that it is not ready, goes on for ten seconds, and asks clients to go elsewhere.</li>
+</ul>
+<h3>If something doesn't work</h3>
+<p>This says what is wrong with which Ingress. A mistake in one leaves out only that part.</p>
+<div class="panel"><pre><code class="sh">kubectl -n pleb-gateway logs deploy/pleb-gateway -c kube</code></pre></div>
+<p>A 404 means that no rule fits, and a 503 that the service has no ready endpoints.</p>
 <h2 id="settings-file">The settings file</h2>
 <p>The file is TOML if its name ends in <code>.toml</code>, or JSON of the same shape if it ends in <code>.json</code>. A setting that doesn't exist is an error, and every message names the place, such as <code>routes[0].rules[1].retry.on</code>. TOML floats, dates and strings over several lines are not supported.</p>
 <p>Addresses are an IP address and a port: <code>10.0.0.1:80</code> or <code>[2001:db8::1]:80</code>. Names from DNS don't work yet.</p>
@@ -83,7 +137,7 @@ key = "/etc/pleb-gateway/example.key"</code></pre></div>
 <p>To try it out, make a certificate of your own:</p>
 <div class="panel"><pre><code class="sh">openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
   -keyout example.key -out example.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost</code></pre></div>
-<p>Certificates have to be ECDSA P-256. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.</p>
+<p>Certificates can be RSA, of 2048 to 4096 bits, or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.</p>
 <h2 id="services">Services</h2>
 <p>A service is a group of endpoints that do the same job.</p>
 <div class="panel"><pre><code class="toml">[services.api]
@@ -112,6 +166,7 @@ backends = [{ service = "api", weight = 9 }, { service = "api-next", weight = 1 
 <div class="table"><table><thead><tr><th>Setting</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>name</code></td><td>For metrics and the log. Every route needs its own</td><td></td></tr>
 <tr><td><code>hosts</code></td><td><code>a.example.com</code>, <code>*.example.com</code>, or <code>*</code>. Here <code>*.example.com</code> covers every level below</td><td><code>*</code></td></tr>
+<tr><td><code>one_label</code></td><td>Whether <code>*</code> stands for a single label, so that <code>*.example.com</code> leaves out <code>b.a.example.com</code></td><td>false</td></tr>
 <tr><td><code>listeners</code></td><td>Names of the listeners that the route is for</td><td>all</td></tr>
 <tr><td><code>rules</code></td><td>What to do with which requests</td><td></td></tr>
 </tbody></table></div>
@@ -147,6 +202,7 @@ timeouts = { request_ms = 30000, backend_ms = 10000 }</code></pre></div>
 <tr><td><code>connect_ms</code></td><td>A backend to accept a connection. Then the next is tried</td><td>5000</td></tr>
 <tr><td><code>progress_ms</code></td><td>Any progress of a body or a backend</td><td>60000</td></tr>
 <tr><td><code>tunnel_idle_ms</code></td><td>Anything to come over a WebSocket</td><td>3600000</td></tr>
+<tr><td><code>drain_ms</code></td><td>Going on after <code>SIGTERM</code>, while load balancers notice</td><td>0</td></tr>
 </tbody></table></div>
 <h2 id="reload-and-stop">Reloading and stopping</h2>
 <div class="table"><table><thead><tr><th>Send</th><th>And it</th></tr></thead><tbody>
@@ -154,7 +210,7 @@ timeouts = { request_ms = 30000, backend_ms = 10000 }</code></pre></div>
 <tr><td><code>SIGTERM</code> or <code>SIGINT</code></td><td>Stops. Idle connections end within a second, and requests in progress have nine seconds</td></tr>
 </tbody></table></div>
 <p><strong>A reload drops no requests.</strong> Each one keeps the settings that it started with, and connections to backends stay open. If something is wrong with the file, or a new address can't be opened, the old settings stay in use and standard error says why.</p>
-<p>Nothing is reloaded unless you ask. That goes for renewed certificates too.</p>
+<p>Nothing is reloaded unless you ask. That goes for renewed certificates too. With <code>--watch</code> it also reloads whenever the settings file changes, but it doesn't look at the certificates.</p>
 <p><code>limits.connections</code>, which is 10,000 unless set and at most 30,000, and <code>admin.address</code> only change with a restart.</p>
 <h2 id="metrics">Metrics and logs</h2>
 <div class="panel"><pre><code class="toml">[admin]

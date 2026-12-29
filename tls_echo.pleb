@@ -1,3 +1,4 @@
+import std/crypto/p256
 import std/io
 import std/net
 import std/os
@@ -40,7 +41,7 @@ func load(name: str, host: str) (keys::KeyPair, err) {
     if e1 != noerr { return none, e1 }
     key, e2 := os::read_file("testdata/" + name + ".key.pem")
     if e2 != noerr { return none, e2 }
-    return keys::load(cert, key, [host])
+    return keys::load(cert, key, [host], p256::tables())
 }
 
 func main() err {
@@ -51,7 +52,8 @@ func main() err {
     if e2 != noerr { return e2 }
     certs: list<keys::KeyPair>
     for item in [("default", "localhost"), ("a", "a.test"), ("wild", "*.wild.test"), ("exact",
-            "x.wild.test")] {
+            "x.wild.test"), ("rsa", "rsa.test"), ("rsa3072", "rsa3072.test"), ("rsa", "both.test"),
+            ("a", "both.test")] {
         pair, e3 := load(item.0.clone(), item.1.clone())
         if e3 != noerr { return e3 }
         certs.push(pair)

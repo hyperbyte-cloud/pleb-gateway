@@ -1,0 +1,120 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels: {{- include "picked" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{- toYaml . | nindent 8 }}{{- end }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9900"
+        {{- with .Values.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
+    spec:
+      serviceAccountName: {{ include "name" . }}
+      # Only kube gets the credentials, below.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ add .Values.drainSeconds 20 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 6 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 6 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity: {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else }}
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels: {{- include "picked" . | nindent 12 }}
+      {{- end }}
+      containers:
+      - name: gateway
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args: [serve, --config, /run/pleb-gateway/gateway.json, --watch]
+        ports:
+        - {name: http, containerPort: 8080}
+        - {name: https, containerPort: 8443}
+        - {name: admin, containerPort: 9900}
+        # It has no admin address before there are settings, for which it needs the API.
+        startupProbe:
+          httpGet: {path: /healthz, port: admin}
+          periodSeconds: 1
+          failureThreshold: 300
+        readinessProbe:
+          httpGet: {path: /readyz, port: admin}
+          periodSeconds: 2
+          failureThreshold: 2
+        livenessProbe:
+          httpGet: {path: /healthz, port: admin}
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 6
+        resources: {{- toYaml .Values.resources.gateway | nindent 10 }}
+        securityContext: &locked
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: settings, mountPath: /run/pleb-gateway, readOnly: true}
+      - name: kube
+        image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args:
+        - kube
+        - --controller={{ .Values.ingressClass.controller }}
+        - --publish-service={{ .Release.Namespace }}/{{ include "name" . }}
+        {{- with .Values.publishAddresses }}
+        - --publish-address={{ join "," . }}
+        {{- end }}
+        {{- with .Values.defaultCertificate }}
+        - --default-certificate={{ . }}
+        {{- end }}
+        {{- if .Values.accessLog }}
+        - --access-log
+        {{- end }}
+        - --connections={{ int .Values.connections }}
+        - --drain-ms={{ mul 1000 .Values.drainSeconds }}
+        resources: {{- toYaml .Values.resources.kube | nindent 10 }}
+        securityContext: *locked
+        volumeMounts:
+        - {name: settings, mountPath: /run/pleb-gateway}
+        - {name: credentials, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+      # In memory, as it holds private keys.
+      - name: settings
+        emptyDir: {medium: Memory, sizeLimit: 64Mi}
+      - name: credentials
+        projected:
+          sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 3607}
+          - configMap:
+              name: kube-root-ca.crt
+              items: [{key: ca.crt, path: ca.crt}]

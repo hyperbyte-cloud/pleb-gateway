@@ -57,6 +57,8 @@ struct Version {
     # For each listener that was ever open its place in the settings, or -1 if it is no longer there.
     doors:   list<int>,
     numbers: Numbers,
+    # The program is about to stop: every answer asks the client to go elsewhere for the next one.
+    last: bool,
 }
 
 # Under which numbers metrics.pleb knows the listeners, routes and endpoints of the settings, by their places there.
@@ -234,7 +236,8 @@ func renew(
     doors:    list<int>,
     marks:    &map<str, channel<bool>>,
     names:    &metrics::Names,
-    numbers:  Numbers
+    numbers:  Numbers,
+    last:     bool
 ) err {
     # Everything new has a place in the book before the first request can need it.
     book, e0 := shared.book.recv()
@@ -253,7 +256,7 @@ func renew(
     pools, rest := upstream::pools_next(&settings.services, &services, &before, marks)
     next: list<Version>
     next.push(Version{settings: settings, pools: pools, fresh: fresh,
-            valid: sync::channel<bool>(1), doors: doors, numbers: numbers})
+            valid: sync::channel<bool>(1), doors: doors, numbers: numbers, last: last})
     e2 := shared.now.send(next)
     if e2 != noerr { return e2 }
     if old.len() == 0 { return noerr }
@@ -1257,7 +1260,7 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err
     tls   := v[0].settings.listeners[place].tls.clone()
     host  := conn.peer_host.bytes()
     about := http1::about_client(&host, tls.clone(), &shared.words)
-    c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: false,
+    c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
             link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0, ip: host,
             heard: false,
             unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
@@ -1285,7 +1288,8 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err
         if !v[0].valid.open() {
             next, e2 := current(shared)
             if e2 != noerr { break }
-            if next[0].doors[door.clone()] < 0 { c.leaving = true } else { v = next }
+            c.leaving = next[0].doors[door.clone()] < 0 || next[0].last
+            if next[0].doors[door.clone()] >= 0 { v = next }
         }
         more := answer(&mut c, shared, &v[0], end)
         record(&mut c, shared, &v[0], time::monotonic_us())

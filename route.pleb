@@ -4,6 +4,7 @@ import std/sort
 
 # Which rule a request falls under, and which endpoint gets it.
 
+import ascii
 import http1
 
 # What a rule asks of a request besides its host. A path is a prefix of whole segments without a slash at its end,
@@ -24,18 +25,20 @@ struct Entry {
 }
 
 # The entries by host, best first. A host has its entries in one group: names holds the exact ones, and wild
-# "*.example.com" as ".example.com". any is the group for all hosts, or -1. always is the rule that everything
+# "*.example.com" as ".example.com". level has wildcards that stand for a single label only. any is the group for all hosts, or -1. always is the rule that everything
 # falls under if there is just one, or -1.
 struct Table {
     names:  map<str, int>,
     wild:   map<str, int>,
+    level:  map<str, int>,
     any:    int,
     groups: list<list<Entry>>,
     always: int,
 }
 
 func table_new() Table {
-    return Table{names: map<str, int>{}, wild: map<str, int>{}, any: -1, groups: [], always: -1}
+    return Table{names: map<str, int>{}, wild: map<str, int>{}, level: map<str, int>{}, any: -1,
+            groups: [], always: -1}
 }
 
 # A number that is higher the better an entry fits: an exact path comes first, then a longer one, a method, more
@@ -51,19 +54,21 @@ func most_path() int { return 65535 }
 func most_pairs() int { return 255 }
 func most_entries() int { return 1048575 }
 
-# Adds a way into a rule for a host in lower case: "a.example.com", "*.example.com" or "*".
-func table_add(t: &mut Table, host: str, e: Entry) {
+# Adds a way into a rule for a host in lower case: "a.example.com", "*.example.com" or "*". single says that the star
+# stands for one label only.
+func table_add(t: &mut Table, host: str, single: bool, e: Entry) {
     group := -1
     wild  := host.len() > 1 && host.slice(0, 1) == "*"
     name  := if wild { host.slice(1, host.len()) } else { host.clone() }
     if host == "*" { group = t.any.clone() } else {
-        found := if wild { t.wild.get(name.clone()) } else { t.names.get(name.clone()) }
+        found := t.names.get(name.clone())
+        if wild { found = if single { t.level.get(name.clone()) } else { t.wild.get(name.clone()) } }
         if found.is_some { group = found.value }
     }
     if group < 0 {
         t.groups.push([])
         group = t.groups.len() - 1
-        if host == "*" { t.any = group.clone() } else if wild { t.wild.put(name, group.clone()) } else { t.names.put(name, group.clone()) }
+        if host == "*" { t.any = group.clone() } else if wild && single { t.level.put(name, group.clone()) } else if wild { t.wild.put(name, group.clone()) } else { t.names.put(name, group.clone()) }
     }
     t.groups[group].push(e)
 }
@@ -207,7 +212,7 @@ func find(
     w:        &http1::Words
 ) (int, int) {
     if t.always >= 0 { return t.always.clone(), 0 }
-    if t.names.len() + t.wild.len() > 0 {
+    if t.names.len() + t.wild.len() + t.level.len() > 0 {
         low := host_name(data, h.host.clone(), h.host_end.clone())
         if low.len() > 0 {
             exact := t.names.get(low.clone())
@@ -215,6 +220,15 @@ func find(
                 got, size := pick(&t.groups[exact.value], listener.clone(), data, h,
                         path_end.clone(), w)
                 if got >= 0 { return got, size }
+            }
+            dot := if t.level.len() > 0 { ascii::find(low.clone(), ".") } else { -1 }
+            if dot > 0 {
+                above := t.level.get(low.slice(dot, low.len()))
+                if above.is_some {
+                    got, size := pick(&t.groups[above.value], listener.clone(), data, h,
+                            path_end.clone(), w)
+                    if got >= 0 { return got, size }
+                }
             }
             if t.wild.len() > 0 {
                 letters := low.bytes()

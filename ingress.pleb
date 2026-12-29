@@ -1,0 +1,578 @@
+import std/bytes
+import std/encoding/base64
+import std/encoding/json
+import std/sort
+import std/str
+import std/strconv
+
+# From the objects of a cluster to the settings of the gateway. Nothing here talks to anybody.
+#
+# What is wrong with one object leaves out that object, or the part of it that is wrong, and is said in problems.
+
+import ascii
+import config
+import keys
+import kubeapi
+import x509
+
+# Where a rule of an Ingress sends requests: a Service and a port of it, by name or by number.
+struct Backend {
+    service: str,
+    port:    str,
+    number:  int,
+}
+
+struct Path {
+    # Empty for every host.
+    host:    str,
+    path:    str,
+    exact:   bool,
+    backend: Backend,
+}
+
+struct Ingress {
+    space:   str,
+    name:    str,
+    created: str,
+    # spec.ingressClassName, and the annotation from before there was that.
+    class:     str,
+    old_class: str,
+    paths:     list<Path>,
+    # The default backend, or nothing.
+    rest: list<Backend>,
+    # Hosts and the name of the Secret for them.
+    tls:   list<(list<str>, str)>,
+    notes: map<str, str>,
+    # The addresses in its status, as pairs of a kind, "ip" or "hostname", and a value.
+    addresses: list<(str, str)>,
+}
+
+struct Class {
+    controller: str,
+    usual:      bool,
+}
+
+struct Service {
+    # Names and numbers of its ports.
+    ports:     list<(str, int)>,
+    external:  bool,
+    addresses: list<(str, str)>,
+}
+
+# Part of the endpoints of a Service: the ports by name, and the addresses that are ready.
+struct Slice {
+    service:   str,
+    ports:     map<str, int>,
+    addresses: list<str>,
+}
+
+struct Pair {
+    cert: str,
+    key:  str,
+}
+
+# Everything that we know about the cluster, by "namespace/name".
+struct World {
+    ingresses: map<str, Ingress>,
+    classes:   map<str, Class>,
+    services:  map<str, Service>,
+    slices:    map<str, Slice>,
+    pairs:     map<str, Pair>,
+}
+
+struct Wishes {
+    controller:  str,
+    http:        str,
+    https:       str,
+    admin:       str,
+    access_log:  bool,
+    drain:       int,
+    connections: int,
+    # The Secret for clients that ask for a host without a certificate, or an empty name.
+    usual_pair: str,
+    # Where the certificates go.
+    folder: str,
+}
+
+struct Built {
+    settings: str,
+    # Names and contents of the files with certificates and keys.
+    files:    list<(str, str)>,
+    problems: list<str>,
+    # The Ingresses that are ours.
+    ours: list<str>,
+}
+
+func nobody() Ingress {
+    return Ingress{space: "", name: "", created: "", class: "", old_class: "", paths: [], rest: [],
+            tls: [], notes: map<str, str>{}, addresses: []}
+}
+
+func world_new() World {
+    return World{ingresses: map<str, Ingress>{}, classes: map<str, Class>{},
+            services: map<str, Service>{}, slices: map<str, Slice>{}, pairs: map<str, Pair>{}}
+}
+
+func prefix() str { return "pleb-gateway.hyperbyte.cloud/" }
+
+# Returns "namespace/name", or the name of an object that has no namespace.
+func key_of(value: &json) str {
+    space := kubeapi::text_at(value.clone(), ["metadata", "namespace"])
+    name  := kubeapi::text_at(value.clone(), ["metadata", "name"])
+    return if space == "" { name } else { space + "/" + name }
+}
+
+func read_backend(value: json) Backend {
+    return Backend{service: kubeapi::text_at(value.clone(), ["service", "name"]),
+            port: kubeapi::text_at(value.clone(), ["service", "port", "name"]),
+            number: kubeapi::number_at(value, ["service", "port", "number"])}
+}
+
+func read_addresses(value: &json) list<(str, str)> {
+    out: list<(str, str)>
+    for item in kubeapi::list_at(value.clone(), ["status", "loadBalancer", "ingress"]) {
+        for kind in ["ip", "hostname"] {
+            text := kubeapi::text_at(item.clone(), [kind.clone()])
+            if text != "" { out.push((kind, text)) }
+        }
+    }
+    return out
+}
+
+func read_notes(value: &json) map<str, str> {
+    out   := map<str, str>{}
+    found := json::as_obj(kubeapi::at(value.clone(), ["metadata", "annotations"]))
+    if found.is_some {
+        each_name := found.value.keys()
+        for name in each_name {
+            out.put(name.clone(), kubeapi::text_at(value.clone(), ["metadata", "annotations",
+                    name]))
+        }
+    }
+    return out
+}
+
+func read_ingress(value: &json) Ingress {
+    notes := read_notes(value)
+    old   := notes.get("kubernetes.io/ingress.class")
+    out   := Ingress{space: kubeapi::text_at(value.clone(), ["metadata", "namespace"]),
+            name: kubeapi::text_at(value.clone(), ["metadata", "name"]),
+            created: kubeapi::text_at(value.clone(), ["metadata", "creationTimestamp"]),
+            class: kubeapi::text_at(value.clone(), ["spec", "ingressClassName"]), old_class: "",
+            paths: [], rest: [], tls: [], notes: notes, addresses: read_addresses(value)}
+    if old.is_some { out.old_class = old.value }
+    if kubeapi::text_at(value.clone(), ["spec", "defaultBackend", "service", "name"]) != "" {
+        out.rest.push(read_backend(kubeapi::at(value.clone(), ["spec", "defaultBackend"])))
+    }
+    for rule in kubeapi::list_at(value.clone(), ["spec", "rules"]) {
+        host := kubeapi::text_at(rule.clone(), ["host"])
+        for p in kubeapi::list_at(rule, ["http", "paths"]) {
+            path := kubeapi::text_at(p.clone(), ["path"])
+            out.paths.push(Path{host: host.clone(), path: if path == "" { "/" } else { path },
+                    exact: kubeapi::text_at(p.clone(), ["pathType"]) == "Exact",
+                    backend: read_backend(kubeapi::at(p, ["backend"]))})
+        }
+    }
+    for t in kubeapi::list_at(value.clone(), ["spec", "tls"]) {
+        hosts: list<str>
+        for h in kubeapi::list_at(t.clone(), ["hosts"]) {
+            text := json::as_str(h)
+            if text.is_some { hosts.push(text.value) }
+        }
+        out.tls.push((hosts, kubeapi::text_at(t, ["secretName"])))
+    }
+    return out
+}
+
+func read_class(value: &json) Class {
+    notes    := read_notes(value)
+    usual    := notes.get("ingressclass.kubernetes.io/is-default-class")
+    is_usual := false
+    if usual.is_some { is_usual = usual.value == "true" }
+    return Class{controller: kubeapi::text_at(value.clone(), ["spec", "controller"]),
+            usual: is_usual}
+}
+
+func read_service(value: &json) Service {
+    out := Service{ports: [], external: kubeapi::text_at(value.clone(), ["spec", "type"]) ==
+            "ExternalName",
+            addresses: read_addresses(value)}
+    for p in kubeapi::list_at(value.clone(), ["spec", "ports"]) {
+        protocol := kubeapi::text_at(p.clone(), ["protocol"])
+        if protocol != "" && protocol != "TCP" { continue }
+        out.ports.push((kubeapi::text_at(p.clone(), ["name"]), kubeapi::number_at(p, ["port"])))
+    }
+    return out
+}
+
+func read_slice(value: &json) Slice {
+    space := kubeapi::text_at(value.clone(), ["metadata", "namespace"])
+    out   := Slice{service: space + "/" + kubeapi::text_at(value.clone(), ["metadata", "labels",
+            "kubernetes.io/service-name"]),
+            ports: map<str, int>{}, addresses: []}
+    if kubeapi::text_at(value.clone(), ["addressType"]) == "FQDN" { return out }
+    for p in kubeapi::list_at(value.clone(), ["ports"]) {
+        out.ports.put(kubeapi::text_at(p.clone(), ["name"]), kubeapi::number_at(p, ["port"]))
+    }
+    for e in kubeapi::list_at(value.clone(), ["endpoints"]) {
+        # Not said means ready.
+        ready := json::as_bool(kubeapi::at(e.clone(), ["conditions", "ready"]))
+        if ready.is_some {
+            if !ready.value { continue }
+        }
+        for a in kubeapi::list_at(e, ["addresses"]) {
+            text := json::as_str(a)
+            if text.is_some { out.addresses.push(text.value) }
+        }
+    }
+    return out
+}
+
+# Returns what is behind base64, or nothing if it is no text.
+func opened(text: str) str {
+    data, e1 := base64::decode(text)
+    if e1 != noerr { return "" }
+    out, e2 := bytes::to_str(data)
+    if e2 != noerr { return "" }
+    return out
+}
+
+func read_pair(value: &json) Pair {
+    return Pair{cert: opened(kubeapi::text_at(value.clone(), ["data", "tls.crt"])),
+            key: opened(kubeapi::text_at(value.clone(), ["data", "tls.key"]))}
+}
+
+# Whether an Ingress is for us.
+func is_ours(w: &World, i: &Ingress, controller: str) bool {
+    if i.class != "" {
+        found := w.classes.get(i.class.clone())
+        if found.is_some { return found.value.controller == controller }
+        return false
+    }
+    if i.old_class != "" {
+        found := w.classes.get(i.old_class.clone())
+        if found.is_some { return found.value.controller == controller }
+        return false
+    }
+    for name in w.classes.keys() {
+        found := w.classes.get(name)
+        if found.is_some {
+            if found.value.usual && found.value.controller == controller { return true }
+        }
+    }
+    return false
+}
+
+# Returns our Ingresses, oldest first: the older one has a path that two want.
+func ours(w: &World, controller: str) list<str> {
+    order: list<str>
+    names := map<str, str>{}
+    for key in w.ingresses.keys() {
+        found := w.ingresses.get(key.clone())
+        if found.is_some {
+            i := found.value
+            if is_ours(w, &i, controller.clone()) {
+                sorted := i.created + " " + key.clone()
+                order.push(sorted.clone())
+                names.put(sorted, key)
+            }
+        }
+    }
+    out: list<str>
+    for s in sort::strs(order) {
+        found := names.get(s)
+        if found.is_some { out.push(found.value) }
+    }
+    return out
+}
+
+func object(entries: list<(str, json)>) json {
+    out := map<str, json>{}
+    for e in entries { out.put(e.0, e.1) }
+    return json.jobj(out)
+}
+
+func words(all: list<str>) json {
+    out: list<json>
+    for text in all { out.push(json.jstr(text)) }
+    return json.jarr(out)
+}
+
+# What a path must be like for the gateway to take it, or an empty text.
+func bad_path(path: str) str {
+    if !str::starts_with(path.clone(), "/") { return "a path has to start with /" }
+    if !config::is_visible(path.clone()) || str::contains(path.clone(), "?") || str::contains(path.clone(), "#") { return "a path can't have spaces, ? or #" }
+    if path.bytes().len() > 4096 { return "the path is too long" }
+    return ""
+}
+
+# Endpoints by "namespace/service", then by the name of the port, as addresses with a port.
+func endpoints(w: &World) map<str, list<str>> {
+    out := map<str, list<str>>{}
+    for key in sort::strs(w.slices.keys()) {
+        found := w.slices.get(key)
+        s     := Slice{service: "", ports: map<str, int>{}, addresses: []}
+        if found.is_some { s = found.value } else { continue }
+        for port in s.ports.keys() {
+            number := s.ports.get(port.clone())
+            n      := 0
+            if number.is_some { n = number.value }
+            place := s.service.clone() + " " + port
+            list: list<str>
+            before := out.get(place.clone())
+            if before.is_some { list = before.value }
+            for a in s.addresses.clone() { list.push(config::written(a, n.clone())) }
+            out.put(place, list)
+        }
+    }
+    return out
+}
+
+# Finds the certificates that Ingresses ask for. Returns entries for the settings and which hosts have one, and adds
+# to files and problems.
+func certificates(
+    w:       &World,
+    order:   &list<str>,
+    wishes:  &Wishes,
+    checked: &mut map<str, str>,
+    out:     &mut Built
+) (list<json>, map<str, bool>) {
+    entries: list<json>
+    secure := map<str, bool>{}
+    taken  := map<str, bool>{}
+    # Who asks, for which hosts, for which Secret.
+    asked: list<(str, list<str>, str)>
+    if wishes.usual_pair != "" { asked.push(("the default certificate", [], wishes.usual_pair.clone())) }
+    for key in order.clone() {
+        found := w.ingresses.get(key.clone())
+        i     := nobody()
+        if found.is_some { i = found.value } else { continue }
+        for t in i.tls {
+            # Without a name, the default certificate has to do.
+            if t.1 != "" { asked.push(("ingress " + key.clone(), t.0, i.space.clone() + "/" + t.1)) }
+        }
+    }
+    for a in asked {
+        found := w.pairs.get(a.2.clone())
+        if !found.is_some {
+            out.problems.push(a.0 + ": there is no TLS secret " + a.2)
+            continue
+        }
+        p := Pair{cert: "", key: ""}
+        if found.is_some { p = found.value }
+        mark := keys::mark(&p.cert, &p.key)
+        why  := checked.get(mark.clone())
+        said := ""
+        if why.is_some { said = why.value } else {
+            said = check_pair(&p)
+            checked.put(mark.clone(), said.clone())
+        }
+        if said != "" {
+            out.problems.push(a.0 + ": secret " + a.2 + ": " + said)
+            continue
+        }
+        name := mark.slice(0, 32)
+        hosts: list<str>
+        wanted := a.1
+        if wanted.len() == 0 { wanted = names_in(&p) }
+        for h in wanted {
+            low := ascii::lower(h)
+            # The oldest Ingress has a host.
+            if !taken.get(low.clone()).is_some {
+                taken.put(low.clone(), true)
+                hosts.push(low.clone())
+            }
+            secure.put(low, true)
+        }
+        out.files.push((name.clone() + ".crt", p.cert.clone()))
+        out.files.push((name.clone() + ".key", p.key.clone()))
+        entries.push(object([("hosts", words(hosts)), ("cert", json.jstr(wishes.folder.clone() +
+                "/" + name.clone() + ".crt")),
+                ("key", json.jstr(wishes.folder.clone() + "/" + name + ".key"))]))
+    }
+    return entries, secure
+}
+
+# Says what is wrong with a certificate and its key, if anything.
+func check_pair(p: &Pair) str {
+    pair, e := keys::load(p.cert.clone(), p.key.clone(), [], keys::table())
+    if e != noerr { return e.to_str() }
+    return ""
+}
+
+# The names in a certificate.
+func names_in(p: &Pair) list<str> {
+    chain, e1 := keys::certificates(p.cert.clone())
+    if e1 != noerr { return [] }
+    c, e2 := x509::parse(chain[0].clone())
+    if e2 != noerr { return [] }
+    return c.hosts
+}
+
+# Whether one of the hosts that have a certificate covers host.
+func has_certificate(secure: &map<str, bool>, host: str) bool {
+    if secure.get(host.clone()).is_some { return true }
+    dot := ascii::find(host.clone(), ".")
+    return dot > 0 && secure.get("*" + host.slice(dot.clone(), host.len())).is_some
+}
+
+# Reads an annotation of ours that is a number.
+func note_number(
+    i:        &Ingress,
+    name:     str,
+    least:    int,
+    most:     int,
+    who:      str,
+    problems: &mut list<str>
+) int {
+    found := i.notes.get(prefix() + name.clone())
+    text  := ""
+    if found.is_some { text = found.value } else { return -1 }
+    n, e := strconv::atoi(text)
+    if e == noerr {
+        if n >= least && n <= most { return n }
+    }
+    problems.push(who + ": annotation " + prefix() + name + ": want a number from " +
+            least.to_str() + " to " + most.to_str())
+    return -1
+}
+
+# Builds the settings for what is in the cluster. checked remembers which certificates are good.
+func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err) {
+    out   := Built{settings: "", files: [], problems: [], ours: ours(w, wishes.controller.clone())}
+    order := out.ours.clone()
+    certs, secure := certificates(w, &order, wishes, checked, &mut out)
+    places   := endpoints(w)
+    services := map<str, json>{}
+    routes: list<json>
+    for key in order {
+        found := w.ingresses.get(key.clone())
+        i     := nobody()
+        if found.is_some { i = found.value } else { continue }
+        who := "ingress " + key.clone()
+        for name in sort::strs(i.notes.keys()) {
+            if str::starts_with(name.clone(), prefix()) {
+                short := name.slice(prefix().len(), name.len())
+                if short != "ssl-redirect" && short != "rewrite-prefix" && short !=
+                        "request-timeout-ms" && short != "retries" {
+                    out.problems.push(who.clone() + ": there is no annotation " + name)
+                }
+            }
+        }
+        limit := note_number(&i, "request-timeout-ms", 1, 86400000, who.clone(), &mut out.problems)
+        retries := note_number(&i, "retries", 0, 10, who.clone(), &mut out.problems)
+        turn := true
+        asked := i.notes.get(prefix() + "ssl-redirect")
+        if asked.is_some {
+            turn = asked.value != "false"
+            if asked.value != "false" && asked.value != "true" { out.problems.push(who.clone() + ": annotation " + prefix() + "ssl-redirect: want true or false") }
+        }
+        rewrite := ""
+        new     := i.notes.get(prefix() + "rewrite-prefix")
+        if new.is_some {
+            why := bad_path(new.value.clone())
+            if why != "" { out.problems.push(who.clone() + ": annotation " + prefix() + "rewrite-prefix: " + why) } else { rewrite = new.value }
+        }
+        all := i.paths.clone()
+        for b in i.rest.clone() { all.push(Path{host: "", path: "", exact: false, backend: b}) }
+        # One route for each host, with the rules in the order of the Ingress.
+        hosts: list<str>
+        rules := map<str, list<json>>{}
+        turns := map<str, list<json>>{}
+        for p in all {
+            why := if p.path == "" { "" } else { bad_path(p.path.clone()) }
+            if why != "" {
+                out.problems.push(who.clone() + ": path " + p.path + ": " + why)
+                continue
+            }
+            place   := i.space.clone() + "/" + p.backend.service.clone()
+            port    := ""
+            known   := false
+            s       := w.services.get(place.clone())
+            service := Service{ports: [], external: false, addresses: []}
+            if s.is_some { service = s.value }
+            if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.external {
+                out.problems.push(who.clone() + ": service " + place.clone() +
+                        " is of type ExternalName, which is not supported")
+            } else {
+                for x in service.ports.clone() {
+                    if (p.backend.port != "" && x.0 == p.backend.port) || (p.backend.port == "" &&
+                            x.1 == p.backend.number) {
+                        port = x.0
+                        known = true
+                    }
+                }
+                if !known { out.problems.push(who.clone() + ": service " + place.clone() + " has no port " + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })) }
+            }
+            # What has no service keeps its place, and answers 503.
+            title := place.clone() + ":" + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })
+            if !services.get(title.clone()).is_some {
+                list: list<json>
+                seen  := map<str, bool>{}
+                there := places.get(place + " " + port)
+                pods: list<str>
+                if there.is_some { pods = there.value }
+                if !known { pods = [] }
+                for a in sort::strs(pods) {
+                    if seen.get(a.clone()).is_some { continue }
+                    seen.put(a.clone(), true)
+                    list.push(object([("address", json.jstr(a))]))
+                }
+                services.put(title.clone(), object([("endpoints", json.jarr(list))]))
+            }
+            host := if p.host == "" { "*" } else { ascii::lower(p.host.clone()) }
+            fits := object([])
+            if p.path != "" { fits = object([(if p.exact { "path_exact" } else { "path" }, json.jstr(p.path.clone()))]) }
+            rule: list<(str, json)> = [("matches", json.jarr([fits.clone()])), ("backends",
+                    json.jarr([object([("service", json.jstr(title))])]))]
+            if rewrite != "" { rule.push(("rewrite", object([("prefix", json.jstr(rewrite.clone()))]))) }
+            if limit > 0 { rule.push(("timeouts", object([("request_ms", json::from_int(limit.clone()))]))) }
+            if retries > 0 { rule.push(("retry", object([("attempts", json::from_int(retries.clone()))]))) }
+            before := rules.get(host.clone())
+            list: list<json>
+            if before.is_some { list = before.value } else { hosts.push(host.clone()) }
+            list.push(object(rule))
+            rules.put(host.clone(), list)
+            # Who issues certificates asks for proof over plain HTTP.
+            proves := str::starts_with(p.path.clone(), "/.well-known/acme-challenge/")
+            if turn && !proves && wishes.https != "" && has_certificate(&secure, host.clone()) {
+                more: list<json>
+                had := turns.get(host.clone())
+                if had.is_some { more = had.value }
+                more.push(object([("matches", json.jarr([fits])), ("redirect", object([("scheme",
+                        json.jstr("https")), ("status", json::from_int(308))]))]))
+                turns.put(host, more)
+            }
+        }
+        for host in hosts {
+            title := if host == "*" { key.clone() } else { key.clone() + " " + host.clone() }
+            list  := rules.get(host.clone())
+            all_rules: list<json>
+            if list.is_some { all_rules = list.value }
+            route: list<(str, json)> = [("name", json.jstr(title.clone())), ("hosts",
+                    words([host.clone()])), ("one_label", json.jbool(true)), ("rules",
+                    json.jarr(all_rules))]
+            more := turns.get(host.clone())
+            if more.is_some {
+                route.push(("listeners", words(["https"])))
+                routes.push(object([("name", json.jstr(title + " to https")), ("hosts",
+                        words([host])), ("one_label", json.jbool(true)),
+                        ("listeners", words(["http"])), ("rules", json.jarr(more.value))]))
+            }
+            routes.push(object(route))
+        }
+    }
+    listeners: list<json>
+    if wishes.http != "" { listeners.push(object([("name", json.jstr("http")), ("address", json.jstr(wishes.http.clone()))])) }
+    if wishes.https != "" { listeners.push(object([("name", json.jstr("https")), ("address", json.jstr(wishes.https.clone())), ("protocol", json.jstr("https"))])) }
+    settings: list<(str, json)> = [("listeners", json.jarr(listeners)), ("certificates",
+            json.jarr(certs)), ("services", json.jobj(services)), ("routes", json.jarr(routes)),
+            ("admin", object([("address", json.jstr(wishes.admin.clone()))])),
+            ("log", object([("access", json.jstr(if wishes.access_log { "json" } else { "off" }))])),
+            ("limits", object([("connections", json::from_int(wishes.connections.clone()))])),
+            ("timeouts", object([("drain_ms", json::from_int(wishes.drain.clone()))]))]
+    text, e := json::stringify(object(settings))
+    if e != noerr { return out, e }
+    out.settings = text
+    return out, noerr
+}

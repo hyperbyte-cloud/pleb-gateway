@@ -1,0 +1,213 @@
+# Made by deploy/render.sh from the chart. kubectl apply -f pleb-gateway.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pleb-gateway
+  labels: {pod-security.kubernetes.io/enforce: restricted}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pleb-gateway
+  namespace: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pleb-gateway
+      app.kubernetes.io/instance: pleb-gateway
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pleb-gateway
+  namespace: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+rules:
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses, ingressclasses]
+  verbs: [list, watch]
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses/status]
+  verbs: [patch]
+- apiGroups: [""]
+  resources: [services, secrets]
+  verbs: [list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: pleb-gateway}
+subjects:
+- {kind: ServiceAccount, name: pleb-gateway, namespace: pleb-gateway}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pleb-gateway
+  namespace: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  ipFamilyPolicy: PreferDualStack
+  selector:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+  ports:
+  - name: http
+    port: 80
+    targetPort: http
+  - name: https
+    port: 443
+    targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pleb-gateway
+  namespace: pleb-gateway
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+spec:
+  replicas: 2
+  strategy:
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: pleb-gateway
+      app.kubernetes.io/instance: pleb-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pleb-gateway
+        app.kubernetes.io/instance: pleb-gateway
+        app.kubernetes.io/version: "0.2.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9900"
+    spec:
+      serviceAccountName: pleb-gateway
+      # Only kube gets the credentials, below.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: ScheduleAnyway
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: pleb-gateway
+            app.kubernetes.io/instance: pleb-gateway
+      containers:
+      - name: gateway
+        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.2.0"
+        imagePullPolicy: IfNotPresent
+        args: [serve, --config, /run/pleb-gateway/gateway.json, --watch]
+        ports:
+        - {name: http, containerPort: 8080}
+        - {name: https, containerPort: 8443}
+        - {name: admin, containerPort: 9900}
+        # It has no admin address before there are settings, for which it needs the API.
+        startupProbe:
+          httpGet: {path: /healthz, port: admin}
+          periodSeconds: 1
+          failureThreshold: 300
+        readinessProbe:
+          httpGet: {path: /readyz, port: admin}
+          periodSeconds: 2
+          failureThreshold: 2
+        livenessProbe:
+          httpGet: {path: /healthz, port: admin}
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 6
+        resources:
+          limits:
+            memory: 512Mi
+          requests:
+            cpu: 100m
+            memory: 64Mi
+        securityContext: &locked
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: settings, mountPath: /run/pleb-gateway, readOnly: true}
+      - name: kube
+        image: "ghcr.io/hyperbyte-cloud/pleb-gateway:0.2.0"
+        imagePullPolicy: IfNotPresent
+        args:
+        - kube
+        - --controller=pleb-gateway.hyperbyte.cloud/ingress
+        - --publish-service=pleb-gateway/pleb-gateway
+        - --connections=10000
+        - --drain-ms=10000
+        resources:
+          limits:
+            cpu: 500m
+            memory: 256Mi
+          requests:
+            cpu: 10m
+            memory: 32Mi
+        securityContext: *locked
+        volumeMounts:
+        - {name: settings, mountPath: /run/pleb-gateway}
+        - {name: credentials, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+      # In memory, as it holds private keys.
+      - name: settings
+        emptyDir: {medium: Memory, sizeLimit: 64Mi}
+      - name: credentials
+        projected:
+          sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 3607}
+          - configMap:
+              name: kube-root-ca.crt
+              items: [{key: ca.crt, path: ca.crt}]
+---
+apiVersion: networking.k8s.io/v1
+kind: IngressClass
+metadata:
+  name: pleb
+  labels:
+    app.kubernetes.io/name: pleb-gateway
+    app.kubernetes.io/instance: pleb-gateway
+    app.kubernetes.io/version: "0.2.0"
+spec:
+  controller: pleb-gateway.hyperbyte.cloud/ingress

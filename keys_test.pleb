@@ -1,3 +1,4 @@
+import std/crypto/p256
 import std/os
 import std/str
 import std/testing
@@ -12,26 +13,31 @@ func read(name: str) str {
 }
 
 func fails_with(t: &mut testing::T, label: str, cert: str, key: str, want: str) {
-    pair, problem := keys::load(cert, key, ["a.test"])
+    pair, problem := keys::load(cert, key, ["a.test"], p256::tables())
     testing::assert_true(t, label.clone() + " fails", problem != noerr && pair.key.len() == 0)
     testing::assert_eq_str(t, label, problem.to_str(), want)
 }
 
 func test_loads_what_openssl_writes() err {
     t := testing::new("keys load")
-    p8, e := keys::load(read("a.pem"), read("a.key.pem"), ["a.test"])
+    p8, e := keys::load(read("a.pem"), read("a.key.pem"), ["a.test"], p256::tables())
     testing::assert_true(&mut t, "pkcs8", e == noerr)
     testing::assert_eq_int(&mut t, "key length", p8.key.len(), 32)
     testing::assert_eq_int(&mut t, "chain length", p8.chain.len(), 2)
     testing::assert_true(&mut t, "hosts", p8.hosts.len() == 1 && p8.hosts[0] == "a.test")
-    s1, f := keys::load(read("a.pem"), read("a.sec1.pem"), ["a.test"])
+    s1, f := keys::load(read("a.pem"), read("a.sec1.pem"), ["a.test"], p256::tables())
     testing::assert_true(&mut t, "sec1", f == noerr)
     testing::assert_eq_bytes(&mut t, "same key", &s1.key, &p8.key)
     crlf, g := keys::load(str::replace_all(read("a.pem"), str::newline(), str::cr() +
             str::newline()),
-            read("a.key.pem"), ["a.test"])
+            read("a.key.pem"), ["a.test"], p256::tables())
     testing::assert_true(&mut t, "windows line endings", g == noerr)
     testing::assert_eq_int(&mut t, "windows chain", crlf.chain.len(), 2)
+    for name in ["rsa.key.pem", "rsa1.key.pem"] {
+        r, h := keys::load(read("rsa.pem"), read(name.clone()), ["a.test"], p256::tables())
+        testing::assert_true(&mut t, name, h == noerr && r.key.len() == 0 && r.rsa.public.size ==
+                256)
+    }
     return testing::finish(&t)
 }
 
@@ -39,9 +45,13 @@ func test_says_what_is_wrong() err {
     t           := testing::new("keys errors")
     a           := read("a.pem")
     k           := read("a.key.pem")
-    unsupported := "keys: only ECDSA P-256 private keys are supported"
-    fails_with(&mut t, "rsa pkcs8", read("rsa.pem"), read("rsa.key.pem"), unsupported.clone())
-    fails_with(&mut t, "rsa pkcs1", read("rsa.pem"), read("rsa1.key.pem"), unsupported.clone())
+    unsupported := "keys: only RSA and ECDSA P-256 private keys are supported"
+    foreign     := "keys: the private key does not belong to the certificate"
+    fails_with(&mut t, "rsa key, other certificate", a.clone(), read("rsa.key.pem"),
+            foreign.clone())
+    fails_with(&mut t, "small rsa key", read("rsa.pem"), read("small.key.pem"),
+            "rsa: want a key of 2048 to 4096 bits, in steps of 128")
+    fails_with(&mut t, "other rsa key", read("rsa.pem"), read("rsa3072.key.pem"), foreign)
     fails_with(&mut t, "p384", a.clone(), read("p384.key.pem"), unsupported)
     fails_with(&mut t, "other key", a.clone(), read("wild.key.pem"),
             "keys: the private key does not belong to the certificate")

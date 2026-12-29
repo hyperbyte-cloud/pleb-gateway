@@ -117,7 +117,7 @@ func test_names_the_mistake() err {
             "certificates[0].cert: cannot read testdata/none.pem"),
             ("testdata/a.key.pem", "testdata/wild.key.pem",
             "certificates[0]: keys: the private key does not belong to the certificate"),
-            ("[{ hosts = ['a.test'], cert = 'testdata/a.pem', key = 'testdata/a.key.pem' }]", "[]",
+            ("certificates = [{ hosts = ['a.test'], cert = 'testdata/a.pem', key = 'testdata/a.key.pem' }]", "",
             "certificates: https needs at least one"),
             ("[limits]", "[log]" + str::newline() + "access = 'text'" + str::newline() + "[limits]",
             "log.access: want json or off"),
