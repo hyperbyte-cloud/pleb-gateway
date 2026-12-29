@@ -54,6 +54,28 @@ retry = { attempts = 2 }</code></pre>
   <p class="notice"><strong>Not for real traffic yet.</strong> The cryptography is new, partly in machine code, and nobody independent has reviewed it. Please don't use it with real keys or on the internet.</p>
 </div>
 
+<section id="live"><div class="wrap">
+  <div class="head"><h2>Make the line go up</h2><p>This is a pleb-gateway on a real server, and these are its requests, by its own count. Send it some and watch.</p></div>
+  <div class="live">
+    <div class="panel">
+      <div class="bar"><span>Terminal</span></div>
+<pre><code class="sh"># One request
+curl https://live.pleb-gateway.hyperbyte.cloud:8443
+
+# Twenty of them
+for i in $(seq 20); do
+  curl -s https://live.pleb-gateway.hyperbyte.cloud:8443
+done</code></pre>
+    </div>
+    <figure class="graph" data-from="https://live.pleb-gateway.hyperbyte.cloud:8443/rps.json">
+      <figcaption><span><strong class="figure" data-now>–</strong> requests per second now</span><span class="meta" data-more></span></figcaption>
+      <div class="plot"><svg role="img" aria-label="Requests per second over the last minute"></svg><p class="said" data-said>Waiting for the first numbers.</p></div>
+      <noscript><p class="small">The graph needs JavaScript. The same numbers are at the address above, under /rps.json.</p></noscript>
+    </figure>
+  </div>
+  <p class="small">Please be gentle: it has a small share of a machine that does other work, and slows down when that is used up. It keeps no log of who asks. What this page asks for is not counted.</p>
+</div></section>
+
 <section><div class="wrap">
   <div class="head"><h2>What it does</h2></div>
   <div class="cells">
