@@ -244,12 +244,12 @@ Full speed is not what most gateways do all day. So this is what each needs for 
 {{cost}}
 One vCPU is one hardware thread kept busy all the time. Memory that processes share is counted once.
 ### What the numbers say
-- **HTTPS** is 8 to 27% ahead of nginx, except for 100 KB uploads, where it is 3% behind.
-- **Plain HTTP** is close to nginx. nginx is 3% ahead with 1,000 connections, and needs 4% less processor time for new connections.
-- **HTTP/2** came later and is not in the charts. For small answers over HTTPS it does 20 to 24% fewer requests than nginx, and for 100 KB answers about as many.
+- **HTTPS** is 5 to 30% ahead of nginx, except for 100 KB uploads, where it is 2% behind.
+- **Plain HTTP** is within 5% of nginx. nginx is 3 to 4% ahead for small answers with 128 connections or more, and needs 5% less processor time for new connections.
+- **HTTP/2** is where nginx is clearly faster: pleb-gateway does 14 to 24% fewer requests with small answers. With 100 KB answers they are level.
 - **With 1,000 host names or with access logs on,** nginx does better in a few more tests. That comes from earlier runs without Traefik.
-- **Traefik** is ahead in one test, new HTTPS connections, by 1% and with more processor time.
-All of it was measured on 28 December 2026 on an AMD EPYC 7413, in containers on the loopback interface, with one backend. The numbers are medians of five rounds. Access logs were off for all, and metrics on for pleb-gateway only. A real network, other processors, and features that the others have and this has not would all give other numbers. The script and every round are in [bench](https://github.com/hyperbyte-cloud/pleb-gateway/tree/main/bench).
+- **Traefik** is ahead in one test, new HTTPS connections, by 3% and with more processor time. In the others pleb-gateway does 1.3 to 3.6 times as many requests.
+All of it was measured on 29 December 2026 with pleb-gateway 0.4.0 on an AMD EPYC 7413, in containers on the loopback interface, with one backend. The numbers are medians of five rounds. Access logs were off for all, and metrics on for pleb-gateway only. A real network, other processors, and features that the others have and this has not would all give other numbers. The script and every round are in [bench](https://github.com/hyperbyte-cloud/pleb-gateway/tree/main/bench).
 ## Standards
 | | Mandatory rules | Recommended rules |
 |---|---|---|

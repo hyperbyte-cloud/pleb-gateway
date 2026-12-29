@@ -160,3 +160,4 @@ footer span { margin-right: auto; }
   pre { font-size: 12px; padding: 16px; }
   th, td { padding: 11px 14px; }
 }
+.charts.two>.chart:last-child:nth-child(odd){grid-column:1/-1}

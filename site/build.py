@@ -2,8 +2,9 @@
 import re,html
 # The medians of all rounds, from the output of bench/run.sh.
 import collections,json,statistics
-DATA='bench/history/2026-12-28.jsonl'
-REST='bench/history/2026-12-28-rest.jsonl'
+DATA='bench/history/2026-12-29.jsonl'
+REST='bench/history/2026-12-29-rest.jsonl'
+H2='bench/history/2026-12-29-h2.jsonl'
 SERVERS=['pleb-gateway','nginx','traefik']
 SHOWN={'pleb-gateway':'pleb-gateway','nginx':'nginx','traefik':'Traefik'}
 NAMES={'keep/11':'11-byte answers','keep/1024':'1 KB answers','keep/102400':'100 KB answers','post/1024':'1 KB uploads','post/102400':'100 KB uploads','new/11':'a new connection each time'}
@@ -12,12 +13,14 @@ def read(path):
     for l in open(path):
         r=json.loads(l); out[r['Test'],r['Name']].append(r)
     return out
-runs,rest=read(DATA),read(REST)
+runs,rest,two=read(DATA),read(REST),read(H2)
 TESTS=list(dict.fromkeys(t for t,_ in runs))
+TESTS2=list(dict.fromkeys(t for t,_ in two))
+runs.update(two)
 def median(test,server,key): return statistics.median(r[key] for r in runs[test,server])
 def test_title(test):
-    scheme,kind,conns=test.split(); n=int(conns[1:])
-    return f'{scheme.upper()}, {NAMES[kind]}', f'{n:,} connection'+'s'*(n>1)
+    scheme,kind,conns,*at_once=test.split(); n=int(conns[1:]); m=int(at_once[0][1:]) if at_once else 1
+    return f'{"HTTP/2" if scheme=="h2" else scheme.upper()}, {NAMES[kind]}', f'{n:,} connection'+'s'*(n>1)+(f', {m} requests at once on each' if m>1 else '')
 # Bars for one test, on a scale of their own that starts at 0.
 def bars(name,note,values,unit,more=None):
     top=max(values.values()); out=''
@@ -33,9 +36,9 @@ def cost():
     return '<div class="charts two">'+'\n'.join([bars('Processors, HTTPS','vCPUs busy, less is better',at('https','CPUs'),'vCPUs'),bars('Memory, HTTPS','less is better',at('https','MB'),'MB'),
         bars('Processors, plain HTTP','vCPUs busy, less is better',at('http','CPUs'),'vCPUs'),bars('Memory, plain HTTP','less is better',at('http','MB'),'MB')])+'</div>'
 def speed():
-    out='<div class="charts two">'+'\n'.join(chart(t) for t in TESTS)+'</div>\n'
+    out='<div class="charts two">'+'\n'.join(chart(t) for t in TESTS)+'</div>\n<h3>HTTP/2, over TLS</h3>\n<div class="charts two">'+'\n'.join(chart(t) for t in TESTS2)+'</div>\n'
     out+='<details><summary>The same as a table, with requests per second of processor time</summary><div class="table"><table class="numbers"><thead><tr><th>Test</th>'+''.join(f'<th>{SHOWN[s]}</th><th>per CPU s</th>' for s in SERVERS)+'</tr></thead><tbody>\n'
-    for t in TESTS: out+=f'<tr><td>{", ".join(test_title(t))}</td>'+''.join(f'<td>{median(t,s,"RPS"):,.0f}</td><td>{median(t,s,"PerCPU"):,.0f}</td>' for s in SERVERS)+'</tr>\n'
+    for t in TESTS+TESTS2: out+=f'<tr><td>{", ".join(test_title(t))}</td>'+''.join(f'<td>{median(t,s,"RPS"):,.0f}</td><td>{median(t,s,"PerCPU"):,.0f}</td>' for s in SERVERS)+'</tr>\n'
     return out+'</tbody></table></div></details>'
 def md(t):
     t=html.escape(t,quote=False); t=re.sub(r'`([^`]+)`',r'<code>\1</code>',t); t=re.sub(r'\*\*([^*]+)\*\*',r'<strong>\1</strong>',t)
@@ -70,7 +73,7 @@ while i<len(L):
     elif l.strip(): body.append(f'<p>{md(l)}</p>')
     i+=1
 idx=open('site/index.html').read()
-HOME=['https keep/11 x128','https keep/102400 x32','https new/11 x32','http keep/11 x128','http keep/11 x1000','http new/11 x32']
+HOME=['https keep/11 x128','https keep/102400 x32','https new/11 x32','http keep/11 x128','http keep/11 x1000','http new/11 x32','h2 keep/11 x128 m1','h2 keep/11 x128 m10','h2 keep/102400 x32 m4']
 a,b=idx.index('<!-- charts -->'),idx.index('<!-- /charts -->')
 idx=idx[:a]+'<!-- charts -->\n<div class="charts">'+'\n'.join(chart(t) for t in HOME)+'</div>\n'+idx[b:]
 a,b=idx.index('<!-- cost -->'),idx.index('<!-- /cost -->')
