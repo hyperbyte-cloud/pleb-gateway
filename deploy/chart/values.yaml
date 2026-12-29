@@ -30,6 +30,10 @@ publishAddresses: []
 # "namespace/name" of a TLS secret, for clients that ask for a host without a certificate of its own.
 defaultCertificate: ""
 
+# Whether Ingresses may use services of type ExternalName. Whoever can create a service can then make the gateway connect
+# to anything that it can reach.
+externalNames: false
+
 # One line of JSON for each request, on standard output.
 accessLog: false
 

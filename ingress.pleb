@@ -1,4 +1,5 @@
 import std/bytes
+import std/crypto/sha256
 import std/encoding/base64
 import std/encoding/json
 import std/sort
@@ -54,8 +55,9 @@ struct Class {
 
 struct Service {
     # Names and numbers of its ports.
-    ports:     list<(str, int)>,
-    external:  bool,
+    ports: list<(str, int)>,
+    # The name that one of type ExternalName stands for.
+    outside:   str,
     addresses: list<(str, str)>,
 }
 
@@ -69,6 +71,8 @@ struct Slice {
 struct Pair {
     cert: str,
     key:  str,
+    # The authority that it comes from, if the secret says.
+    ca: str,
 }
 
 # Everything that we know about the cluster, by "namespace/name".
@@ -90,6 +94,10 @@ struct Wishes {
     connections: int,
     # The Secret for clients that ask for a host without a certificate, or an empty name.
     usual_pair: str,
+    # Whether services of type ExternalName are allowed.
+    outside: bool,
+    # Whether this system has the usual authorities.
+    usual: bool,
     # Where the certificates go.
     folder: str,
 }
@@ -101,6 +109,16 @@ struct Built {
     problems: list<str>,
     # The Ingresses that are ours.
     ours: list<str>,
+}
+
+# What the annotations of an Ingress say about TLS to its backends.
+struct Backing {
+    on:   bool,
+    name: str,
+    # The file with the authorities, or an empty text for the usual ones.
+    ca: str,
+    # What was asked for can't be had. Then nothing is sent, as anything less would be a surprise.
+    broken: bool,
 }
 
 func nobody() Ingress {
@@ -194,9 +212,11 @@ func read_class(value: &json) Class {
 }
 
 func read_service(value: &json) Service {
-    out := Service{ports: [], external: kubeapi::text_at(value.clone(), ["spec", "type"]) ==
-            "ExternalName",
-            addresses: read_addresses(value)}
+    out := Service{ports: [], outside: "", addresses: read_addresses(value)}
+    if kubeapi::text_at(value.clone(), ["spec", "type"]) == "ExternalName" {
+        out.outside = str::trim_suffix(kubeapi::text_at(value.clone(), ["spec", "externalName"]),
+                ".")
+    }
     for p in kubeapi::list_at(value.clone(), ["spec", "ports"]) {
         protocol := kubeapi::text_at(p.clone(), ["protocol"])
         if protocol != "" && protocol != "TCP" { continue }
@@ -239,7 +259,8 @@ func opened(text: str) str {
 
 func read_pair(value: &json) Pair {
     return Pair{cert: opened(kubeapi::text_at(value.clone(), ["data", "tls.crt"])),
-            key: opened(kubeapi::text_at(value.clone(), ["data", "tls.key"]))}
+            key: opened(kubeapi::text_at(value.clone(), ["data", "tls.key"])),
+            ca: opened(kubeapi::text_at(value.clone(), ["data", "ca.crt"]))}
 }
 
 # Whether an Ingress is for us.
@@ -358,7 +379,7 @@ func certificates(
             out.problems.push(a.0 + ": there is no TLS secret " + a.2)
             continue
         }
-        p := Pair{cert: "", key: ""}
+        p := Pair{cert: "", key: "", ca: ""}
         if found.is_some { p = found.value }
         mark := keys::mark(&p.cert, &p.key)
         why  := checked.get(mark.clone())
@@ -437,6 +458,53 @@ func note_number(
     return -1
 }
 
+func note(i: &Ingress, name: str) str {
+    found := i.notes.get(prefix() + name)
+    if found.is_some { return found.value }
+    return ""
+}
+
+func read_backing(w: &World, i: &Ingress, wishes: &Wishes, who: str, out: &mut Built) Backing {
+    b     := Backing{on: false, name: note(i, "backend-tls-name"), ca: "", broken: false}
+    asked := note(i, "backend-tls")
+    if asked == "" || asked == "false" { return b }
+    if asked != "true" {
+        out.problems.push(who + ": annotation " + prefix() + "backend-tls: want true or false")
+        b.broken = true
+        return b
+    }
+    b.on = true
+    if b.name != "" && !config::is_name(b.name.clone()) {
+        out.problems.push(who.clone() + ": annotation " + prefix() +
+                "backend-tls-name: want the name of a host")
+        b.broken = true
+    }
+    secret := note(i, "backend-tls-secret")
+    if secret == "" {
+        if !wishes.usual {
+            out.problems.push(who + ": annotation " + prefix() +
+                    "backend-tls: this system has no list of authorities, so name a secret")
+            b.broken = true
+        }
+        return b
+    }
+    found := w.pairs.get(i.space.clone() + "/" + secret.clone())
+    pem   := ""
+    if found.is_some { pem = found.value.ca }
+    trusted, e := x509::roots(pem.clone())
+    if e != noerr {
+        out.problems.push(who + ": annotation " + prefix() +
+                "backend-tls-secret: there is no TLS secret " + secret +
+                " with a ca.crt that can be used")
+        b.broken = true
+        return b
+    }
+    name := sha256::hex_str(pem.clone()).slice(0, 32) + "-ca.crt"
+    out.files.push((name.clone(), pem))
+    b.ca = wishes.folder.clone() + "/" + name
+    return b
+}
+
 # Builds the settings for what is in the cluster. checked remembers which certificates are good.
 func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err) {
     out   := Built{settings: "", files: [], problems: [], ours: ours(w, wishes.controller.clone())}
@@ -453,7 +521,8 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         for name in sort::strs(i.notes.keys()) {
             if str::starts_with(name.clone(), prefix()) {
                 short := name.slice(prefix().len(), name.len())
-                if short != "ssl-redirect" && short != "rewrite-prefix" && short !=
+                if !str::starts_with(short.clone(), "backend-tls") && short != "ssl-redirect" &&
+                        short != "rewrite-prefix" && short !=
                         "request-timeout-ms" && short != "retries" {
                     out.problems.push(who.clone() + ": there is no annotation " + name)
                 }
@@ -475,6 +544,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         }
         all := i.paths.clone()
         for b in i.rest.clone() { all.push(Path{host: "", path: "", exact: false, backend: b}) }
+        backing := read_backing(w, &i, wishes, who.clone(), &mut out)
         # One route for each host, with the rules in the order of the Ingress.
         hosts: list<str>
         rules := map<str, list<json>>{}
@@ -488,37 +558,56 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             place   := i.space.clone() + "/" + p.backend.service.clone()
             port    := ""
             known   := false
+            number  := p.backend.number.clone()
             s       := w.services.get(place.clone())
-            service := Service{ports: [], external: false, addresses: []}
+            service := Service{ports: [], outside: "", addresses: []}
             if s.is_some { service = s.value }
-            if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.external {
+            if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.outside != "" && !wishes.outside {
                 out.problems.push(who.clone() + ": service " + place.clone() +
-                        " is of type ExternalName, which is not supported")
+                        " is of type ExternalName, which is not allowed here")
             } else {
                 for x in service.ports.clone() {
                     if (p.backend.port != "" && x.0 == p.backend.port) || (p.backend.port == "" &&
                             x.1 == p.backend.number) {
                         port = x.0
+                        number = x.1
                         known = true
                     }
                 }
+                if service.outside != "" && number > 0 { known = true }
                 if !known { out.problems.push(who.clone() + ": service " + place.clone() + " has no port " + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })) }
             }
             # What has no service keeps its place, and answers 503.
             title := place.clone() + ":" + (if p.backend.port != "" { p.backend.port.clone() } else { p.backend.number.to_str() })
+            # Who the backends have to be.
+            name := if service.outside != "" { "" } else { p.backend.service.clone() + "." + i.space.clone() + ".svc" }
+            if backing.name != "" { name = backing.name.clone() }
+            if backing.on { title = title + " as " + name.clone() + " by " + backing.ca.clone() }
+            if backing.broken { title = title + " not as asked" }
             if !services.get(title.clone()).is_some {
                 list: list<json>
                 seen  := map<str, bool>{}
                 there := places.get(place + " " + port)
                 pods: list<str>
                 if there.is_some { pods = there.value }
-                if !known { pods = [] }
+                if known && service.outside != "" {
+                    pods = []
+                    if config::is_name(service.outside.clone()) { pods.push(service.outside.clone() + ":" + number.to_str()) }
+                }
+                if !known || backing.broken || (service.outside != "" && !wishes.outside) { pods = [] }
                 for a in sort::strs(pods) {
                     if seen.get(a.clone()).is_some { continue }
                     seen.put(a.clone(), true)
                     list.push(object([("address", json.jstr(a))]))
                 }
-                services.put(title.clone(), object([("endpoints", json.jarr(list))]))
+                entry: list<(str, json)> = [("endpoints", json.jarr(list))]
+                if backing.on && !backing.broken {
+                    tls: list<(str, json)>
+                    if name != "" { tls.push(("name", json.jstr(name))) }
+                    if backing.ca != "" { tls.push(("ca", json.jstr(backing.ca.clone()))) }
+                    entry.push(("tls", object(tls)))
+                }
+                services.put(title.clone(), object(entry))
             }
             host := if p.host == "" { "*" } else { ascii::lower(p.host.clone()) }
             fits := object([])

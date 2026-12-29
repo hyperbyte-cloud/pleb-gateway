@@ -70,7 +70,10 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/rewrite-prefix` | What replaces the path of the rule | |
 | `pleb-gateway.hyperbyte.cloud/request-timeout-ms` | Time for a whole request | none |
 | `pleb-gateway.hyperbyte.cloud/retries` | How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS | `"0"` |
-Annotations of other ingresses are ignored. ExternalName services are not supported.
+| `pleb-gateway.hyperbyte.cloud/backend-tls` | Whether to speak HTTPS to the pods | `"false"` |
+| `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
+| `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
+Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 | Value of the chart | Meaning | Default |
 |---|---|---|
 | `replicas` | How many pods | 2 |
@@ -80,6 +83,7 @@ Annotations of other ingresses are ignored. ExternalName services are not suppor
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
 | `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
 | `accessLog` | One line of JSON for each request | `false` |
+| `externalNames` | Whether services of type ExternalName may be used | `false` |
 | `drainSeconds` | How long a pod goes on taking connections once it is told to stop | 10 |
 | `resources`, `autoscaling`, `podDisruptionBudget`, `tolerations` and more | As usual: see `helm show values` | |
 ### How it runs
@@ -96,7 +100,7 @@ A 404 means that no rule fits, and a 503 that the service has no ready endpoints
 @@ Configure
 ## The settings file | Settings file
 The file is TOML if its name ends in `.toml`, or JSON of the same shape if it ends in `.json`. A setting that doesn't exist is an error, and every message names the place, such as `routes[0].rules[1].retry.on`. TOML floats, dates and strings over several lines are not supported.
-Addresses are an IP address and a port: `10.0.0.1:80` or `[2001:db8::1]:80`. Names from DNS don't work yet.
+Addresses are an IP address and a port: `10.0.0.1:80` or `[2001:db8::1]:80`. Endpoints of services can also have names.
 ## Listeners and certificates | Listeners
 ```toml
 [[listeners]]
@@ -129,9 +133,12 @@ health = { path = "/healthz" }
 | Setting | Meaning | Default |
 |---|---|---|
 | `endpoints` | `address` and `weight`. Weight 0 gets no requests | weight 1 |
+| `tls` | Speak HTTPS to the endpoints. `name` is who they have to be, by default the name or address of each endpoint. `ca` is a PEM file with the authorities to trust, by default the system's | plain HTTP |
 | `health.path` | Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough | |
 | `health.interval_ms` | How often to check | 5000 |
 | `health.timeout_ms` | How long to wait for an answer | 2000 |
+An endpoint can be a name, such as `api.internal:8080`. It stands for all addresses of that name, which are looked up again when they expire, without dropping requests. If a lookup fails, the last addresses stay in use.
+**Certificates of backends are always checked**, and there is no setting to skip that. For an authority of your own, set `ca`: `tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }`. `tls = {}` takes the defaults. Backends need TLS 1.3.
 Without `health` there are no checks. With it, three failures in a row take an endpoint out, and two passes bring it back. If all are out, requests get a 503.
 Even without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.
 ## Routes
@@ -237,7 +244,7 @@ All of it was measured on 28 December 2026 on an AMD EPYC 7413, in containers on
 These are our own tests of RFC 9110, 9112 and 8446, in `compliance`. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.
 ## Limits
 - **The cryptography has had no independent review.** It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.
-- There is no HTTP/2, no encryption to backends, no authentication and no rate limiting yet.
+- There is no HTTP/2, no authentication and no rate limiting yet.
 - `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.
 - Each thread keeps about 1 MB of memory for reuse.

@@ -18,6 +18,7 @@ import metrics
 import route
 import tls13
 import upstream
+import wire
 
 # What became of waiting for a peer.
 const ready  = 0
@@ -286,60 +287,11 @@ func within(wait: int, until: int) int {
 
 func is_past(until: int) bool { return until > 0 && upstream::now_ms() >= until }
 
-# Sends all of data, as long as the peer takes some of it every wait milliseconds.
-func send(conn: &net::TcpConn, data: &list<byte>, wait: int) err {
-    sent, full, problem := net::tcp_write_nb(conn, data.clone())
-    if problem != noerr { return problem }
-    if sent == data.len() { return noerr }
-    none: list<byte>
-    return send_both(conn, &none, data, sent, data.len(), wait.clone())
-}
-
-# Sends first and then data[from..to].
-func send_both(
-    conn:  &net::TcpConn,
-    first: &list<byte>,
-    data:  &list<byte>,
-    from:  int,
-    to:    int,
-    wait:  int
-) err {
-    head := first.clone()
-    for {
-        sent, full, e1 := net::tcp_write_two_nb(conn, &head, data, from.clone(), to.clone())
-        if e1 != noerr { return e1 }
-        if sent == head.len() + to - from { return noerr }
-        if sent < head.len() { head = head.slice(sent.clone(), head.len()) } else {
-            from = from + sent - head.len()
-            head = []
-        }
-        events, e2 := net::poll_fd(conn.fd.clone(), net::poll_out(), wait.clone())
-        if e2 != noerr { return e2 }
-        if events == 0 { return error("proxy: the peer stopped reading") }
-    }
-}
-
-# Waits up to wait milliseconds for something to read, and reads it. With 0 it only looks.
-func receive(conn: &net::TcpConn, wait: int) (list<byte>, int) {
-    for {
-        if wait > 0 {
-            events, e1 := net::poll_fd(conn.fd.clone(), net::poll_in(), wait.clone())
-            if e1 != noerr { return [], broken }
-            if events == 0 { return [], late }
-        }
-        data, empty, eof, e2 := net::tcp_read_nb(conn, 65536)
-        if e2 != noerr { return [], broken }
-        if eof { return [], ended }
-        if !empty { return data, ready }
-        if wait == 0 { return [], late }
-    }
-}
-
 # Adds what the client sends next to its buffer, if that comes within limit milliseconds. Answers the TLS
 # handshake along the way.
 func fill(c: &mut Client, limit: int, wait: int) int {
     if !c.tls {
-        data, got := receive(&c.conn, limit.clone())
+        data, got := wire::receive(&c.conn, limit.clone())
         if got != ready { return got }
         if c.logged { c.received = c.received + data.len() }
         if c.buf.len() == 0 { c.buf = data } else { http1::append_all(&mut c.buf, &data) }
@@ -349,13 +301,13 @@ func fill(c: &mut Client, limit: int, wait: int) int {
     deadline := upstream::now_ms() + limit
     left     := limit
     for {
-        data, got := receive(&c.conn, left.clone())
+        data, got := wire::receive(&c.conn, left.clone())
         if got != ready { return got }
         c.heard = true
         out, plain, problem := tls13::feed(&mut c.link, &mut data)
         failed := problem != noerr
         if out.len() > 0 {
-            e1 := send(&c.conn, &out, wait.clone())
+            e1 := wire::send(&c.conn, &out, wait.clone())
             if e1 != noerr { return broken }
         }
         if failed { return broken }
@@ -372,7 +324,7 @@ func fill(c: &mut Client, limit: int, wait: int) int {
 
 func reply(c: &mut Client, data: list<byte>, wait: int) err {
     if c.logged { c.sent = c.sent + data.len() }
-    if !c.tls { return send(&c.conn, &data, wait.clone()) }
+    if !c.tls { return wire::send(&c.conn, &data, wait.clone()) }
     none: list<byte>
     if c.logged { c.sent = c.sent - data.len() }
     return reply_both(c, &none, &data, 0, data.len(), wait.clone())
@@ -388,10 +340,10 @@ func reply_both(
     wait:  int
 ) err {
     if c.logged { c.sent = c.sent + first.len() + to - from }
-    if !c.tls { return send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
+    if !c.tls { return wire::send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
     out, problem := tls13::write(&mut c.link, first, data, from.clone(), to.clone())
     if problem != noerr { return problem }
-    return send(&c.conn, &out, wait.clone())
+    return wire::send(&c.conn, &out, wait.clone())
 }
 
 # Says goodbye. Closing with unread bytes from the client would reset the connection, and could cost it our last
@@ -400,7 +352,7 @@ func hang_up(c: &mut Client) {
     if c.tls && tls13::established(&c.link) {
         bye, e1 := tls13::close_notify(&mut c.link)
         if e1 != noerr { return }
-        e2 := send(&c.conn, &bye, 1000)
+        e2 := wire::send(&c.conn, &bye, 1000)
         if e2 != noerr { return }
     }
     if !c.unread && c.buf.len() == 0 { return }
@@ -410,7 +362,7 @@ func hang_up(c: &mut Client) {
     for {
         left := deadline - upstream::now_ms()
         if left <= 0 { return }
-        data, got := receive(&c.conn, left.clone())
+        data, got := wire::receive(&c.conn, left.clone())
         if got != ready { return }
     }
 }
@@ -483,14 +435,17 @@ func last_chunk() list<byte> { return ("0" + http1::crlf() + http1::crlf()).byte
 
 # Waits for the client or the backend to send something. Returns whether the backend did, and what became of
 # the wait.
-func backend_speaks(client_fd: int, backend: &net::TcpConn, wait: int) (bool, int) {
-    fds    := [backend.fd.clone(), client_fd]
+func backend_speaks(client_fd: int, backend: &mut wire::Wire, wait: int) (bool, int) {
+    fds    := [backend.tcp.fd.clone(), client_fd]
     events := [net::poll_in(), net::poll_in()]
-    seen, problem := net::poll_many(fds.clone(), events.clone(), wait.clone())
-    if problem != noerr || seen.len() != 2 { return false, broken }
-    if seen[0] != 0 { return true, ready }
-    if seen[1] == 0 { return false, late }
-    return false, ready
+    for {
+        if backend.ahead.len() > 0 { return true, ready }
+        seen, problem := net::poll_many(fds.clone(), events.clone(), wait.clone())
+        if problem != noerr || seen.len() != 2 { return false, broken }
+        if seen[0] != 0 && wire::speaks(backend) { return true, ready }
+        if seen[1] != 0 { return false, ready }
+        if seen[0] == 0 { return false, late }
+    }
 }
 
 # Passes the request's body on, after head, which is what to send first. What there is of it so far starts at
@@ -498,7 +453,7 @@ func backend_speaks(client_fd: int, backend: &net::TcpConn, wait: int) (bool, in
 # to refuse the request with, -1 for none.
 func upload(
     c:       &mut Client,
-    backend: &net::TcpConn,
+    backend: &mut wire::Wire,
     h:       &http1::Head,
     head:    list<byte>,
     from:    int,
@@ -515,7 +470,7 @@ func upload(
                 have := c.buf.len() - from
                 take := if left < have { left.clone() } else { have }
                 if take > 4096 {
-                    problem := send_both(backend, &out, &c.buf, from.clone(), from + take,
+                    problem := wire::put(backend, &out, &c.buf, from.clone(), from + take,
                             within(wait.clone(), until.clone()))
                     if problem != noerr { return 1 }
                     out = []
@@ -539,7 +494,7 @@ func upload(
             }
         }
         if out.len() > 0 {
-            problem := send(backend, &out, within(wait.clone(), until.clone()))
+            problem := wire::put(backend, &out, &c.buf, 0, 0, within(wait.clone(), until.clone()))
             if problem != noerr { return 1 }
             out = []
         }
@@ -563,7 +518,7 @@ func upload(
 # the bytes, where the head ends in them, and 0, the status to answer with instead, or -1 if the backend hung
 # up without a word.
 func read_answer(
-    backend: &net::TcpConn,
+    backend: &mut wire::Wire,
     is_head: bool,
     socket:  bool,
     words:   &http1::Words,
@@ -579,7 +534,7 @@ func read_answer(
         if end < 0 {
             if buf.len() > max_head() { return none, [], 0, 502 }
             seen = buf.len()
-            data, got := receive(backend, within(wait.clone(), until.clone()))
+            data, got := wire::get(backend, within(wait.clone(), until.clone()))
             if got == late { return none, [], 0, 504 }
             if got != ready { return none, [], 0, if silent { -1 } else { 502 } }
             silent = false
@@ -601,7 +556,7 @@ func read_answer(
 # Returns whether all of it came and went, and whether the backend sent nothing beyond it.
 func download(
     c:       &mut Client,
-    backend: &net::TcpConn,
+    backend: &mut wire::Wire,
     h:       &http1::Head,
     chunked: bool,
     out:     list<byte>,
@@ -656,7 +611,7 @@ func download(
             out = []
         }
         if finished { return true, clean }
-        more, got := receive(backend, within(wait.clone(), until.clone()))
+        more, got := wire::get(backend, within(wait.clone(), until.clone()))
         data = more
         from = 0
         if got != ready {
@@ -676,9 +631,16 @@ func download(
 #
 # One task looks after both directions, so it never waits for only one of them: two peers that both send first and
 # read later would hold each other up.
-func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int, shared: &Shared) {
+func tunnel(
+    c:       &mut Client,
+    backend: &mut wire::Wire,
+    down:    list<byte>,
+    idle:    int,
+    shared:  &Shared
+) {
     # What is on its way to the backend, and what is on its way to the client, encrypted if need be.
-    up := c.buf.clone()
+    up, e9 := wire::sealed(backend, c.buf.clone())
+    if e9 != noerr { return }
     c.buf = []
     none: list<byte>
     if c.logged { c.sent = c.sent + down.len() }
@@ -695,7 +657,7 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
     quiet        := 0
     for {
         if up.len() > 0 {
-            sent, full, e2 := net::tcp_write_nb(backend, up.clone())
+            sent, full, e2 := net::tcp_write_nb(&backend.tcp, up.clone())
             if e2 != noerr { return }
             up = up.slice(sent, up.len())
         }
@@ -706,8 +668,10 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
         }
         if client_done && up.len() == 0 && !backend_told {
             backend_told = true
-            e4 := net::tcp_shutdown(backend, net::shut_wr())
+            bye, e4 := wire::finish(backend)
             if e4 != noerr { return }
+            up = bye
+            if up.len() > 0 { continue }
         }
         if backend_done && down.len() == 0 && !client_told {
             client_told = true
@@ -720,7 +684,7 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
             e6 := net::tcp_shutdown(&c.conn, net::shut_wr())
             if e6 != noerr { return }
         }
-        if backend_told && client_told && down.len() == 0 { return }
+        if backend_told && client_told && down.len() == 0 && up.len() == 0 { return }
         # Only look at what can be acted on. Each side is read once its last bytes are gone, so that no more than one
         # piece waits in each direction.
         fds: list<int>
@@ -734,7 +698,7 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
         other := (if down.len() == 0 && !backend_done { net::poll_in() } else { 0 }) +
                 (if up.len() > 0 { net::poll_out() } else { 0 })
         if other > 0 {
-            fds.push(backend.fd.clone())
+            fds.push(backend.tcp.fd.clone())
             events.push(other.clone())
         }
         calm := if idle - quiet < 1000 { idle - quiet } else { 1000 }
@@ -751,7 +715,7 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
         }
         quiet = 0
         if up.len() == 0 && !client_done && seen[0] != 0 && client > 0 {
-            data, got := receive(&c.conn, 0)
+            data, got := wire::receive(&c.conn, 0)
             if got == broken { return }
             if got == ended { client_done = true }
             if got == ready {
@@ -763,10 +727,13 @@ func tunnel(c: &mut Client, backend: &net::TcpConn, down: list<byte>, idle: int,
                     if tls13::peer_closed(&c.link) { client_done = true }
                 } else { up = data }
                 if c.logged { c.received = c.received + up.len() }
+                hidden, e10 := wire::sealed(backend, up)
+                if e10 != noerr { return }
+                up = hidden
             }
         }
         if down.len() == 0 && !backend_done && seen[seen.len() - 1] != 0 && other > 0 {
-            data, got := receive(backend, 0)
+            data, got := wire::get(backend, 0)
             if got == broken { return }
             if got == ended { backend_done = true }
             if got == ready {
@@ -804,7 +771,7 @@ func forward(
     h:       &http1::Head,
     head:    list<byte>,
     from:    int,
-    backend: &net::TcpConn,
+    backend: &mut wire::Wire,
     used:    bool,
     wait:    int,
     until:   int,
@@ -1145,7 +1112,7 @@ func follow(
         s = rule.targets[picks[0]].service.clone()
     } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
     return deliver(c, shared, s.clone(), &v.settings.waits, rule, &v.settings.services[s].endpoints,
-            &v.pools[s],
+            &v.pools[s], &v.settings.services[s].tls,
             &v.numbers.endpoint_slots[s], h, head, from, keep)
 }
 
@@ -1159,6 +1126,7 @@ func deliver(
     rule:      &config::Rule,
     endpoints: &list<config::Endpoint>,
     pools:     &list<upstream::Pool>,
+    backing:   &list<wire::Backing>,
     slots:     &list<int>,
     h:         &http1::Head,
     head:      list<byte>,
@@ -1179,13 +1147,14 @@ func deliver(
             until = upstream::now_ms() + rule.attempt_limit
             if total > 0 && total < until { until = total.clone() }
         }
-        backend   := upstream::nobody()
+        backend   := wire::nobody()
         connected := false
         old       := false
         which     := 0
         limit     := within(waits.connect.clone(), until.clone())
         if upstream::is_simple(endpoints, pools) {
-            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], limit, used.clone(),
+            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], backing, limit,
+                    used.clone(),
                     sure.clone(),
                     now.clone())
             backend = conn
@@ -1196,7 +1165,7 @@ func deliver(
             order := upstream::order(endpoints, pools, roll(c))
             if order.len() == 0 { return nowhere(c, h.is_head.clone(), keep.clone(), wait.clone()) }
             for e in upstream::untried_first(order, &tried) {
-                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], limit.clone(),
+                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], backing, limit.clone(),
                         used.clone(),
                         sure.clone(), now.clone())
                 if ok {
@@ -1219,7 +1188,7 @@ func deliver(
             return refuse(c, status, h.is_head.clone(), keep.clone(), wait.clone())
         }
         note_endpoint(c, service.clone(), which.clone())
-        more, clean, again := forward(c, h, head.clone(), from.clone(), &backend, old.clone(),
+        more, clean, again := forward(c, h, head.clone(), from.clone(), &mut backend, old.clone(),
                 wait.clone(), until.clone(), waits.tunnel.clone(), rule, retries > 0 &&
                 !is_past(total.clone()), shared)
         if clean {
@@ -1228,7 +1197,7 @@ func deliver(
             if e2 != noerr { return false }
             return more
         }
-        e3 := net::tcp_close(&mut backend)
+        e3 := wire::close(&mut backend)
         if e3 != noerr { return false }
         if again == 0 { return more }
         now = upstream::now_ms()

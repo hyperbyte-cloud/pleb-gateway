@@ -1,4 +1,5 @@
 import std/bytes
+import std/crypto/ecdsa
 import std/crypto/p256
 import std/crypto/rsa
 import std/crypto/sha256
@@ -10,7 +11,7 @@ import std/strconv
 import std/time
 
 # Checking a server's certificate against certificates that we trust (RFC 5280), for connections that we open.
-# Signatures may be RSA with SHA-256, SHA-384 or SHA-512, or ECDSA P-256 with SHA-256.
+# Signatures may be RSA or ECDSA, on P-256 or P-384, with SHA-256, SHA-384 or SHA-512.
 
 import ascii
 import keys
@@ -26,7 +27,7 @@ struct Certificate {
     # Unix time.
     from:  int,
     until: int,
-    # A P-256 key as a point, or an RSA one.
+    # An ECDSA key as a point, whose size says on which curve, or an RSA one.
     point: list<byte>,
     rsa:   rsa::Public,
     # The names and addresses that it is for.
@@ -39,6 +40,25 @@ struct Certificate {
     server: bool,
     # Whether it has a condition that must be understood and isn't.
     strange: bool,
+}
+
+# Who we trust, and what checking needs that takes a moment to make.
+struct Trust {
+    roots: list<Certificate>,
+    small: ecdsa::Curve,
+    large: ecdsa::Curve,
+    table: p256::Tables,
+}
+
+func trust(pem: str) (Trust, err) {
+    all, e := roots(pem)
+    return Trust{roots: all, small: ecdsa::p256(), large: ecdsa::p384(), table: p256::tables()}, e
+}
+
+# Tells whether signature is one of digest by the owner of an ECDSA key.
+func signed_with(t: &Trust, point: &list<byte>, digest: &list<byte>, signature: &list<byte>) bool {
+    if point.len() == 65 { return ecdsa::verify(&t.small, point, digest, signature) }
+    return point.len() == 97 && ecdsa::verify(&t.large, point, digest, signature)
 }
 
 func none() Certificate {
@@ -161,7 +181,7 @@ func parse(raw: list<byte>) (Certificate, err) {
     kind := piece(&raw, info[0].clone())
     key  := raw.slice(info[1].1.clone() + 1, info[1].2.clone())
     # Of another kind it stays empty, and checks nothing.
-    if kind == keys::p256_algorithm() { c.point = key } else if kind == keys::rsa_algorithm() {
+    if kind == keys::p256_algorithm() || kind == keys::p384_algorithm() { c.point = key } else if kind == keys::rsa_algorithm() {
         public, e8 := keys::rsa_public(&key)
         if e8 == noerr { c.rsa = public }
     }
@@ -204,32 +224,24 @@ func roots(pem: str) (list<Certificate>, err) {
 }
 
 # Tells whether signer's key made c's signature.
-func signed_by(c: &Certificate, signer: &Certificate) bool {
-    # The object identifiers sha256WithRSAEncryption and ecdsa-with-SHA256. RSA with SHA-384 and SHA-512 are one and two
-    # above the first.
-    rsa_with: list<byte> = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05,
-            0x00]
-    ecdsa_with: list<byte> = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
-    if c.algorithm == ecdsa_with {
-        digest := sha256::sum(&c.body)
-        return p256::verify(&signer.point, &digest, &c.signature)
-    }
-    if signer.rsa.size == 0 { return false }
-    if c.algorithm == rsa_with {
-        digest := sha256::sum(&c.body)
-        return rsa::verify_pkcs1(&signer.rsa, &digest, &c.signature)
-    }
-    rsa_with[10] = 0x0c
-    if c.algorithm == rsa_with {
-        digest := sha512::sum384(&c.body)
-        return rsa::verify_pkcs1(&signer.rsa, &digest, &c.signature)
-    }
-    rsa_with[10] = 0x0d
-    if c.algorithm == rsa_with {
-        digest := sha512::sum(&c.body)
-        return rsa::verify_pkcs1(&signer.rsa, &digest, &c.signature)
-    }
-    return false
+func signed_by(c: &Certificate, signer: &Certificate, t: &Trust) bool {
+    # The object identifiers up to their last byte: sha256WithRSAEncryption and ecdsa-with-SHA256, whose siblings for
+    # SHA-384 and SHA-512 are one and two above.
+    rsa_with: list<byte> = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+    ecdsa_with: list<byte> = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03]
+    size := c.algorithm.len()
+    end: list<byte> = [0x05, 0x00]
+    by_rsa := size == 13 && c.algorithm.slice(0, 10) == rsa_with && c.algorithm.slice(11, 13) == end
+    by_ec  := size == 10 && c.algorithm.slice(0, 9) == ecdsa_with
+    if !by_rsa && !by_ec { return false }
+    which := bits::byte_to_int(c.algorithm[if by_rsa { 10 } else { 9 }].clone()) - (if by_rsa { 10 } else { 1 })
+    digest: list<byte>
+    if which == 1 { digest = sha256::sum(&c.body) }
+    if which == 2 { digest = sha512::sum384(&c.body) }
+    if which == 3 { digest = sha512::sum(&c.body) }
+    if digest.len() == 0 { return false }
+    if by_ec { return signed_with(t, &signer.point, &digest, &c.signature) }
+    return signer.rsa.size > 0 && rsa::verify_pkcs1(&signer.rsa, &digest, &c.signature)
 }
 
 # The four bytes of an IPv4 address or the sixteen of an IPv6 one, or nothing for a name.
@@ -293,7 +305,7 @@ func in_time(c: &Certificate, now: int) bool { return now >= c.from && now <= c.
 # server's certificate, whose key the server then has to prove it has.
 func check(
     chain:   &list<list<byte>>,
-    trusted: &list<Certificate>,
+    trusted: &Trust,
     host:    str,
     now:     int
 ) (Certificate, err) {
@@ -312,11 +324,11 @@ func check(
     # How many authorities are below the next one.
     under := 0
     for under < 10 {
-        for t in trusted.clone() {
+        for t in trusted.roots.clone() {
             # A server's own certificate can be a trusted one.
             if t.raw == at.raw { return leaf, noerr }
             if t.subject == at.issuer && t.authority && !t.strange && in_time(&t, now.clone()) &&
-                    (t.depth < 0 || under <= t.depth) && signed_by(&at, &t) {
+                    (t.depth < 0 || under <= t.depth) && signed_by(&at, &t, trusted) {
                 return leaf, noerr
             }
         }
@@ -324,7 +336,7 @@ func check(
         for c in sent.slice(1, sent.len()) {
             if found || c.subject != at.issuer || !c.authority || c.strange || !in_time(&c,
                     now.clone()) ||
-                    (c.depth >= 0 && under > c.depth) || !signed_by(&at, &c) {
+                    (c.depth >= 0 && under > c.depth) || !signed_by(&at, &c, trusted) {
                 continue
             }
             at = c

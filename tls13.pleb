@@ -64,6 +64,8 @@ struct Server {
     next_read:   list<byte>,
     flight_hash: list<byte>,
     server_name: str,
+    # This is the client's side, made by for_client().
+    client: bool,
 }
 
 func no_traffic() Traffic {
@@ -76,7 +78,27 @@ func new(certs: list<keys::KeyPair>) Server {
     return Server{certs: shelf(certs), stage: Stage.hello, inbox: [], handshake: [],
             transcript: sha256::new(), suite: 0,
             asked: 0, reading: no_traffic(), writing: no_traffic(), next_read: [], flight_hash: [],
-            server_name: ""}
+            server_name: "", client: false}
+}
+
+# Takes over a connection on which we are the client, once its handshake is done. inbox and handshake are bytes that came
+# after it.
+func for_client(
+    reading:   Traffic,
+    writing:   Traffic,
+    suite:     int,
+    inbox:     list<byte>,
+    handshake: list<byte>
+) Server {
+    s := new([])
+    s.stage = Stage.open
+    s.reading = reading
+    s.writing = writing
+    s.suite = suite
+    s.inbox = inbox
+    s.handshake = handshake
+    s.client = true
+    return s
 }
 
 func is_open(stage: Stage) bool {
@@ -482,6 +504,12 @@ func on_handshake(s: &mut Server, data: list<byte>) (list<byte>, err) {
         want := 20
         if wants_hello(s.stage.clone()) { want = 1 }
         if is_open(s.stage.clone()) { want = 24 }
+        # Session tickets, which are of no use to us.
+        if s.client && kind == 4 && size <= 65536 {
+            if s.handshake.len() < size + 4 { return out, noerr }
+            s.handshake = s.handshake.slice(size + 4, s.handshake.len())
+            continue
+        }
         if kind != want {
             bye, why := fail(s, 10, "unexpected handshake message")
             return out + bye, why

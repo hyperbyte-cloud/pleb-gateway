@@ -74,8 +74,11 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/rewrite-prefix` | What replaces the path of the rule | |
 | `pleb-gateway.hyperbyte.cloud/request-timeout-ms` | Time for a whole request | none |
 | `pleb-gateway.hyperbyte.cloud/retries` | How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS | `"0"` |
+| `pleb-gateway.hyperbyte.cloud/backend-tls` | Whether to speak HTTPS to the pods | `"false"` |
+| `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
+| `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
 
-Annotations of other ingresses are ignored. ExternalName services are not supported.
+Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 
 | Value of the chart | Meaning | Default |
 |---|---|---|
@@ -86,6 +89,7 @@ Annotations of other ingresses are ignored. ExternalName services are not suppor
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
 | `defaultCertificate` | `namespace/name` of a TLS secret, for hosts without a certificate of their own | |
 | `accessLog` | One line of JSON for each request | `false` |
+| `externalNames` | Whether services of type ExternalName may be used | `false` |
 | `drainSeconds` | How long a pod goes on taking connections once it is told to stop | 10 |
 | `resources`, `autoscaling`, `podDisruptionBudget`, `tolerations` and more | As usual: see `helm show values` | |
 
@@ -140,8 +144,13 @@ redirect = { scheme = "https", status = 301 }
 | Setting | Meaning | Default |
 |---|---|---|
 | `endpoints` | `address` and `weight`. Weight 0 gets no requests | weight 1 |
+| `tls` | Speak HTTPS to the endpoints. `name` is who they have to be, by default the name or address of each endpoint. `ca` is a PEM file with the authorities to trust, by default the system's | plain HTTP |
 | `health.path` | Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough | |
 | `health.interval_ms`, `health.timeout_ms` | How often to check, and how long to wait | 5000, 2000 |
+
+An endpoint can be a name, such as `api.internal:8080`. It stands for all addresses of that name, which are looked up again when they expire, without dropping requests. If a lookup fails, the last addresses stay in use.
+
+**Certificates of backends are always checked**, and there is no setting to skip that. For an authority of your own, set `ca`: `tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }`. `tls = {}` takes the defaults. Backends need TLS 1.3.
 
 Without `health` there are no checks. With it, three failures in a row take an endpoint out and two passes bring it back. If all are out, requests get a 503. Also without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.
 
@@ -188,7 +197,7 @@ The best fit wins: first an exact host, then the longest wildcard, then `*`. The
 ## Limits
 
 - Certificates must be RSA of 2048 to 4096 bits or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
-- No HTTP/2, TLS to backends, DNS names for backends, authentication or rate limits.
+- No HTTP/2, authentication or rate limits.
 - `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
 - Every connection has a task of its own, which stays on one thread. Each thread has its own listeners and its own connections to the backends.
@@ -266,7 +275,9 @@ pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names,
 | `metrics.pleb`, `log.pleb`, `admin.pleb` | Counting, the access log, and the admin address |
 | `http1.pleb` | HTTP/1 messages |
 | `kube.pleb`, `ingress.pleb`, `kubeapi.pleb` | Watching a cluster; turning its objects into settings; asking its API |
-| `tlsclient.pleb`, `x509.pleb` | The TLS client for the API, and checking certificates |
+| `tlsclient.pleb`, `x509.pleb` | The TLS client, and checking certificates |
+| `wire.pleb` | A connection to a backend, encrypted or not |
+| `dns.pleb`, `names.pleb` | Looking up names, and keeping endpoints up to date with them |
 | [deploy](deploy) | The Helm chart and the image |
 | `tls13.pleb`, `tlsmsg.pleb` | The TLS 1.3 server, which takes and returns bytes and never touches a socket |
 | `aead.pleb`, `keys.pleb` | ChaCha20-Poly1305; certificates and keys. The rest of the cryptography is in `std/crypto` |

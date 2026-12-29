@@ -16,6 +16,8 @@ import http1
 import keys
 import route
 import toml
+import wire
+import x509
 
 struct Listener {
     name: str,
@@ -27,7 +29,10 @@ struct Listener {
 }
 
 struct Endpoint {
+    # An address. name is the name that it was found under, if it was given as one. Until names.pleb has looked it up
+    # both are that name.
     host:   str,
+    name:   str,
     port:   int,
     weight: int,
 }
@@ -45,6 +50,8 @@ struct Service {
     name:      str,
     endpoints: list<Endpoint>,
     health:    Health,
+    # For TLS, or nothing for plain HTTP.
+    tls: list<wire::Backing>,
 }
 
 # Where a rule sends its requests: a service, by its place in the list, and its share of them.
@@ -298,10 +305,92 @@ func read_health(value: json, where: str) (Health, err) {
     return Health{on: true, path: path, interval: interval, timeout: timeout}, noerr
 }
 
-func read_service(name: str, value: json, where: str) (Service, err) {
+# Who an endpoint is.
+func who(e: &Endpoint) str { return if e.name != "" { e.name.clone() } else { e.host.clone() } }
+
+# Whether text can be the name of a host. One whose last part is a number is a mistyped address.
+func is_name(text: str) bool {
+    low, e := read_host(str::trim_suffix(text.clone(), "."), "")
+    if e != noerr { return false }
+    if str::contains(low.clone(), "*") || low.len() > 253 { return false }
+    parts := low.split(".")
+    for b in parts[parts.len() - 1].bytes() {
+        if b < 0x30 || b > 0x39 { return true }
+    }
+    return false
+}
+
+# Like address(), but it can be a name as well, which is returned at the end.
+func address_or_name(value: str, field: str) (str, int, str, err) {
+    colon := ascii::find_last(value.clone(), ":")
+    if colon > 0 {
+        name := ascii::lower(value.slice(0, colon.clone()))
+        port, e := strconv::atoi(value.slice(colon + 1, value.len()))
+        if e == noerr {
+            if port > 0 && port < 65536 && is_name(name.clone()) { return name.clone(), port, name, noerr }
+        }
+    }
+    host, number, e1 := address(value, field.clone())
+    if e1 != noerr { return "", 0, "", wrong(field, "want an address or a name, and a port, such as 10.0.0.1:80, [::1]:80 or api.example.com:80") }
+    return host, number, "", noerr
+}
+
+# The authorities that come with most systems.
+func usual_authorities() list<str> {
+    return ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem"]
+}
+
+func usual_authority() str {
+    for path in usual_authorities() {
+        if os::exists(path.clone()) { return path }
+    }
+    return ""
+}
+
+func read_backing(
+    value:  json,
+    trusts: &mut map<str, x509::Trust>,
+    where:  str
+) (list<wire::Backing>, err) {
+    if !json::obj_get(value.clone(), "tls").is_some { return [], noerr }
+    all  := part(value, "tls")
+    here := where + "tls."
+    e1   := only(all.clone(), ["name", "ca"], here.clone())
+    if e1 != noerr { return [], e1 }
+    name, e2 := text(all.clone(), "name", "", here.clone())
+    if e2 != noerr { return [], e2 }
+    if name != "" && !net::is_valid_ipv4(name.clone()) && !net::is_valid_ipv6(name.clone()) {
+        low, e3 := read_host(name.clone(), here.clone() + "name")
+        if e3 != noerr { return [], e3 }
+        if str::contains(low.clone(), "*") { return [], wrong(here + "name", "must not have a *") }
+        name = low
+    }
+    ca, e4 := text(all, "ca", "", here.clone())
+    if e4 != noerr { return [], e4 }
+    if ca == "" {
+        ca = usual_authority()
+        if ca == "" { return [], wrong(here + "ca", "this system has no list of authorities, so name a file") }
+    }
+    known := trusts.get(ca.clone())
+    if known.is_some { return [wire::Backing{name: name, trust: known.value}], noerr }
+    pem, e5 := os::read_file(ca.clone())
+    if e5 != noerr { return [], wrong(here + "ca", "cannot read " + ca) }
+    trust, e6 := x509::trust(pem)
+    if e6 != noerr { return [], wrong(here + "ca", e6.to_str()) }
+    trusts.put(ca, trust.clone())
+    return [wire::Backing{name: name, trust: trust}], noerr
+}
+
+func read_service(
+    name:   str,
+    value:  json,
+    trusts: &mut map<str, x509::Trust>,
+    where:  str
+) (Service, err) {
     none := Service{name: "", endpoints: [], health: Health{on: false, path: "", interval: 0,
-            timeout: 0}}
-    e1 := only(value.clone(), ["endpoints", "health"], where.clone())
+            timeout: 0}, tls: []}
+    e1 := only(value.clone(), ["endpoints", "health", "tls"], where.clone())
     if e1 != noerr { return none, e1 }
     list, e2 := items(value.clone(), "endpoints", where.clone())
     if e2 != noerr { return none, e2 }
@@ -314,17 +403,19 @@ func read_service(name: str, value: json, where: str) (Service, err) {
         if e3 != noerr { return none, e3 }
         addr, e4 := text(item.clone(), "address", "", at.clone())
         if e4 != noerr { return none, e4 }
-        ip, port, e5 := address(addr.clone(), at.clone() + "address")
+        ip, port, called, e5 := address_or_name(addr.clone(), at.clone() + "address")
         if e5 != noerr { return none, e5 }
         place, e7 := new_name(&mut taken, addr, at.clone() + "address")
         if e7 != noerr { return none, e7 }
         weight, e6 := number(item, "weight", 1, 0, 1000000, "from 0 to 1000000", at)
         if e6 != noerr { return none, e6 }
-        endpoints.push(Endpoint{host: ip, port: port, weight: weight})
+        endpoints.push(Endpoint{host: ip, name: called, port: port, weight: weight})
     }
-    health, e8 := read_health(value, where)
+    health, e8 := read_health(value.clone(), where.clone())
     if e8 != noerr { return none, e8 }
-    return Service{name: name, endpoints: endpoints, health: health}, noerr
+    backing, e9 := read_backing(value, trusts, where)
+    if e9 != noerr { return none, e9 }
+    return Service{name: name, endpoints: endpoints, health: health, tls: backing}, noerr
 }
 
 # Tells whether text is a method or a header name (RFC 9110 section 5.6.2).
@@ -778,11 +869,13 @@ func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
     if secure && c.certs.len() == 0 && !json::obj_get(doc.clone(), "certificates").is_some { return wrong("certificates", "https needs at least one") }
 
     services := map<str, int>{}
+    trusts   := map<str, x509::Trust>{}
     group, is_table := entries(part(doc.clone(), "services"))
     if !is_table { return wrong("services", "want a table") }
     for item in group {
         name := item.0.clone()
-        s, e := read_service(name.clone(), item.1.clone(), "services." + name.clone() + ".")
+        s, e := read_service(name.clone(), item.1.clone(), &mut trusts, "services." + name.clone() +
+                ".")
         if e != noerr { return e }
         place, f := new_name(&mut services, name, "services")
         if f != noerr { return f }

@@ -1,4 +1,3 @@
-import std/net
 import std/sync
 import std/task
 import std/time
@@ -7,6 +6,7 @@ import std/time
 
 import config
 import http1
+import wire
 
 # What the checks of an endpoint have shown: whether it counts as up, and how many of the last ones in a row say
 # the opposite.
@@ -39,32 +39,39 @@ func set_down(mark: &channel<bool>, down: bool) err {
 }
 
 # Asks an endpoint once. Without a path it is enough that it takes the connection.
-func works(e: &config::Endpoint, h: &config::Health, words: &http1::Words) bool {
+func works(
+    e:       &config::Endpoint,
+    h:       &config::Health,
+    backing: &list<wire::Backing>,
+    words:   &http1::Words
+) bool {
     deadline := time::monotonic_ms() + h.timeout
-    conn, e1 := net::dial_tcp_within(e.host.clone(), e.port.clone(), h.timeout.clone())
+    conn, e1 := wire::dial(e.host.clone(), e.port.clone(), config::who(e), backing,
+            h.timeout.clone())
     if e1 != noerr { return false }
     good := h.path == ""
-    if !good { good = answers(&conn, e, h, deadline, words) }
-    e2 := net::tcp_close(&mut conn)
+    if !good { good = answers(&mut conn, e, h, deadline, words) }
+    e2 := wire::close(&mut conn)
     if e2 != noerr { return false }
     return good
 }
 
 # Sends a GET and tells whether the answer is good, from its first line and headers.
 func answers(
-    conn:     &net::TcpConn,
+    conn:     &mut wire::Wire,
     e:        &config::Endpoint,
     h:        &config::Health,
     deadline: int,
     words:    &http1::Words
 ) bool {
     nl   := http1::crlf()
-    text := "GET " + h.path.clone() + " HTTP/1.1" + nl + "Host: " + config::written(e.host.clone(),
+    text := "GET " + h.path.clone() + " HTTP/1.1" + nl + "Host: " + config::written(config::who(e),
             e.port.clone()) + nl + "User-Agent: pleb-gateway health check" + nl +
             "Connection: close" +
             nl + nl
     data := text.bytes()
-    e1   := net::tcp_write_all(conn, &data)
+    none: list<byte>
+    e1 := wire::put(conn, &none, &data, 0, data.len(), h.timeout.clone())
     if e1 != noerr { return false }
     buf: list<byte>
     for {
@@ -79,20 +86,24 @@ func answers(
         }
         left := deadline - time::monotonic_ms()
         if left <= 0 || buf.len() > 65536 { return false }
-        events, e2 := net::poll_fd(conn.fd.clone(), net::poll_in(), left)
-        if e2 != noerr || events == 0 { return false }
-        more, empty, eof, e3 := net::tcp_read_nb(conn, 65536)
-        if e3 != noerr || eof { return false }
-        if !empty { http1::append_all(&mut buf, &more) }
+        more, got := wire::get(conn, left)
+        if got != wire::is_ready() { return false }
+        http1::append_all(&mut buf, &more)
     }
 }
 
 # Checks one endpoint again and again while going is open, and keeps mark up to date.
-func watch(e: config::Endpoint, h: config::Health, mark: channel<bool>, going: channel<bool>) err {
+func watch(
+    e:       config::Endpoint,
+    h:       config::Health,
+    backing: list<wire::Backing>,
+    mark:    channel<bool>,
+    going:   channel<bool>
+) err {
     words := http1::words()
     s     := State{up: !is_down(&mark), run: 0}
     for {
-        s = step(s, works(&e, &h, &words))
+        s = step(s, works(&e, &h, &backing, &words))
         if !going.open() { return noerr }
         if s.up == is_down(&mark) {
             problem := set_down(&mark, !s.up)

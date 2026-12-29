@@ -376,6 +376,49 @@ def annotations():
 
 
 @test
+def tls_to_backends_and_services_outside():
+    p = "pleb-gateway.hyperbyte.cloud/"
+    ca = lambda name, file: secret(name, "a") | {"data": secret(name, "a")["data"] | {"ca.crt": base64.b64encode((DATA / file).read_bytes()).decode()}}
+    b = e2e.Secure("ec", "secure", 8443, PODS[4])
+    C.apply(service("safe", ("", 443)), slice_of("safe", PODS[4:5], port=8443), ca("authority", "roots.pem"), ca("stranger", "ca.pem"), ca("broken", "a.key.pem"))
+    rules = lambda host: [(host, "/", "Prefix", "safe", 443)]
+    on = {p + "backend-tls": "true", p + "backend-tls-name": "api.test", p + "backend-tls-secret": "authority"}
+    C.apply(ingress("safe", rules("safe.test"), notes=on), ingress("safe-other", rules("other.test"), notes=on | {p + "backend-tls-name": "evil.test"}),
+            ingress("safe-stranger", rules("stranger.test"), notes=on | {p + "backend-tls-secret": "stranger"}),
+            ingress("safe-broken", rules("broken.test"), notes=on | {p + "backend-tls-secret": "broken"}),
+            ingress("safe-typo", rules("typo.test"), notes=on | {p + "backend-tls": "yes"}),
+            ingress("safe-usual", rules("usual.test"), notes={p + "backend-tls": "true"}))
+    soon(lambda: GW.ask("safe.test")[2] == b"secure")
+    assert [GW.ask(h)[0] for h in ("other.test", "stranger.test", "broken.test", "typo.test")] == [502, 502, 503, 503]
+    log = GW.log()
+    assert "no TLS secret broken with a ca.crt" in log and "backend-tls: want true or false" in log, log
+    said = GW.log("serve")
+    assert "not for evil.test" in said and "no trusted" in said, said
+    # Without a secret it takes the authorities of the system, who don't know this one, or there are none at all.
+    assert GW.ask("usual.test")[0] in (502, 503) and ("not for safe.default.svc" in GW.log("serve") or "no list of authorities" in log), (said, log)
+    assert "reload refused" not in said, said
+    # Services outside are only for clusters that allow them.
+    C.apply(service("far", ("", 8080), type="ExternalName", externalName="far.test"), ingress("far", [("far-away.test", "/", "Prefix", "far", 8080)]))
+    soon(lambda: GW.ask("far-away.test")[0] == 503)
+    assert "ExternalName, which is not allowed here" in GW.log()
+    dns = e2e.Names({"far.test": [PODS[1]]})
+    (DATA / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+    env = {"PLEB_GATEWAY_RESOLV": str(DATA / "resolv.conf"), "PLEB_GATEWAY_DNS_PORT": str(dns.port)}
+    os.environ.update(env)
+    g = Gateway("--external-names")
+    try:
+        soon(g.ready)
+        soon(lambda: g.pod("far-away.test") == PODS[1])
+        assert g.ask("safe.test")[2] == b"secure"
+    finally:
+        g.stop()
+        for name in env:
+            del os.environ[name]
+        C.kubectl("delete", "ingress", "far", "safe", "safe-other", "safe-stranger", "safe-broken", "safe-typo", "safe-usual")
+        b.shutdown()
+
+
+@test
 def endpoints_come_and_go():
     C.apply(service("many", ("", 80)), slice_of("many", PODS[2:4]), slice_of("many", PODS[4:5], tail="2"), ingress("many", [("many.test", "/", "Prefix", "many", 80)]))
     soon(lambda: {GW.pod("many.test") for _ in range(40)} == set(PODS[2:5]))

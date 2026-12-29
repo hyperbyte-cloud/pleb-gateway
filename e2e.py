@@ -1,7 +1,10 @@
 """End-to-end tests with real clients: python3 e2e.py [tls|client|proxy|gateway] [test ...]. Needs testdata.py run first."""
+import collections
 import concurrent.futures
 import datetime
+import hashlib
 import http.client
+import http.server
 import json
 import os
 import pathlib
@@ -121,7 +124,7 @@ def tls_get(port, name="api.test", roots="roots.pem"):
 
 @test("client")
 def trusts_the_right_ones():
-    for chain in ("ec", "rsa", "ec-middle", "rsa-middle", "ec-both", "rsa-both", "rsa-sha384", "rsa-sha512", "mixed", "alone"):
+    for chain in ("ec", "rsa", "ec-middle", "rsa-middle", "ec-both", "rsa-both", "rsa-sha384", "rsa-sha512", "mixed", "alone", "p384", "p384-middle", "p384-sha384", "p384-sha512", "small"):
         with Server(chain) as s:
             for name in ("api.test", "API.test", "x.some.test", "10.96.0.1", "fd00::1", "fd00:0:0::0:1"):
                 got = tls_get(s.port, name)
@@ -132,7 +135,7 @@ def trusts_the_right_ones():
 
 @test("client")
 def trusts_nobody_else():
-    for kind in ("ec", "rsa"):
+    for kind in ("ec", "rsa", "p384"):
         for chain, why in {"gap": "no trusted", "expired": "expired", "early": "not valid yet", "usage": "not for servers", "forged": "no trusted",
                            "deep": "no trusted", "weak": "no trusted", "strange": "not for servers", "false": "no trusted"}.items():
             with Server(f"{kind}-{chain}") as s:
@@ -1068,7 +1071,7 @@ class Gateway:
     """A gateway with settings of its own. services maps names to backends, and rules is short for one route."""
     running = []
 
-    def __init__(self, services, rules=None, routes=None, start=True, options=(), files=None, **settings):
+    def __init__(self, services, rules=None, routes=None, start=True, options=(), files=None, env=None, **settings):
         self.http, self.https = free_port(), free_port()
         self.folder = tempfile.mkdtemp(prefix="pleb-gateway-")
         self.path = pathlib.Path(self.folder) / "gateway.json"
@@ -1079,7 +1082,7 @@ class Gateway:
             "routes": routes or [{"name": "all", "rules": rules}]} | settings
         self.write()
         self.proc = self.stdout = None
-        self.options, self.files = options, files
+        self.options, self.files, self.env = options, files, dict(os.environ, **(env or {}))
         Gateway.running.append(self)
         if start:
             self.start()
@@ -1094,7 +1097,7 @@ class Gateway:
     def start(self):
         self.out = self.stdout or open(pathlib.Path(self.folder) / "out", "wb+")
         self.err = open(pathlib.Path(self.folder) / "err", "wb+")
-        self.proc = subprocess.Popen([*(["prlimit", f"--nofile={self.files}:"] if self.files else []), DIR / "bin" / "main", "--config", str(self.path), *self.options], stdout=self.out, stderr=self.err)
+        self.proc = subprocess.Popen([*(["prlimit", f"--nofile={self.files}:"] if self.files else []), DIR / "bin" / "main", "--config", str(self.path), *self.options], stdout=self.out, stderr=self.err, env=self.env)
         for listener in self.conf["listeners"]:
             wait_for(int(listener["address"].rsplit(":", 1)[1]))
 
@@ -2156,6 +2159,239 @@ def wildcards_for_one_label():
     for host, want in (("a.x.test", b"a"), ("b.a.x.test", 404), ("x.test", 404), ("a.y.test", b"b"), ("b.a.y.test", b"b"), ("y.test", 404)):
         r = g.ask(host=host)
         assert (r.body if r.status == 200 else r.status) == want, (host, r.status, r.body)
+
+
+class Secure(http.server.ThreadingHTTPServer):
+    """An HTTPS backend that says who it is, how many connections it has had, and what it was sent."""
+    daemon_threads = True
+
+    def __init__(self, chain="ec", said="a", port=0, address="127.0.0.1"):
+        self.said, self.taken, self.names = said, 0, []
+        me = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                size = int(self.path[2:]) if self.path[1:2] == "n" else 0
+                if self.headers.get("Upgrade"):
+                    self.send_response(101)
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Connection", "Upgrade")
+                    self.end_headers()
+                    while data := self.connection.recv(65536):
+                        self.connection.sendall(data.upper())
+                    self.close_connection = True
+                    return
+                self.say(b"x" * size or me.said.encode())
+
+            def do_POST(self):
+                # Reads slowly at first, so that the gateway has to wait.
+                time.sleep(0.05)
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                self.say(hashlib.sha256(body).hexdigest().encode())
+
+            def say(self, body):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        super().__init__((address, port), Handler)
+        self.port = self.server_address[1]
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(DATA / f"chain-{chain}.pem", DATA / f"chain-{chain}.key.pem")
+        c.sni_callback = lambda s, name, _: self.names.append(name)
+        self.context = c
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def finish_request(self, request, address):
+        self.taken += 1
+        request.settimeout(10)
+        try:
+            with self.context.wrap_socket(request, server_side=True) as s:
+                super().finish_request(s, address)
+        except OSError:
+            pass
+
+    def shutdown_request(self, request):
+        try:
+            request.close()
+        except OSError:
+            pass
+
+
+def over_tls(*backends, **tls):
+    return {"endpoints": [endpoint(b.port) for b in backends], "tls": {"ca": str(DATA / "roots.pem"), "name": "api.test"} | tls}
+
+
+@test("gateway")
+def backends_over_tls():
+    for chain in ("ec", "rsa-middle", "p384", "small"):
+        b = Secure(chain)
+        with Gateway({"x": over_tls(b)}, [{"backends": to("x")}]) as g:
+            for scheme in ("http", "https"):
+                c = g.client(scheme)
+                for size in (1, 100, 16384, 16385, 3000000):
+                    assert g.ask(path=f"/n{size}", c=c).body == b"x" * size
+                for size in (1, 5000, 3000000):
+                    body = os.urandom(size)
+                    assert g.ask("POST", "/", body=body, c=c).body.decode() == hashlib.sha256(body).hexdigest()
+            # Connections are kept, also by a backend that sends session tickets when it likes.
+            before = b.taken
+            for _ in range(50):
+                assert g.ask(c=c).body == b"a"
+            assert b.taken == before, (chain, before, b.taken)
+        assert set(b.names) == {"api.test"}, b.names
+        b.shutdown()
+
+
+@test("gateway")
+def websockets_over_tls():
+    b = Secure()
+    with Gateway({"x": over_tls(b)}, [{"backends": to("x")}]) as g:
+        for scheme in ("http", "https"):
+            s = socket.create_connection(("127.0.0.1", g.http if scheme == "http" else g.https), 10)
+            if scheme == "https":
+                s = context().wrap_socket(s, server_hostname="localhost")
+            s.sendall(b"GET / HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\nearly")
+            head = b""
+            while not head.endswith(b"EARLY"):
+                head += s.recv(1000)
+            assert head.startswith(b"HTTP/1.1 101 ")
+            for size in (3, 20000, 400000):
+                s.sendall(b"y" * size)
+                assert read_exactly(s, size) == b"Y" * size
+            s.close()
+
+
+@test("gateway")
+def backends_that_are_not_who_they_should_be():
+    good = Secure()
+    for chain, why in (("ec-expired", "expired"), ("ec-false", "no trusted"), ("ec-gap", "no trusted")):
+        b = Secure(chain)
+        with Gateway({"x": over_tls(b)}, [{"backends": to("x")}]) as g:
+            assert g.ask().status == 502 and why in g.said(), g.said()
+    with Gateway({"x": over_tls(good, name="other.test")}, [{"backends": to("x")}]) as g:
+        assert g.ask().status == 502 and "not for other.test" in g.said()
+    # A backend without TLS, and by default the system's authorities, who don't know this one.
+    plain = Backend("a")
+    with Gateway({"x": over_tls(plain)}, [{"backends": to("x")}], timeouts={"connect_ms": 500}) as g:
+        assert g.ask().status == 502
+    # The good one of two takes over, and checks take the bad one out.
+    bad = Secure("ec-expired")
+    with Gateway({"x": over_tls(good, bad) | {"health": {"path": "/", "interval_ms": 100}}}, [{"backends": to("x")}]) as g:
+        for _ in range(30):
+            assert g.ask().body == b"a"
+        time.sleep(0.8)
+        for _ in range(30):
+            assert g.ask().body == b"a"
+    g = Gateway({"x": over_tls(good, ca="/nowhere")}, [{"backends": to("x")}], start=False)
+    r = g.check()
+    assert r.returncode and "services.x.tls.ca: cannot read /nowhere" in r.stderr, r.stderr
+
+
+class Names(threading.Thread):
+    """A DNS server. zone maps names to addresses; big ones only fit over TCP."""
+
+    def __init__(self, zone, ttl=1):
+        super().__init__(daemon=True)
+        self.zone, self.ttl, self.asked, self.silent = zone, ttl, collections.Counter(), False
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.port = self.udp.getsockname()[1]
+        self.tcp = socket.create_server(("127.0.0.1", self.port))
+        self.start()
+
+    def run(self):
+        while True:
+            s = select.select([self.udp, self.tcp], [], [])[0][0]
+            if s is self.udp:
+                data, who = s.recvfrom(4096)
+                out = self.answer(data)
+                if not self.silent:
+                    # Somebody else's answer comes first.
+                    s.sendto(b"\0\0" + out[2:], who)
+                    s.sendto(out if len(out) <= 512 else out[:2] + b"\x83\x80" + out[4:6] + b"\0" * 6 + data[12:], who)
+            else:
+                c, _ = s.accept()
+                with c:
+                    size = struct.unpack(">H", read_exactly(c, 2))[0]
+                    out = self.answer(read_exactly(c, size))
+                    c.sendall(struct.pack(">H", len(out)) + out)
+
+    def answer(self, q):
+        labels, at = [], 12
+        while q[at]:
+            labels.append(q[at + 1:at + 1 + q[at]].decode())
+            at += 1 + q[at]
+        name, kind = ".".join(labels), struct.unpack(">H", q[at + 1:at + 3])[0]
+        self.asked[name] += 1
+        body, n = b"", 0
+        known = name in self.zone
+        for a in self.zone.get(name, []):
+            if a.startswith("="):
+                alias = b"".join(bytes([len(x)]) + x.encode() for x in a[1:].split(".")) + b"\0"
+                body += b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, self.ttl, len(alias)) + alias
+                n += 1
+                for t in self.zone[a[1:]]:
+                    if (":" in t) == (kind == 28):
+                        raw = socket.inet_pton(socket.AF_INET6 if ":" in t else socket.AF_INET, t)
+                        body += alias + struct.pack(">HHIH", kind, 1, self.ttl, len(raw)) + raw
+                        n += 1
+            elif (":" in a) == (kind == 28):
+                raw = socket.inet_pton(socket.AF_INET6 if ":" in a else socket.AF_INET, a)
+                body += b"\xc0\x0c" + struct.pack(">HHIH", kind, 1, self.ttl, len(raw)) + raw
+                n += 1
+        return q[:2] + struct.pack(">HHHHH", 0x8180 if known else 0x8183, 1, n, 0, 0) + q[12:at + 5] + body
+
+
+@test("gateway")
+def backends_by_name():
+    # The same port at different addresses of the loopback network.
+    a = Secure(said="a", address="127.0.0.2")
+    b = Secure(said="b", address="127.0.0.3", port=a.port)
+    zone = {"one.test": ["127.0.0.2"], "alias.test": ["=one.test"], "both.test": ["127.0.0.2", "127.0.0.3"], "short.corp.test": ["127.0.0.3"],
+            "many.test": [f"127.0.1.{n}" for n in range(1, 60)] + ["127.0.0.2"]}
+    dns = Names(zone)
+    (DATA / "resolv.conf").write_text("# a comment\nsearch corp.test\noptions ndots:2\nnameserver 127.0.0.1\n")
+    env = {"PLEB_GATEWAY_RESOLV": str(DATA / "resolv.conf"), "PLEB_GATEWAY_DNS_PORT": str(dns.port)}
+
+    def service(name, **tls):
+        return {"endpoints": [{"address": f"{name}:{a.port}"}], "tls": {"ca": str(DATA / "roots.pem"), "name": "api.test"} | tls}
+    names = ("one.test", "alias.test", "both.test", "short", "many.test", "gone.test")
+    rules = [{"matches": [{"path": f"/{n}"}], "backends": to(n)} for n in names]
+    with Gateway({n: service(n) for n in names}, rules, env=env) as g:
+        get = lambda n: (lambda r: r.body.decode() if r.status == 200 else r.status)(g.ask(path=f"/{n}"))
+        assert (get("one.test"), get("alias.test"), get("short"), get("gone.test")) == ("a", "a", "b", 503)
+        assert {get("both.test") for _ in range(40)} == {"a", "b"}
+        # Only one of these 60 answers, and it is found.
+        assert get("many.test") == "a"
+        # A new address takes over, without a failed request, and the old one goes on being used until then.
+        zone["one.test"] = ["127.0.0.3"]
+        start = time.time()
+        while get("one.test") != "b":
+            assert time.time() - start < 12
+            time.sleep(0.05)
+        zone["gone.test"] = ["127.0.0.2"]
+        soon(lambda: get("gone.test") == "a", 45)
+        # What was there stays if the name is gone, or nobody answers.
+        del zone["one.test"]
+        dns.silent = True
+        time.sleep(7)
+        assert get("one.test") == "b"
+    r = Gateway({"x": {"endpoints": [{"address": "1.2.3:80"}]}}, [{"backends": to("x")}], start=False).check()
+    assert "want an address or a name" in r.stderr, r.stderr
+    # By default a backend has to be who the name says.
+    zone.update({"api.test": ["127.0.0.2"], "other.test": ["127.0.0.2"]})
+    dns.silent = False
+    services = {n: {"endpoints": [{"address": f"{n}:{a.port}"}], "tls": {"ca": str(DATA / "roots.pem")}} for n in ("api.test", "other.test")}
+    with Gateway(services, [{"matches": [{"path": f"/{n}"}], "backends": to(n)} for n in services], env=env) as g:
+        assert g.ask(path="/api.test").body == b"a" and g.ask(path="/other.test").status == 502
+        assert "not for other.test" in g.said()
 
 
 def main():

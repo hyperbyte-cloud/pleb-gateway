@@ -97,6 +97,9 @@ spec:
         {{- with .Values.defaultCertificate }}
         - --default-certificate={{ . }}
         {{- end }}
+        {{- if .Values.externalNames }}
+        - --external-names
+        {{- end }}
         {{- if .Values.accessLog }}
         - --access-log
         {{- end }}

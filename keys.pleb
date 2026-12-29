@@ -156,6 +156,12 @@ func p256_algorithm() list<byte> {
             0xce, 0x3d, 0x03, 0x01, 0x07]
 }
 
+# id-ecPublicKey and secp384r1
+func p384_algorithm() list<byte> {
+    return [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04,
+            0x00, 0x22]
+}
+
 # Reads an RSAPublicKey (RFC 8017 appendix A.1.1).
 func rsa_public(data: &list<byte>) (rsa::Public, err) {
     parts, problem := sequence(data)

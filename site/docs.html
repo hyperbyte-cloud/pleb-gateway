@@ -96,8 +96,11 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/rewrite-prefix</code></td><td>What replaces the path of the rule</td><td></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/request-timeout-ms</code></td><td>Time for a whole request</td><td>none</td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/retries</code></td><td>How often to try again after a 502, 503 or 504, for GET, HEAD and OPTIONS</td><td><code>"0"</code></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls</code></td><td>Whether to speak HTTPS to the pods</td><td><code>"false"</code></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-name</code></td><td>Who the pods have to be</td><td><code>service.namespace.svc</code></td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-secret</code></td><td>A TLS secret whose <code>ca.crt</code> has the authority to trust, as cert-manager makes them</td><td>the usual ones</td></tr>
 </tbody></table></div>
-<p>Annotations of other ingresses are ignored. ExternalName services are not supported.</p>
+<p>Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>replicas</code></td><td>How many pods</td><td>2</td></tr>
 <tr><td><code>ingressClass.name</code>, <code>ingressClass.default</code></td><td>The class, and whether Ingresses without one are for it</td><td><code>pleb</code>, <code>false</code></td></tr>
@@ -106,6 +109,7 @@ spec:
 <tr><td><code>publishAddresses</code></td><td>What to put into the status of Ingresses, if not the addresses of the service</td><td></td></tr>
 <tr><td><code>defaultCertificate</code></td><td><code>namespace/name</code> of a TLS secret, for hosts without a certificate of their own</td><td></td></tr>
 <tr><td><code>accessLog</code></td><td>One line of JSON for each request</td><td><code>false</code></td></tr>
+<tr><td><code>externalNames</code></td><td>Whether services of type ExternalName may be used</td><td><code>false</code></td></tr>
 <tr><td><code>drainSeconds</code></td><td>How long a pod goes on taking connections once it is told to stop</td><td>10</td></tr>
 <tr><td><code>resources</code>, <code>autoscaling</code>, <code>podDisruptionBudget</code>, <code>tolerations</code> and more</td><td>As usual: see <code>helm show values</code></td><td></td></tr>
 </tbody></table></div>
@@ -122,7 +126,7 @@ spec:
 <p>A 404 means that no rule fits, and a 503 that the service has no ready endpoints.</p>
 <h2 id="settings-file">The settings file</h2>
 <p>The file is TOML if its name ends in <code>.toml</code>, or JSON of the same shape if it ends in <code>.json</code>. A setting that doesn't exist is an error, and every message names the place, such as <code>routes[0].rules[1].retry.on</code>. TOML floats, dates and strings over several lines are not supported.</p>
-<p>Addresses are an IP address and a port: <code>10.0.0.1:80</code> or <code>[2001:db8::1]:80</code>. Names from DNS don't work yet.</p>
+<p>Addresses are an IP address and a port: <code>10.0.0.1:80</code> or <code>[2001:db8::1]:80</code>. Endpoints of services can also have names.</p>
 <h2 id="listeners">Listeners and certificates</h2>
 <div class="panel"><pre><code class="toml">[[listeners]]
 name = "secure"
@@ -148,10 +152,13 @@ endpoints = [
 health = { path = "/healthz" }</code></pre></div>
 <div class="table"><table><thead><tr><th>Setting</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>endpoints</code></td><td><code>address</code> and <code>weight</code>. Weight 0 gets no requests</td><td>weight 1</td></tr>
+<tr><td><code>tls</code></td><td>Speak HTTPS to the endpoints. <code>name</code> is who they have to be, by default the name or address of each endpoint. <code>ca</code> is a PEM file with the authorities to trust, by default the system's</td><td>plain HTTP</td></tr>
 <tr><td><code>health.path</code></td><td>Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough</td><td></td></tr>
 <tr><td><code>health.interval_ms</code></td><td>How often to check</td><td>5000</td></tr>
 <tr><td><code>health.timeout_ms</code></td><td>How long to wait for an answer</td><td>2000</td></tr>
 </tbody></table></div>
+<p>An endpoint can be a name, such as <code>api.internal:8080</code>. It stands for all addresses of that name, which are looked up again when they expire, without dropping requests. If a lookup fails, the last addresses stay in use.</p>
+<p><strong>Certificates of backends are always checked</strong>, and there is no setting to skip that. For an authority of your own, set <code>ca</code>: <code>tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }</code>. <code>tls = {}</code> takes the defaults. Backends need TLS 1.3.</p>
 <p>Without <code>health</code> there are no checks. With it, three failures in a row take an endpoint out, and two passes bring it back. If all are out, requests get a 503.</p>
 <p>Even without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.</p>
 <h2 id="routes">Routes</h2>
@@ -290,7 +297,7 @@ access = "json"           # or "off"</code></pre></div>
 <h2 id="limits">Limits</h2>
 <ul>
 <li><strong>The cryptography has had no independent review.</strong> It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.</li>
-<li>There is no HTTP/2, no encryption to backends, no authentication and no rate limiting yet.</li>
+<li>There is no HTTP/2, no authentication and no rate limiting yet.</li>
 <li><code>X-Forwarded-For</code> always holds the address that the connection came from. What a client or a CDN in front says there is dropped.</li>
 <li>A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.</li>
 <li>Each thread keeps about 1 MB of memory for reuse.</li>

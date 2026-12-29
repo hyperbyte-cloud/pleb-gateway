@@ -162,6 +162,48 @@ spec:
 """
 
 
+# An app that speaks HTTPS itself, with a certificate from cert-manager that only its secret knows.
+SAFE = """
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: safe}
+spec: {secretName: safe, dnsNames: [safe.default.svc], issuerRef: {name: self}, privateKey: {algorithm: ECDSA, size: 384}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: safe}
+spec:
+  selector: {matchLabels: {app: safe}}
+  template:
+    metadata: {labels: {app: safe}}
+    spec:
+      containers:
+      - name: safe
+        image: registry.k8s.io/e2e-test-images/agnhost:2.53
+        args: [netexec, --http-port=8443, --tls-cert-file=/tls/tls.crt, --tls-private-key-file=/tls/tls.key]
+        ports: [{name: web, containerPort: 8443}]
+        readinessProbe: {httpGet: {path: /healthz, port: web, scheme: HTTPS}, periodSeconds: 1}
+        volumeMounts: [{name: tls, mountPath: /tls}]
+      volumes: [{name: tls, secret: {secretName: safe}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: safe}
+spec: {selector: {app: safe}, ports: [{port: 443, targetPort: web}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: safe
+  annotations: {pleb-gateway.hyperbyte.cloud/backend-tls: "true", pleb-gateway.hyperbyte.cloud/backend-tls-secret: safe}
+spec:
+  ingressClassName: pleb
+  rules:
+  - host: safe.test
+    http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: safe, port: {number: 443}}}}]}
+"""
+
+
 def pods():
     all = json.loads(kubectl("-n", NAME, "get", "pods", "-o", "json"))["items"]
     return [p for p in all if "deletionTimestamp" not in p["metadata"]]
@@ -215,6 +257,12 @@ def main():
         answers = [site.ask()[2] for _ in range(600)]
         share = sorted(answers.count(a) for a in set(answers))
         assert len(share) == 3 and share[0] > 130, share
+
+        step("an app that speaks HTTPS itself")
+        apply(SAFE)
+        kubectl("wait", "deployment", "safe", "--for=condition=Available", "--timeout=180s")
+        soon(lambda: site.ask(host="safe.test")[0] == 200)
+        assert site.ask(host="safe.test")[2].startswith("safe-")
 
         with Load(site) as load:
             time.sleep(3)

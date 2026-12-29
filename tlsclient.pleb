@@ -5,6 +5,7 @@ import std/crypto/p256
 import std/crypto/rand
 import std/crypto/rsa
 import std/crypto/sha256
+import std/crypto/sha512
 import std/crypto/x25519
 import std/math/bits
 import std/net
@@ -47,7 +48,9 @@ func hello(
     groups := tlsmsg::u16(tlsmsg::group_x25519()) + tlsmsg::u16(tlsmsg::group_p256())
     # The last three are only for signatures in certificates.
     kinds: list<byte>
-    for k in [tlsmsg::ecdsa_p256_sha256(), tlsmsg::rsa_pss_sha256(), 0x0401, 0x0501, 0x0601] { kinds = kinds + tlsmsg::u16(k) }
+    for k in [tlsmsg::ecdsa_p256_sha256(), tlsmsg::rsa_pss_sha256(), tlsmsg::ecdsa_p384_sha384(),
+            0x0401,
+            0x0501, 0x0601] { kinds = kinds + tlsmsg::u16(k) }
     shares := tlsmsg::u16(tlsmsg::group_x25519()) + tlsmsg::u16(x.len()) + x +
             tlsmsg::u16(tlsmsg::group_p256()) +
             tlsmsg::u16(p.len()) + p
@@ -211,20 +214,24 @@ func chain_of(msg: &list<byte>) (list<list<byte>>, err) {
 }
 
 # Checks that the server has the key of its certificate.
-func proves(msg: &list<byte>, leaf: &x509::Certificate, hash: &list<byte>) bool {
+func proves(msg: &list<byte>, leaf: &x509::Certificate, hash: &list<byte>, t: &x509::Trust) bool {
     kind := tlsmsg::number(msg, 4, 2, msg.len())
     from, to := tlsmsg::vector(msg, 6, 2, msg.len())
     if to != msg.len() { return false }
     signature := msg.slice(from, to)
     content   := tlsmsg::signed_content(hash)
-    digest    := sha256::sum(&content)
-    if kind == tlsmsg::ecdsa_p256_sha256() { return p256::verify(&leaf.point, &digest, &signature) }
+    if kind == tlsmsg::ecdsa_p384_sha384() {
+        digest := sha512::sum384(&content)
+        return leaf.point.len() == 97 && x509::signed_with(t, &leaf.point, &digest, &signature)
+    }
+    digest := sha256::sum(&content)
+    if kind == tlsmsg::ecdsa_p256_sha256() { return leaf.point.len() == 65 && x509::signed_with(t, &leaf.point, &digest, &signature) }
     return kind == tlsmsg::rsa_pss_sha256() && leaf.rsa.size > 0 && rsa::verify_pss(&leaf.rsa,
             &digest, &signature)
 }
 
 # Does the handshake on a new connection. Every step may take wait milliseconds.
-func handshake(c: &mut Conn, trusted: &list<x509::Certificate>, host: str, wait: int) err {
+func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, wait: int) err {
     fresh, e1 := rand::bytes(128)
     if e1 != noerr { return e1 }
     session := fresh.slice(32, 64)
@@ -232,8 +239,7 @@ func handshake(c: &mut Conn, trusted: &list<x509::Certificate>, host: str, wait:
     p_key   := fresh.slice(96, 128)
     x_public, e2 := x25519::public_key(&x_key)
     if e2 != noerr { return e2 }
-    table := p256::tables()
-    p_public, e3 := p256::public_key(&table, &p_key)
+    p_public, e3 := p256::public_key(&trusted.table, &p_key)
     if e3 != noerr { return e3 }
     first := hello(host.clone(), fresh.slice(0, 32), session.clone(), x_public, p_public)
     seen  := sha256::new()
@@ -300,7 +306,7 @@ func handshake(c: &mut Conn, trusted: &list<x509::Certificate>, host: str, wait:
     before := sha256::digest(&seen)
     shown, e14 := message(c, 15, wait.clone())
     if e14 != noerr { return e14 }
-    if !proves(&shown, &leaf, &before) { return wrong("the server does not have the key of its certificate") }
+    if !proves(&shown, &leaf, &before, trusted) { return wrong("the server does not have the key of its certificate") }
     sha256::write(&mut seen, &shown)
     before = sha256::digest(&seen)
     last, e15 := message(c, 20, wait)
@@ -346,7 +352,7 @@ func connect(
     address: str,
     port:    int,
     host:    str,
-    trusted: &list<x509::Certificate>,
+    trusted: &x509::Trust,
     wait:    int
 ) (Conn, err) {
     tcp, e1 := net::dial_tcp_within(address, port, wait.clone())
@@ -404,3 +410,9 @@ func read(c: &mut Conn, wait: int) (list<byte>, err) {
 func close(c: &mut Conn) err { return net::tcp_close(&mut c.tcp) }
 
 func nowhere() Conn { return no_conn(net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true}) }
+
+# What goes on with the connection after its handshake, for those who read and write by themselves: see wire.pleb.
+func link(c: &Conn) tls13::Server {
+    return tls13::for_client(c.reading.clone(), c.writing.clone(), c.suite.clone(), c.inbox.clone(),
+            c.handshake.clone())
+}

@@ -42,7 +42,8 @@ def issue(cn, sans, public_key, ca=None, ca_key=None, is_ca=False, days=(-1, 90)
 
 def chains(fmt, none):
     """Servers' certificates for tests of the client: chain-NAME.pem with its key, and roots.pem that some lead to."""
-    new = {"ec": lambda: ec.generate_private_key(ec.SECP256R1()), "rsa": lambda: rsa.generate_private_key(65537, 2048)}
+    new = {"ec": lambda: ec.generate_private_key(ec.SECP256R1()), "rsa": lambda: rsa.generate_private_key(65537, 2048),
+           "p384": lambda: ec.generate_private_key(ec.SECP384R1())}
     use = x509.oid.ExtendedKeyUsageOID
     sans = [x509.DNSName("api.test"), x509.DNSName("*.some.test"), x509.IPAddress(ipaddress.ip_address("10.96.0.1")),
             x509.IPAddress(ipaddress.ip_address("fd00::1"))]
@@ -78,6 +79,12 @@ def chains(fmt, none):
         # The right names, but other keys.
         false_key = new[kind]()
         save(f"{kind}-false", key, issue("api", sans, key.public_key(), issue(f"{kind} root", [], false_key.public_key(), ca_key=false_key, is_ca=True), false_key))
+        if kind == "p384":
+            for digest in (hashes.SHA384(), hashes.SHA512()):
+                save(f"p384-{digest.name}", key, issue("api", sans, key.public_key(), root, root_key, digest=digest))
+            # As Let's Encrypt has it: a P-256 key, signed by a P-384 one with SHA-384.
+            small = new["ec"]()
+            save("small", small, issue("api", sans, small.public_key(), middle, middle_key, digest=hashes.SHA384()), middle)
         if kind == "rsa":
             for digest in (hashes.SHA384(), hashes.SHA512()):
                 save(f"rsa-{digest.name}", key, issue("api", sans, key.public_key(), root, root_key, digest=digest))

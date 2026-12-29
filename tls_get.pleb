@@ -16,7 +16,7 @@ func main() err {
     if e2 != noerr { return e2 }
     pem, e3 := os::read_file(argv[2].clone())
     if e3 != noerr { return e3 }
-    trusted, e4 := x509::roots(pem)
+    trusted, e4 := x509::trust(pem)
     if e4 != noerr { return e4 }
     c, e5 := tlsclient::connect("127.0.0.1", port, argv[1].clone(), &trusted, 3000)
     if e5 != noerr { return e5 }

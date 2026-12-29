@@ -31,6 +31,7 @@ func group_x25519() int { return 0x001d }
 func group_p256() int { return 0x0017 }
 func ecdsa_p256_sha256() int { return 0x0403 }
 func rsa_pss_sha256() int { return 0x0804 }
+func ecdsa_p384_sha384() int { return 0x0503 }
 
 # Reads a big-endian number of n bytes at pos, or returns -1 if it does not end by end.
 func number(data: &list<byte>, pos: int, n: int, end: int) int {

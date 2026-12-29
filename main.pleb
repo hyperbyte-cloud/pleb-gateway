@@ -17,6 +17,7 @@ import keys
 import kube
 import log
 import metrics
+import names
 import proxy
 import tls13
 import upstream
@@ -34,7 +35,9 @@ struct Door {
 struct Server {
     path: str,
     # What is in use.
-    settings:    config::Config,
+    settings: config::Config,
+    # The addresses of endpoints that are given by name.
+    book:        channel<names::Book>,
     connections: int,
     workers:     list<proxy::Shared>,
     room:        sync::Semaphore,
@@ -63,7 +66,8 @@ func start_checks(s: &mut Server, settings: &config::Config) err {
             name := upstream::key(service.name.clone(), &e)
             mark := upstream::mark(&s.marks, name.clone())
             marks.put(name, mark.clone())
-            h := task::spawn(health::watch, e, service.health.clone(), mark, s.checking.clone())
+            h := task::spawn(health::watch, e, service.health.clone(), service.tls.clone(), mark,
+                    s.checking.clone())
         }
     }
     s.marks = marks
@@ -209,6 +213,9 @@ func number_all(
 # Puts settings into use: opens what has to be opened, gives every thread the new version, and closes what is no
 # longer there. If something can't be opened, nothing changes.
 func apply(s: &mut Server, settings: config::Config) err {
+    called, e4 := names::ready(&s.book, names::names_in(&settings))
+    if e4 != noerr { return e4 }
+    settings = names::expanded(&settings, &called)
     known := s.doors.len()
     places: list<int>
     for d in s.doors.clone() { places.push(-1) }
@@ -405,13 +412,15 @@ func main() err {
     words := http1::words()
     going := sync::channel<bool>(1)
     ready := sync::channel<bool>(1)
-    s     := Server{path: path.clone(), settings: settings.clone(),
+    s     := Server{path: path.clone(), settings: settings.clone(), book: names::new(),
 
             connections: settings.connections.clone(), workers: [], room: room,
             doors: [], marks: map<str, channel<bool>>{}, checking: sync::channel<bool>(1),
             names: sync::channel<metrics::Names>(1), admin: settings.admin.clone(), last: false}
     e12 := s.names.send(metrics::names_new())
     if e12 != noerr { return e12 }
+    e28 := s.book.send(names::Book{known: map<str, list<str>>{}, wanted: []})
+    if e28 != noerr { return e28 }
     pieces  := sync::channel<list<byte>>(log::most_waiting())
     written := sync::channel<bool>(1)
     writer  := sync::spawn(log::write_all, pieces.clone(), written.clone())
@@ -437,10 +446,17 @@ func main() err {
     }
     calls := sync::channel<int>(16)
     ears  := sync::spawn(hear, signals, calls.clone())
+    clerk := task::spawn(names::keep, s.book.clone(), calls.clone())
     if watching { eyes := task::spawn(watch, path, text, calls.clone()) }
     for {
         signal, e8 := calls.recv()
         if e8 != noerr { return e8 }
+        if signal == 0 {
+            again := s.settings.clone()
+            e29   := apply(&mut s, again)
+            if e29 != noerr { return e29 }
+            continue
+        }
         if signal != 1 { break }
         e9 := io::eprint(reload(&mut s))
         if e9 != noerr { return e9 }
@@ -460,6 +476,7 @@ func main() err {
             signal, e25 := calls.recv()
             if e25 != noerr { return e25 }
             # Told twice, it hurries.
+            if signal == 0 { continue }
             if signal != 1 { break }
             e26 := io::eprint(reload(&mut s))
             if e26 != noerr { return e26 }

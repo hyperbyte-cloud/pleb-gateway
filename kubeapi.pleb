@@ -14,7 +14,7 @@ import x509
 struct Api {
     host:    str,
     port:    int,
-    trusted: list<x509::Certificate>,
+    trusted: list<x509::Trust>,
     # The file with our token, which Kubernetes replaces every hour or so.
     token: str,
 }
@@ -57,9 +57,9 @@ func inside(at: str, from: str) (Api, err) {
     if e1 != noerr { return none, error("kube: bad port of the API") }
     pem, e2 := os::read_file(place.clone() + "/ca.crt")
     if e2 != noerr { return none, error("kube: cannot read %s/ca.crt: %s", place, e2.to_str()) }
-    trusted, e3 := x509::roots(pem)
+    trusted, e3 := x509::trust(pem)
     if e3 != noerr { return none, e3 }
-    return Api{host: host, port: port, trusted: trusted, token: place + "/token"}, noerr
+    return Api{host: host, port: port, trusted: [trusted], token: place + "/token"}, noerr
 }
 
 # Sends a request and reads the answer's head. body is JSON, or empty.
@@ -69,7 +69,7 @@ func ask(api: &Api, method: str, target: str, kind: str, body: str) (Reply, err)
             chunks: http1::chunks_new(), waiting: [], done_with: true}
     if e1 != noerr { return empty, error("kube: cannot read %s: %s", api.token.clone(), e1.to_str()) }
     conn, e2 := tlsclient::connect(api.host.clone(), api.port.clone(), api.host.clone(),
-            &api.trusted, 10000)
+            &api.trusted[0], 10000)
     if e2 != noerr { return empty, error("kube: cannot connect to the API: %s", e2.to_str()) }
     nl := http1::crlf()
     host := if str::contains(api.host.clone(), ":") { "[" + api.host.clone() + "]" } else { api.host.clone() }

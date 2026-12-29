@@ -1,4 +1,4 @@
-import std/net
+import std/io
 import std/sync
 import std/time
 
@@ -7,10 +7,11 @@ import std/time
 import config
 import health
 import route
+import wire
 
 # A connection to a backend that is done with one request and can take another.
 struct Kept {
-    conn:  net::TcpConn,
+    conn:  wire::Wire,
     since: int,
 }
 
@@ -92,12 +93,10 @@ func retire(pool: &Pool) {
         kept, have := next_kept(pool)
         if !have { return }
         conn := kept.conn
-        e2   := net::tcp_close(&mut conn)
+        e2   := wire::close(&mut conn)
         if e2 != noerr { continue }
     }
 }
-
-func nobody() net::TcpConn { return net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true} }
 
 # Returns the next kept connection, whatever its state, or false if there is none.
 func next_kept(pool: &Pool) (Kept, bool) {
@@ -105,38 +104,34 @@ func next_kept(pool: &Pool) (Kept, bool) {
         kept, problem := pool.ready.recv()
         if problem == noerr { return kept, true }
     }
-    return Kept{conn: nobody(), since: 0}, false
-}
-
-# Tells whether a kept connection can be used: anything to read is a goodbye, or something no request asked for.
-func usable(conn: &net::TcpConn) bool {
-    events, problem := net::poll_fd(conn.fd.clone(), net::poll_in(), 0)
-    return problem == noerr && events == 0
+    return Kept{conn: wire::nobody(), since: 0}, false
 }
 
 # Takes a kept connection out of the pool. Unless it is all right to find out later (sure), makes certain that the
 # backend has not closed it.
-func take(pool: &Pool, sure: bool, now: int) (net::TcpConn, bool) {
+func take(pool: &Pool, sure: bool, now: int) (wire::Wire, bool) {
     for {
         kept, have := next_kept(pool)
         if !have { return kept.conn, false }
         if now - kept.since < 30000 {
-            if sure || usable(&kept.conn) { return kept.conn, true }
+            if sure { return kept.conn, true }
+            conn := kept.conn.clone()
+            if wire::usable(&mut conn) { return conn, true }
         }
         dead := kept.conn
-        e2   := net::tcp_close(&mut dead)
+        e2   := wire::close(&mut dead)
         if e2 != noerr { continue }
     }
 }
 
 # Keeps a connection for other clients, or closes it if there are plenty.
-func put_back(pool: &Pool, conn: net::TcpConn, now: int) err {
+func put_back(pool: &Pool, conn: wire::Wire, now: int) err {
     if pool.ready.len() < most_kept() {
         problem := pool.ready.send(Kept{conn: conn.clone(), since: now})
         # It fails if a reload has just closed the pool.
         if problem == noerr { return noerr }
     }
-    return net::tcp_close(&mut conn)
+    return wire::close(&mut conn)
 }
 
 # Connects to an endpoint within limit milliseconds, over a connection kept in its pool if used allows it.
@@ -145,21 +140,30 @@ func put_back(pool: &Pool, conn: net::TcpConn, now: int) err {
 func connect(
     pool:     &Pool,
     endpoint: &config::Endpoint,
+    backing:  &list<wire::Backing>,
     limit:    int,
     used:     bool,
     sure:     bool,
     now:      int
-) (net::TcpConn, bool, bool) {
+) (wire::Wire, bool, bool) {
     if used {
         kept, have := take(pool, sure, now)
         if have { return kept, true, true }
     }
-    conn, problem := net::dial_tcp_within(endpoint.host.clone(), endpoint.port.clone(), limit)
+    conn, problem := wire::dial(endpoint.host.clone(), endpoint.port.clone(), config::who(endpoint),
+            backing,
+            limit)
     if problem != noerr {
         times := 1
         if pool.refused.len() > 0 {
             old, e1 := pool.refused.recv()
             if e1 == noerr { times = old.times + 1 }
+        }
+        # Who has set up TLS wants to know what is wrong with it.
+        if times == 1 && backing.len() > 0 {
+            e4 := io::eprint("cannot use " + config::written(endpoint.host.clone(),
+                    endpoint.port.clone()) + ": " + problem.to_str())
+            if e4 != noerr { return conn, false, false }
         }
         e2 := pool.refused.send(Refused{times: times.clone(), until: if times >= 3 { now_ms() + 10000 } else { 0 }})
         if e2 != noerr { return conn, false, false }
