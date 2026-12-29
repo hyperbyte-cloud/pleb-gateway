@@ -3,6 +3,7 @@ import std/crypto/rand
 import std/math/bits
 import std/net
 import std/sync
+import std/task
 import std/time
 
 # One client connection: reads requests, picks a backend for each, and passes both bodies along as they
@@ -12,10 +13,13 @@ import std/time
 
 import change
 import config
+import h2
+import hpack
 import http1
 import log
 import metrics
 import route
+import sock
 import tls13
 import upstream
 import wire
@@ -30,6 +34,10 @@ const broken = 3
 # the answer is one that the rule doesn't want.
 const stale    = 1
 const unwanted = 2
+# The backend has said that it did nothing with the request, so that it can go out again whatever it is. And the
+# backend hung up, but the request can't go out again.
+const untouched     = 3
+const gone_for_good = 4
 
 # What can go wrong with a request, and what the log says of it.
 const no_answer   = 1
@@ -95,6 +103,10 @@ struct Shared {
     problems: list<list<byte>>,
     # Pieces of the access log for the thread that writes it.
     pieces: channel<list<byte>>,
+    # For HTTP/2.
+    fixed: list<hpack::Fixed>,
+    # How a client with HTTP/2 begins, up to the first empty line.
+    preface: list<byte>,
 }
 
 # A client's connection. buf holds what it sent and nobody has used yet, decrypted.
@@ -152,6 +164,20 @@ struct Client {
     # How a line starts, and the key that this was made for.
     log_start: list<byte>,
     log_key:   int,
+
+    # With HTTP/2 this stands for one stream of the connection, and conn and link are not to be touched. headed says that
+    # the head of the answer is out, and final that what goes out next is the last of it.
+    stream: list<h2::Flow>,
+    headed: bool,
+    final:  bool,
+    # Whoever carries the body of the request to the backend leaves word here.
+    busy: list<channel<Carried>>,
+}
+
+# What a task that carries a request's body leaves behind: 0 if all of it went, and what it wrote with.
+struct Carried {
+    code: int,
+    wire: wire::Wire,
 }
 
 # Forgets what the next request may not say anew. In a loop over many requests that are alike nothing changes here,
@@ -211,7 +237,8 @@ func most_spare() int { return 8 }
 func shared_new(
     words:  http1::Words,
     going:  channel<bool>,
-    pieces: channel<list<byte>>
+    pieces: channel<list<byte>>,
+    fixed:  list<hpack::Fixed>
 ) (Shared, err) {
     now := sync::channel<list<Version>>(1)
     none: list<Version>
@@ -219,7 +246,7 @@ func shared_new(
     out  := Shared{words: words, now: now, going: going, spare: sync::channel<int>(most_spare()),
             book: book,
             page: sync::channel<log::Page>(1), parts: log::parts(),
-            problems: problems(), pieces: pieces}
+            problems: problems(), pieces: pieces, fixed: fixed, preface: h2::preface().slice(0, 18)}
     e1 := out.now.send(none)
     if e1 != noerr { return out, e1 }
     e2 := out.book.send(metrics::book_new())
@@ -291,7 +318,7 @@ func is_past(until: int) bool { return until > 0 && upstream::now_ms() >= until 
 # handshake along the way.
 func fill(c: &mut Client, limit: int, wait: int) int {
     if !c.tls {
-        data, got := wire::receive(&c.conn, limit.clone())
+        data, got := sock::receive(&c.conn, limit.clone())
         if got != ready { return got }
         if c.logged { c.received = c.received + data.len() }
         if c.buf.len() == 0 { c.buf = data } else { http1::append_all(&mut c.buf, &data) }
@@ -301,13 +328,13 @@ func fill(c: &mut Client, limit: int, wait: int) int {
     deadline := upstream::now_ms() + limit
     left     := limit
     for {
-        data, got := wire::receive(&c.conn, left.clone())
+        data, got := sock::receive(&c.conn, left.clone())
         if got != ready { return got }
         c.heard = true
         out, plain, problem := tls13::feed(&mut c.link, &mut data)
         failed := problem != noerr
         if out.len() > 0 {
-            e1 := wire::send(&c.conn, &out, wait.clone())
+            e1 := sock::send(&c.conn, &out, wait.clone())
             if e1 != noerr { return broken }
         }
         if failed { return broken }
@@ -323,8 +350,12 @@ func fill(c: &mut Client, limit: int, wait: int) int {
 }
 
 func reply(c: &mut Client, data: list<byte>, wait: int) err {
+    if c.stream.len() > 0 {
+        nothing: list<byte>
+        return reply_stream(c, &data, &nothing, 0, 0, wait)
+    }
     if c.logged { c.sent = c.sent + data.len() }
-    if !c.tls { return wire::send(&c.conn, &data, wait.clone()) }
+    if !c.tls { return sock::send(&c.conn, &data, wait.clone()) }
     none: list<byte>
     if c.logged { c.sent = c.sent - data.len() }
     return reply_both(c, &none, &data, 0, data.len(), wait.clone())
@@ -339,11 +370,74 @@ func reply_both(
     to:    int,
     wait:  int
 ) err {
+    if c.stream.len() > 0 { return reply_stream(c, first, data, from, to, wait) }
     if c.logged { c.sent = c.sent + first.len() + to - from }
-    if !c.tls { return wire::send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
+    if !c.tls { return sock::send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
     out, problem := tls13::write(&mut c.link, first, data, from.clone(), to.clone())
     if problem != noerr { return problem }
-    return wire::send(&c.conn, &out, wait.clone())
+    return sock::send(&c.conn, &out, wait.clone())
+}
+
+# Sends first and then data[from..to] on a stream. The first of it is the head of the answer, in HTTP/1.1 and whole.
+func reply_stream(
+    c:     &mut Client,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    gone := error("the client has given up")
+    if c.logged { c.sent = c.sent + first.len() + to - from }
+    if c.headed {
+        if !h2::send_data(&c.stream[0], first, data, from, to, c.final.clone(), wait) { return gone }
+        return noerr
+    }
+    end := wire::head_size(first)
+    if end < 0 { return error("no head") }
+    line    := c.stream[0].line[0].clone()
+    block   := hpack::pack_answer(&line.fixed[0], first, end.clone())
+    interim := first[9] == 0x31
+    alone   := first.len() == end && from == to
+    if c.final && !alone && !interim {
+        body := first.slice(end.clone(), first.len())
+        sent := h2::send_all(&c.stream[0], &block, &body, data, from.clone(), to.clone())
+        if sent < 0 { return gone }
+        if sent > 0 {
+            c.headed = true
+            return noerr
+        }
+    }
+    if !h2::send_head(&c.stream[0], &block, alone && c.final && !interim) { return gone }
+    if interim { return noerr }
+    c.headed = true
+    if alone { return noerr }
+    rest := first.slice(end, first.len())
+    if !h2::send_data(&c.stream[0], &rest, data, from, to, c.final.clone(), wait) { return gone }
+    return noerr
+}
+
+# Ends an answer on a stream, with these lines as trailers if there are any.
+func end_stream(c: &mut Client, trailers: &list<byte>) bool {
+    if trailers.len() == 0 { return h2::send_end(&c.stream[0]) }
+    block: list<byte>
+    line := c.stream[0].line[0].clone()
+    hpack::put_lines(&mut block, &line.fixed[0], trailers, 0, trailers.len())
+    return h2::send_head(&c.stream[0], &block, true)
+}
+
+# The same, with the trailers that the backend sent.
+func end_with(c: &mut Client, backend: &mut wire::Wire) bool {
+    trailers: list<byte>
+    if backend.two.len() > 0 { trailers = backend.two[0].trailers.clone() }
+    return end_stream(c, &trailers)
+}
+
+# Refuses a request whose head is too long.
+func too_long(c: &mut Client, wait: int) {
+    nowhere_yet(c)
+    c.problem = long_head
+    if refuse(c, 431, false, false, wait) { return }
 }
 
 # Says goodbye. Closing with unread bytes from the client would reset the connection, and could cost it our last
@@ -352,7 +446,7 @@ func hang_up(c: &mut Client) {
     if c.tls && tls13::established(&c.link) {
         bye, e1 := tls13::close_notify(&mut c.link)
         if e1 != noerr { return }
-        e2 := wire::send(&c.conn, &bye, 1000)
+        e2 := sock::send(&c.conn, &bye, 1000)
         if e2 != noerr { return }
     }
     if !c.unread && c.buf.len() == 0 { return }
@@ -362,7 +456,7 @@ func hang_up(c: &mut Client) {
     for {
         left := deadline - upstream::now_ms()
         if left <= 0 { return }
-        data, got := wire::receive(&c.conn, left.clone())
+        data, got := sock::receive(&c.conn, left.clone())
         if got != ready { return }
     }
 }
@@ -407,6 +501,7 @@ func say(
     rest := ("Connection: " + (if keep { "keep-alive" } else { "close" }) + nl + nl +
             (if is_head { "" } else { body })).bytes()
     http1::append_all(&mut out, &rest)
+    if c.stream.len() > 0 { c.final = true }
     problem := reply(c, out, wait.clone())
     if problem != noerr { return false }
     if !keep { c.unread = true }
@@ -436,8 +531,18 @@ func last_chunk() list<byte> { return ("0" + http1::crlf() + http1::crlf()).byte
 # Waits for the client or the backend to send something. Returns whether the backend did, and what became of
 # the wait.
 func backend_speaks(client_fd: int, backend: &mut wire::Wire, wait: int) (bool, int) {
-    fds    := [backend.tcp.fd.clone(), client_fd]
+    fds    := [backend.tcp.fd.clone(), client_fd.clone()]
     events := [net::poll_in(), net::poll_in()]
+    # A stream has no socket of its own to wait for, so look at it now and then.
+    if backend.two.len() > 0 {
+        for waited := 0; waited < wait; waited = waited + 50 {
+            if wire::speaks(backend) { return true, ready }
+            seen, problem := net::poll_fd(client_fd.clone(), net::poll_in(), 50)
+            if problem != noerr { return false, broken }
+            if seen != 0 { return false, ready }
+        }
+        return false, late
+    }
     for {
         if backend.ahead.len() > 0 { return true, ready }
         seen, problem := net::poll_many(fds.clone(), events.clone(), wait.clone())
@@ -469,6 +574,7 @@ func upload(
             if h.framing == http1::by_length() {
                 have := c.buf.len() - from
                 take := if left < have { left.clone() } else { have }
+                if left == take && backend.two.len() > 0 { wire::set_final(backend, true) }
                 if take > 4096 {
                     problem := wire::put(backend, &out, &c.buf, from.clone(), from + take,
                             within(wait.clone(), until.clone()))
@@ -484,21 +590,30 @@ func upload(
                 plain, used, last, problem := http1::chunk_feed(&mut c_in[0], &c.buf)
                 if problem != noerr { return 400 }
                 c.buf = c.buf.slice(used.clone(), c.buf.len())
-                piece := chunk(&plain)
+                # HTTP/2 has no chunks.
+                piece := if backend.two.len() > 0 { plain } else { chunk(&plain) }
                 http1::append_all(&mut out, &piece)
-                if last {
+                if last && backend.two.len() == 0 {
                     end := last_chunk()
                     http1::append_all(&mut out, &end)
                 }
                 finished = last
             }
         }
+        if backend.two.len() > 0 { wire::set_final(backend, finished.clone()) }
         if out.len() > 0 {
             problem := wire::put(backend, &out, &c.buf, 0, 0, within(wait.clone(), until.clone()))
             if problem != noerr { return 1 }
             out = []
         }
-        if finished { return 0 }
+        if finished {
+            # The end may still have to be said, and does no harm if it was.
+            if backend.two.len() > 0 {
+                nothing: list<byte>
+                said := wire::finish_stream(backend, &nothing)
+            }
+            return 0
+        }
         # As long as the client is faster, there is no need to wait.
         there := fill(c, 0, within(wait.clone(), until.clone()))
         if there == ready { continue }
@@ -514,10 +629,85 @@ func upload(
     }
 }
 
+# Carries the body of a request on a stream to the backend, while another task waits for the answer.
+func carry(from: h2::Flow, to: wire::Wire, chunked: bool, wait: int, out: channel<Carried>) err {
+    code := 1
+    none: list<byte>
+    for {
+        kind, data := h2::recv(&from, wait.clone())
+        if kind == h2::got_data() {
+            # HTTP/2 to the backend needs no chunks.
+            if chunked && to.two.len() == 0 { data = chunk(&data) }
+            e1 := wire::put(&mut to, &data, &none, 0, 0, wait.clone())
+            if e1 != noerr { break }
+            continue
+        }
+        if kind == h2::got_trailers() {
+            if to.two.len() == 0 { continue }
+            if wire::finish_stream(&mut to, &data) { code = 0 }
+            break
+        }
+        if kind != h2::got_end() { break }
+        if to.two.len() > 0 {
+            if wire::finish_stream(&mut to, &none) { code = 0 }
+            break
+        }
+        if !chunked {
+            code = 0
+            break
+        }
+        last := last_chunk()
+        e2   := wire::put(&mut to, &last, &none, 0, 0, wait.clone())
+        if e2 == noerr { code = 0 }
+        break
+    }
+    # A request that is not whole must not look like one, and nobody should wait for an answer to it.
+    if code != 0 {
+        if to.two.len() > 0 {
+            if to.two[0].stream.len() > 0 { h2::quit_unanswered(&to.two[0].stream[0]) }
+        } else { give_up(&mut to) }
+    }
+    return out.send(Carried{code: code, wire: to})
+}
+
+func give_up(w: &mut wire::Wire) {
+    if w.two.len() > 0 {
+        if w.two[0].stream.len() > 0 { h2::quit(&w.two[0].stream[0]) }
+        return
+    }
+    e := net::tcp_shutdown(&w.tcp, net::shut_rdwr())
+    if e != noerr { return }
+}
+
+# Waits for the backend. For a client's stream it looks now and then whether the client is still there, and doesn't lose
+# patience as long as the request is still on its way.
+func hear(
+    c:       &mut Client,
+    backend: &mut wire::Wire,
+    wait:    int,
+    until:   int
+) (list<byte>, int) {
+    if c.stream.len() == 0 { return wire::get(backend, within(wait, until)) }
+    waited := 0
+    for {
+        slice := if wait - waited < 1000 { wait - waited } else { 1000 }
+        if slice <= 0 { return [], late }
+        data, got := wire::get(backend, within(slice.clone(), until.clone()))
+        if got != late { return data, got }
+        if h2::gone(&c.stream[0]) >= 0 { return [], broken }
+        if is_past(until.clone()) { return [], late }
+        waited = waited + slice
+        if c.busy.len() > 0 {
+            if c.busy[0].len() == 0 { waited = 0 }
+        }
+    }
+}
+
 # Reads the backend's answer up to the end of its head at least, leaving out interim ones. Returns the head,
 # the bytes, where the head ends in them, and 0, the status to answer with instead, or -1 if the backend hung
 # up without a word.
 func read_answer(
+    c:       &mut Client,
     backend: &mut wire::Wire,
     is_head: bool,
     socket:  bool,
@@ -534,7 +724,7 @@ func read_answer(
         if end < 0 {
             if buf.len() > max_head() { return none, [], 0, 502 }
             seen = buf.len()
-            data, got := wire::get(backend, within(wait.clone(), until.clone()))
+            data, got := if c.stream.len() == 0 { wire::get(backend, within(wait.clone(), until.clone())) } else { hear(c, backend, wait.clone(), until.clone()) }
             if got == late { return none, [], 0, 504 }
             if got != ready { return none, [], 0, if silent { -1 } else { 502 } }
             silent = false
@@ -576,6 +766,7 @@ func download(
             if h.framing == http1::by_length() {
                 take := if left < have { left.clone() } else { have.clone() }
                 if take.clone() < have { clean = false }
+                if c.stream.len() > 0 && take == left { c.final = true }
                 if take > 4096 {
                     problem := reply_both(c, &out, &data, from.clone(), from + take,
                             within(wait.clone(), until.clone()))
@@ -601,6 +792,7 @@ func download(
                 http1::append_all(&mut out, &rest)
             }
         }
+        if finished && c.stream.len() > 0 { c.final = true }
         if finished && chunked {
             end := last_chunk()
             http1::append_all(&mut out, &end)
@@ -610,8 +802,14 @@ func download(
             if problem != noerr { return false, false }
             out = []
         }
-        if finished { return true, clean }
-        more, got := wire::get(backend, within(wait.clone(), until.clone()))
+        if finished {
+            # The end may still have to be said, and does no harm if it was.
+            if c.stream.len() > 0 {
+                ended_now := h2::send_end(&c.stream[0])
+            }
+            return true, clean
+        }
+        more, got := if c.stream.len() == 0 { wire::get(backend, within(wait.clone(), until.clone())) } else { hear(c, backend, wait.clone(), until.clone()) }
         data = more
         from = 0
         if got != ready {
@@ -621,6 +819,7 @@ func download(
                 problem := reply(c, last_chunk(), within(wait.clone(), until.clone()))
                 if problem != noerr { return false, false }
             }
+            if c.stream.len() > 0 { return end_with(c, backend), false }
             return true, false
         }
     }
@@ -715,7 +914,7 @@ func tunnel(
         }
         quiet = 0
         if up.len() == 0 && !client_done && seen[0] != 0 && client > 0 {
-            data, got := wire::receive(&c.conn, 0)
+            data, got := sock::receive(&c.conn, 0)
             if got == broken { return }
             if got == ended { client_done = true }
             if got == ready {
@@ -762,6 +961,63 @@ func roll(c: &mut Client) int {
     return x.clone()
 }
 
+# Waits for the task that still carries the body of a request, once its answer is through or lost. Returns what forward()
+# would for the two together.
+func settle(c: &mut Client, backend: &mut wire::Wire, clean: bool, again: int) (bool, int) {
+    # The answer can be there before all of the request is. Then nobody needs the rest.
+    if c.busy[0].len() == 0 {
+        clean = false
+        h2::quit(&c.stream[0])
+        give_up(backend)
+    }
+    left, e := c.busy[0].recv()
+    c.busy = []
+    h2::resume(&c.stream[0])
+    if e != noerr { return false, again }
+    if left.code != 0 { clean = false } else { wire::rejoin(backend, &left.wire) }
+    # What has gone out can't go out again.
+    if again == stale || again == untouched { return clean, gone_for_good }
+    return clean, again
+}
+
+# Sends the head of a stream's request, and has a task carry the body if there is one. Returns what upload() would.
+func send_on(
+    c:       &mut Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    head:    &list<byte>,
+    wait:    int,
+    until:   int
+) int {
+    none: list<byte>
+    body := h.framing != http1::no_body()
+    wire::set_final(backend, !body)
+    e := wire::put(backend, head, &none, 0, 0, within(wait.clone(), until))
+    wire::set_final(backend, false)
+    if e != noerr { return 1 }
+    if !body { return 0 }
+    c.busy.push(sync::channel<Carried>(1))
+    t := task::spawn_here(carry, c.stream[0].clone(), wire::half(backend), h.framing ==
+            http1::by_chunks(), wait, c.busy[0].clone())
+    return 0
+}
+
+# An answer that ends with its head has to say so there: gRPC tells errors that way.
+func note_final(c: &mut Client, backend: &mut wire::Wire, answer: &http1::Head, alone: bool) {
+    empty := answer.framing == http1::no_body() || (answer.framing == http1::by_length() && answer.size == 0)
+    c.final = alone && (empty || wire::is_over(backend))
+}
+
+# Ends an answer that is not whole, so that the client can tell.
+func cut(c: &mut Client) {
+    if c.stream.len() > 0 {
+        h2::release(&c.stream[0], h2::code_internal())
+        return
+    }
+    e := net::tcp_shutdown(&c.conn, net::shut_rdwr())
+    if e != noerr { return }
+}
+
 # Passes one request on, and its answer back. Returns whether the client's connection can go on, whether the
 # backend's can, and why the request may be tried again, or 0. retry says that the rule still allows it. head is
 # what the backend gets, and what there is of the body starts at c.buf[from]. used says that the connection to the
@@ -785,7 +1041,8 @@ func forward(
         e1 := reply(c, go.clone(), wait.clone())
         if e1 != noerr { return false, false, 0 }
     }
-    sent := upload(c, backend, h, head, from.clone(), wait.clone(), until.clone())
+    sent := 0
+    if c.stream.len() > 0 { sent = send_on(c, backend, h, &head, wait.clone(), until.clone()) } else { sent = upload(c, backend, h, head, from.clone(), wait.clone(), until.clone()) }
     if sent < 0 {
         # What nginx says for a client that is gone.
         note_status(c, 499)
@@ -800,11 +1057,13 @@ func forward(
     keep := h.keep_alive && (sent == 0 || h.framing == http1::no_body()) && shared.going.open() &&
             !c.leaving
     if sent == 1 { c.unread = true }
-    answer, data, end, status := read_answer(backend, h.is_head.clone(), h.websocket.clone(),
+    answer, data, end, status := read_answer(c, backend, h.is_head.clone(),
+            h.websocket.clone(),
             &shared.words,
             wait.clone(), until.clone())
     # The program may be about to stop by now.
     if !shared.going.open() { keep = false }
+    if status == -1 && backend.two.len() > 0 && wire::is_unused(backend) { return keep, false, untouched }
     if status == -1 && used { return keep, false, stale }
     if status == -1 { status = 502 }
     if status > 0 {
@@ -835,20 +1094,21 @@ func forward(
     # Whatever came after a request for a WebSocket was meant for that, and must not be taken for a request.
     if h.websocket && c.buf.len() > 0 { keep = false }
     # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
-    chunked := answer.framing >= http1::by_chunks() && h.minor == 1
+    chunked := answer.framing >= http1::by_chunks() && h.minor == 1 && c.stream.len() == 0
     if answer.framing >= http1::by_chunks() && !chunked { keep = false }
     framing := answer.framing.clone()
     if framing >= http1::by_chunks() { framing = if chunked { http1::by_chunks() } else { http1::until_close() } }
     note_status(c, answer.status.clone())
+    if c.stream.len() > 0 { note_final(c, backend, &answer, data.len() == end) }
     out := http1::response_head(&answer, &data, keep.clone(), framing.clone(), &rule.response,
             &shared.words)
-    whole, clean := download(c, backend, &answer, chunked.clone(), out, data, end, wait.clone(),
+    whole, clean := download(c, backend, &answer, chunked.clone(), out, data, end,
+            wait.clone(),
             until.clone())
     if !whole {
         c.problem = cut_off
         # Cut it off, without the close_notify that would make a short body look whole.
-        e3 := net::tcp_shutdown(&c.conn, net::shut_rdwr())
-        if e3 != noerr { return false, false, 0 }
+        cut(c)
         return false, false, 0
     }
     return keep, clean && sent == 0 && answer.keep_alive, 0
@@ -1089,7 +1349,13 @@ func follow(
     matched:  int,
     keep:     bool
 ) bool {
-    wait := v.settings.waits.progress.clone()
+    wait    := v.settings.waits.progress.clone()
+    patient := false
+    if c.stream.len() > 0 {
+        # Calls may be silent for as long as they like: they have deadlines of their own.
+        grpc := "content-type: application/grpc".bytes()
+        patient = bytes::index_of(&c.buf, &grpc) >= 0
+    }
     target: list<byte>
     if rule.rewrite.kind != change::keep() {
         target = change::target(rule.rewrite.kind.clone(), &rule.rewrite.path, matched, &c.buf,
@@ -1111,7 +1377,7 @@ func follow(
         if picks.len() == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
         s = rule.targets[picks[0]].service.clone()
     } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
-    return deliver(c, shared, s.clone(), &v.settings.waits, rule, &v.settings.services[s].endpoints,
+    return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule, &v.settings.services[s].endpoints,
             &v.pools[s], &v.settings.services[s].tls,
             &v.numbers.endpoint_slots[s], h, head, from, keep)
 }
@@ -1123,6 +1389,7 @@ func deliver(
     shared:    &Shared,
     service:   int,
     waits:     &config::Waits,
+    patient:   bool,
     rule:      &config::Rule,
     endpoints: &list<config::Endpoint>,
     pools:     &list<upstream::Pool>,
@@ -1133,13 +1400,14 @@ func deliver(
     from:      int,
     keep:      bool
 ) bool {
-    wait := waits.progress.clone()
+    wait := if patient { waits.tunnel.clone() } else { waits.progress.clone() }
     now  := c.start / 1000
     # Connections that are kept may close just as we send on them.
     sure    := h.repeatable && h.framing == http1::no_body()
     used    := true
     total   := if rule.request_limit > 0 { now + rule.request_limit } else { 0 }
     retries := if sure { rule.retries.clone() } else { 0 }
+    spared  := 0
     tried: list<int>
     for {
         until := total.clone()
@@ -1153,7 +1421,8 @@ func deliver(
         which     := 0
         limit     := within(waits.connect.clone(), until.clone())
         if upstream::is_simple(endpoints, pools) {
-            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], backing, limit,
+            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], backing, &shared.fixed,
+                    limit,
                     used.clone(),
                     sure.clone(),
                     now.clone())
@@ -1165,7 +1434,8 @@ func deliver(
             order := upstream::order(endpoints, pools, roll(c))
             if order.len() == 0 { return nowhere(c, h.is_head.clone(), keep.clone(), wait.clone()) }
             for e in upstream::untried_first(order, &tried) {
-                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], backing, limit.clone(),
+                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], backing, &shared.fixed,
+                        limit.clone(),
                         used.clone(),
                         sure.clone(), now.clone())
                 if ok {
@@ -1191,6 +1461,11 @@ func deliver(
         more, clean, again := forward(c, h, head.clone(), from.clone(), &mut backend, old.clone(),
                 wait.clone(), until.clone(), waits.tunnel.clone(), rule, retries > 0 &&
                 !is_past(total.clone()), shared)
+        if c.busy.len() > 0 {
+            all_clean, then := settle(c, &mut backend, clean, again)
+            clean = all_clean
+            again = then
+        }
         if clean {
             now = upstream::now_ms()
             e2 := upstream::put_back(&pools[which], backend, now.clone())
@@ -1210,8 +1485,13 @@ func deliver(
             tried.push(which)
             continue
         }
+        if again == untouched && spared < 3 {
+            spared = spared + 1
+            if c.logged { c.attempts = c.attempts - 1 }
+            continue
+        }
         # Whatever cannot be sent twice ends here: the backend may have acted on it.
-        if !sure {
+        if !sure || again == gone_for_good || again == untouched {
             c.failed = true
             c.problem = hung_up
             return refuse(c, 502, h.is_head.clone(), false, wait.clone())
@@ -1223,9 +1503,9 @@ func deliver(
 }
 
 # Serves a connection that came in at a door until either side is done with it. v is the version that holds.
-func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err {
+func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (list<Client>, err) {
     place := v[0].doors[door.clone()].clone()
-    if place < 0 { return net::tcp_close(&mut conn) }
+    if place < 0 { return [], net::tcp_close(&mut conn) }
     tls   := v[0].settings.listeners[place].tls.clone()
     host  := conn.peer_host.bytes()
     about := http1::about_client(&host, tls.clone(), &shared.words)
@@ -1236,7 +1516,10 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err
             start: 0, status: 0, rule: -1, service: -1, endpoint: -1,
             failed: false, problem: 0, opened: 0, logged: false, received: 0, sent: 0, attempts: 0,
             words: [],
-            page: log::page_new(), log_start: [], log_key: -1}
+            page: log::page_new(), log_start: [], log_key: -1, stream: [], headed: false,
+            final: false, busy: []}
+    two := v[0].settings.listeners[place].http2.clone()
+    if two && c.tls { c.link.http2 = true }
     count(shared, metrics::connections(), 1)
     first := true
     for {
@@ -1253,6 +1536,10 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err
             }
             break
         }
+        # This is how HTTP/2 begins. Somebody else sees to that.
+        if first && two && (end == 18 || c.link.chosen) {
+            if c.link.chosen || c.buf.slice(0, 18) == shared.preface { return [c], noerr }
+        }
         # A request keeps the version that holds when its head is there.
         if !v[0].valid.open() {
             next, e2 := current(shared)
@@ -1267,5 +1554,5 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) err
     }
     hang_up(&mut c)
     book(&mut c, shared, true)
-    return net::tcp_close(&mut c.conn)
+    return [], net::tcp_close(&mut c.conn)
 }

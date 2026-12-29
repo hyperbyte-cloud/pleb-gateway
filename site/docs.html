@@ -26,6 +26,7 @@
 <a href="#settings-file">Settings file</a>
 <a href="#listeners">Listeners</a>
 <a href="#services">Services</a>
+<a href="#http-2-grpc">HTTP/2, gRPC</a>
 <a href="#routes">Routes</a>
 <a href="#changes">Changes</a>
 <a href="#retries">Retries</a>
@@ -99,8 +100,9 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls</code></td><td>Whether to speak HTTPS to the pods</td><td><code>"false"</code></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-name</code></td><td>Who the pods have to be</td><td><code>service.namespace.svc</code></td></tr>
 <tr><td><code>pleb-gateway.hyperbyte.cloud/backend-tls-secret</code></td><td>A TLS secret whose <code>ca.crt</code> has the authority to trust, as cert-manager makes them</td><td>the usual ones</td></tr>
+<tr><td><code>pleb-gateway.hyperbyte.cloud/backend-http2</code></td><td>Whether to speak HTTP/2 to the pods, as gRPC needs</td><td><code>"false"</code></td></tr>
 </tbody></table></div>
-<p>Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
+<p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>replicas</code></td><td>How many pods</td><td>2</td></tr>
 <tr><td><code>ingressClass.name</code>, <code>ingressClass.default</code></td><td>The class, and whether Ingresses without one are for it</td><td><code>pleb</code>, <code>false</code></td></tr>
@@ -153,6 +155,7 @@ health = { path = "/healthz" }</code></pre></div>
 <div class="table"><table><thead><tr><th>Setting</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>endpoints</code></td><td><code>address</code> and <code>weight</code>. Weight 0 gets no requests</td><td>weight 1</td></tr>
 <tr><td><code>tls</code></td><td>Speak HTTPS to the endpoints. <code>name</code> is who they have to be, by default the name or address of each endpoint. <code>ca</code> is a PEM file with the authorities to trust, by default the system's</td><td>plain HTTP</td></tr>
+<tr><td><code>http2</code></td><td>Speak HTTP/2 to the endpoints, as gRPC needs. With <code>tls</code> they have to agree to it, and without they have to expect it</td><td>false</td></tr>
 <tr><td><code>health.path</code></td><td>Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough</td><td></td></tr>
 <tr><td><code>health.interval_ms</code></td><td>How often to check</td><td>5000</td></tr>
 <tr><td><code>health.timeout_ms</code></td><td>How long to wait for an answer</td><td>2000</td></tr>
@@ -161,6 +164,15 @@ health = { path = "/healthz" }</code></pre></div>
 <p><strong>Certificates of backends are always checked</strong>, and there is no setting to skip that. For an authority of your own, set <code>ca</code>: <code>tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }</code>. <code>tls = {}</code> takes the defaults. Backends need TLS 1.3.</p>
 <p>Without <code>health</code> there are no checks. With it, three failures in a row take an endpoint out, and two passes bring it back. If all are out, requests get a 503.</p>
 <p>Even without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.</p>
+<h2 id="http-2-grpc">HTTP/2 and gRPC</h2>
+<p>Clients get HTTP/2 over HTTPS if they ask for it, as browsers do, and on plain listeners if they start with it. <code>http2 = false</code> on a listener turns it off.</p>
+<p>To backends it is HTTP/1.1, unless the service says otherwise. gRPC needs that:</p>
+<div class="panel"><pre><code class="toml">[services.greeter]
+endpoints = [{ address = "10.0.0.5:50051" }]
+http2 = true</code></pre></div>
+<p>In Kubernetes, give the port of the Service <code>appProtocol: kubernetes.io/h2c</code>, or the Ingress the annotation <code>backend-http2</code>.</p>
+<p>All four kinds of gRPC call work, over TLS and without. A call may be silent for as long as <code>tunnel_idle_ms</code> says.</p>
+<p>A client can have 128 requests in progress on a connection. Those that send floods of resets, headers or control frames are cut off.</p>
 <h2 id="routes">Routes</h2>
 <div class="panel"><pre><code class="toml">[[routes]]
 name = "api"
@@ -208,7 +220,7 @@ timeouts = { request_ms = 30000, backend_ms = 10000 }</code></pre></div>
 <tr><td><code>idle_ms</code></td><td>The next request on an open connection</td><td>15000</td></tr>
 <tr><td><code>connect_ms</code></td><td>A backend to accept a connection. Then the next is tried</td><td>5000</td></tr>
 <tr><td><code>progress_ms</code></td><td>Any progress of a body or a backend</td><td>60000</td></tr>
-<tr><td><code>tunnel_idle_ms</code></td><td>Anything to come over a WebSocket</td><td>3600000</td></tr>
+<tr><td><code>tunnel_idle_ms</code></td><td>Anything to come over a WebSocket or a gRPC call</td><td>3600000</td></tr>
 <tr><td><code>drain_ms</code></td><td>Going on after <code>SIGTERM</code>, while load balancers notice</td><td>0</td></tr>
 </tbody></table></div>
 <h2 id="reload-and-stop">Reloading and stopping</h2>
@@ -284,6 +296,7 @@ access = "json"           # or "off"</code></pre></div>
 <ul>
 <li><strong>HTTPS</strong> is 8 to 27% ahead of nginx, except for 100 KB uploads, where it is 3% behind.</li>
 <li><strong>Plain HTTP</strong> is close to nginx. nginx is 3% ahead with 1,000 connections, and needs 4% less processor time for new connections.</li>
+<li><strong>HTTP/2</strong> came later and is not in the charts. For small answers over HTTPS it does 20 to 24% fewer requests than nginx, and for 100 KB answers about as many.</li>
 <li><strong>With 1,000 host names or with access logs on,</strong> nginx does better in a few more tests. That comes from earlier runs without Traefik.</li>
 <li><strong>Traefik</strong> is ahead in one test, new HTTPS connections, by 1% and with more processor time.</li>
 </ul>
@@ -297,7 +310,8 @@ access = "json"           # or "off"</code></pre></div>
 <h2 id="limits">Limits</h2>
 <ul>
 <li><strong>The cryptography has had no independent review.</strong> It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.</li>
-<li>There is no HTTP/2, no authentication and no rate limiting yet.</li>
+<li>There is no authentication and no rate limiting yet.</li>
+<li>HTTP/2 has no server push and no <code>Upgrade: h2c</code>, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.</li>
 <li><code>X-Forwarded-For</code> always holds the address that the connection came from. What a client or a CDN in front says there is dropped.</li>
 <li>A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.</li>
 <li>Each thread keeps about 1 MB of memory for reuse.</li>

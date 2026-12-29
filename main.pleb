@@ -12,6 +12,7 @@ import std/time
 import admin
 import config
 import health
+import hpack
 import http1
 import keys
 import kube
@@ -19,6 +20,7 @@ import log
 import metrics
 import names
 import proxy
+import streams
 import tls13
 import upstream
 
@@ -37,7 +39,9 @@ struct Server {
     # What is in use.
     settings: config::Config,
     # The addresses of endpoints that are given by name.
-    book:        channel<names::Book>,
+    book: channel<names::Book>,
+    # For HTTP/2.
+    fixed:       list<hpack::Fixed>,
     connections: int,
     workers:     list<proxy::Shared>,
     room:        sync::Semaphore,
@@ -66,7 +70,8 @@ func start_checks(s: &mut Server, settings: &config::Config) err {
             name := upstream::key(service.name.clone(), &e)
             mark := upstream::mark(&s.marks, name.clone())
             marks.put(name, mark.clone())
-            h := task::spawn(health::watch, e, service.health.clone(), service.tls.clone(), mark,
+            h := task::spawn(health::watch, e, service.health.clone(), service.tls.clone(),
+                    s.fixed.clone(), mark,
                     s.checking.clone())
         }
     }
@@ -99,8 +104,12 @@ func serve(
     room:   sync::Semaphore
 ) err {
     # What goes wrong on one connection is no reason to stop.
-    problem := proxy::serve(conn, door, &shared[0], v)
+    two, problem := proxy::serve(conn, door, &shared[0], v.clone())
     if problem != noerr { return leave(&shared[0], &room) }
+    if two.len() > 0 {
+        e := streams::serve(two[0].clone(), &shared[0], v)
+        if e != noerr { return leave(&shared[0], &room) }
+    }
     return leave(&shared[0], &room)
 }
 
@@ -410,9 +419,11 @@ func main() err {
     # Every thread has its own listeners, connections and pools, so that none has to wait for another. Tasks go to
     # the threads in turn.
     words := http1::words()
+    fixed := [hpack::fixed(&words)]
     going := sync::channel<bool>(1)
     ready := sync::channel<bool>(1)
     s     := Server{path: path.clone(), settings: settings.clone(), book: names::new(),
+            fixed: fixed.clone(),
 
             connections: settings.connections.clone(), workers: [], room: room,
             doors: [], marks: map<str, channel<bool>>{}, checking: sync::channel<bool>(1),
@@ -425,7 +436,7 @@ func main() err {
     written := sync::channel<bool>(1)
     writer  := sync::spawn(log::write_all, pieces.clone(), written.clone())
     for i := 0; i < os::processors(); i = i + 1 {
-        shared, e6 := proxy::shared_new(words.clone(), going.clone(), pieces.clone())
+        shared, e6 := proxy::shared_new(words.clone(), going.clone(), pieces.clone(), fixed.clone())
         if e6 != noerr { return e6 }
         s.workers.push(shared)
     }

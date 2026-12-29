@@ -1,0 +1,63 @@
+import std/net
+
+# Sending over sockets and reading from them, without ever holding up a thread.
+
+# How a wait for data ended.
+const ready  = 0
+const ended  = 1
+const late   = 2
+const broken = 3
+
+func is_ready() int { return ready }
+func is_ended() int { return ended }
+func is_late() int { return late }
+func is_broken() int { return broken }
+
+# Sends all of data, as long as the peer takes some of it every wait milliseconds.
+func send(conn: &net::TcpConn, data: &list<byte>, wait: int) err {
+    sent, full, problem := net::tcp_write_nb(conn, data.clone())
+    if problem != noerr { return problem }
+    if sent == data.len() { return noerr }
+    none: list<byte>
+    return send_both(conn, &none, data, sent, data.len(), wait.clone())
+}
+
+# Sends first and then data[from..to].
+func send_both(
+    conn:  &net::TcpConn,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    head := first.clone()
+    for {
+        sent, full, e1 := net::tcp_write_two_nb(conn, &head, data, from.clone(), to.clone())
+        if e1 != noerr { return e1 }
+        if sent == head.len() + to - from { return noerr }
+        if sent < head.len() { head = head.slice(sent.clone(), head.len()) } else {
+            from = from + sent - head.len()
+            head = []
+        }
+        events, e2 := net::poll_fd(conn.fd.clone(), net::poll_out(), wait.clone())
+        if e2 != noerr { return e2 }
+        if events == 0 { return error("proxy: the peer stopped reading") }
+    }
+}
+
+# Waits up to wait milliseconds for something to read, and reads it. With 0 it only looks.
+func receive(conn: &net::TcpConn, wait: int) (list<byte>, int) {
+    for {
+        if wait > 0 {
+            events, e1 := net::poll_fd(conn.fd.clone(), net::poll_in(), wait.clone())
+            if e1 != noerr { return [], broken }
+            if events == 0 { return [], late }
+        }
+        data, empty, eof, e2 := net::tcp_read_nb(conn, 65536)
+        if e2 != noerr { return [], broken }
+        if eof { return [], ended }
+        if !empty { return data, ready }
+        if wait == 0 { return [], late }
+    }
+}

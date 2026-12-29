@@ -56,6 +56,8 @@ struct Class {
 struct Service {
     # Names and numbers of its ports.
     ports: list<(str, int)>,
+    # The numbers of those that speak HTTP/2, as their appProtocol says.
+    modern: list<int>,
     # The name that one of type ExternalName stands for.
     outside:   str,
     addresses: list<(str, str)>,
@@ -212,7 +214,7 @@ func read_class(value: &json) Class {
 }
 
 func read_service(value: &json) Service {
-    out := Service{ports: [], outside: "", addresses: read_addresses(value)}
+    out := Service{ports: [], modern: [], outside: "", addresses: read_addresses(value)}
     if kubeapi::text_at(value.clone(), ["spec", "type"]) == "ExternalName" {
         out.outside = str::trim_suffix(kubeapi::text_at(value.clone(), ["spec", "externalName"]),
                 ".")
@@ -220,6 +222,8 @@ func read_service(value: &json) Service {
     for p in kubeapi::list_at(value.clone(), ["spec", "ports"]) {
         protocol := kubeapi::text_at(p.clone(), ["protocol"])
         if protocol != "" && protocol != "TCP" { continue }
+        speaks := kubeapi::text_at(p.clone(), ["appProtocol"])
+        if speaks == "kubernetes.io/h2c" || speaks == "grpc" { out.modern.push(kubeapi::number_at(p.clone(), ["port"])) }
         out.ports.push((kubeapi::text_at(p.clone(), ["name"]), kubeapi::number_at(p, ["port"])))
     }
     return out
@@ -521,7 +525,8 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
         for name in sort::strs(i.notes.keys()) {
             if str::starts_with(name.clone(), prefix()) {
                 short := name.slice(prefix().len(), name.len())
-                if !str::starts_with(short.clone(), "backend-tls") && short != "ssl-redirect" &&
+                if !str::starts_with(short.clone(), "backend-tls") && short != "backend-http2" &&
+                        short != "ssl-redirect" &&
                         short != "rewrite-prefix" && short !=
                         "request-timeout-ms" && short != "retries" {
                     out.problems.push(who.clone() + ": there is no annotation " + name)
@@ -560,7 +565,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             known   := false
             number  := p.backend.number.clone()
             s       := w.services.get(place.clone())
-            service := Service{ports: [], outside: "", addresses: []}
+            service := Service{ports: [], modern: [], outside: "", addresses: []}
             if s.is_some { service = s.value }
             if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.outside != "" && !wishes.outside {
                 out.problems.push(who.clone() + ": service " + place.clone() +
@@ -584,6 +589,16 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             if backing.name != "" { name = backing.name.clone() }
             if backing.on { title = title + " as " + name.clone() + " by " + backing.ca.clone() }
             if backing.broken { title = title + " not as asked" }
+            # An annotation goes before what the service says.
+            two  := false
+            said := note(&i, "backend-http2")
+            if said != "" && said != "true" && said != "false" { out.problems.push(who.clone() + ": annotation " + prefix() + "backend-http2: want true or false") }
+            for m in service.modern.clone() {
+                if m == number { two = true }
+            }
+            if said == "true" { two = true }
+            if said == "false" { two = false }
+            if two { title = title + " over HTTP/2" }
             if !services.get(title.clone()).is_some {
                 list: list<json>
                 seen  := map<str, bool>{}
@@ -607,6 +622,7 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
                     if backing.ca != "" { tls.push(("ca", json.jstr(backing.ca.clone()))) }
                     entry.push(("tls", object(tls)))
                 }
+                if two { entry.push(("http2", json.jbool(true))) }
                 services.put(title.clone(), object(entry))
             }
             host := if p.host == "" { "*" } else { ascii::lower(p.host.clone()) }

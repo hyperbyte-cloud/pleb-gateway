@@ -419,6 +419,25 @@ def tls_to_backends_and_services_outside():
 
 
 @test
+def backends_with_http2():
+    interop = e2e.tool("interop")
+    p = "pleb-gateway.hyperbyte.cloud/"
+    server = subprocess.Popen([interop, "web", f"{PODS[3]}:9090"])
+    try:
+        C.apply({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "h2", "namespace": "default"},
+                 "spec": {"ports": [{"port": 80, "name": "a", "appProtocol": "kubernetes.io/h2c"}, {"port": 81, "name": "b"}]}},
+                slice_of("h2", PODS[3:4], port=9090, port_name="a"), slice_of("h2", PODS[3:4], port=9090, port_name="b", tail="2"),
+                ingress("h2", [("h2.test", "/", "Prefix", "h2", 80), ("no.test", "/", "Prefix", "h2", 81)]),
+                ingress("h2-note", [("yes.test", "/", "Prefix", "h2", "b")], notes={p + "backend-http2": "true"}))
+        soon(lambda: GW.ask("h2.test", "/bytes?5")[2] == b"xxxxx")
+        soon(lambda: GW.ask("yes.test", "/bytes?5")[2] == b"xxxxx")
+        assert GW.ask("no.test", "/bytes?5")[0] == 502
+    finally:
+        server.kill()
+        C.kubectl("delete", "ingress", "h2", "h2-note", check=False)
+
+
+@test
 def endpoints_come_and_go():
     C.apply(service("many", ("", 80)), slice_of("many", PODS[2:4]), slice_of("many", PODS[4:5], tail="2"), ingress("many", [("many.test", "/", "Prefix", "many", 80)]))
     soon(lambda: {GW.pod("many.test") for _ in range(40)} == set(PODS[2:5]))

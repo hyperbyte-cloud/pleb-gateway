@@ -66,6 +66,9 @@ struct Server {
     server_name: str,
     # This is the client's side, made by for_client().
     client: bool,
+    # Whether we take HTTP/2 from clients who offer it, and whether it was chosen.
+    http2:  bool,
+    chosen: bool,
 }
 
 func no_traffic() Traffic {
@@ -78,7 +81,7 @@ func new(certs: list<keys::KeyPair>) Server {
     return Server{certs: shelf(certs), stage: Stage.hello, inbox: [], handshake: [],
             transcript: sha256::new(), suite: 0,
             asked: 0, reading: no_traffic(), writing: no_traffic(), next_read: [], flight_hash: [],
-            server_name: "", client: false}
+            server_name: "", client: false, http2: false, chosen: false}
 }
 
 # Takes over a connection on which we are the client, once its handshake is done. inbox and handshake are bytes that came
@@ -356,7 +359,8 @@ func on_hello(s: &mut Server, msg: list<byte>) (list<byte>, err) {
     if !h.aes && !h.chacha { return fail(s, 40, "the client offers no cipher that we have") }
     if !h.x25519 && !h.p256 { return fail(s, 40, "the client offers no group that we have") }
     if !h.has_shares { return fail(s, 109, "the client sent no key_share extension") }
-    if h.offers_alpn && !h.offers_http1 { return fail(s, 120, "the client does not offer http/1.1") }
+    s.chosen = s.http2 && h.offers_http2
+    if h.offers_alpn && !h.offers_http1 && !s.chosen { return fail(s, 120, "the client offers no protocol that we have") }
     if s.certs.pairs.len() == 0 { return fail(s, 112, "no certificate to serve") }
     at := choose(&s.certs, &h)
     if at < 0 { return fail(s, 40, "the client accepts no signature that our certificates make") }
@@ -425,8 +429,8 @@ func on_hello(s: &mut Server, msg: list<byte>) (list<byte>, err) {
     s.reading = reading
     s.writing = writing
 
-    flight := tlsmsg::encrypted_extensions(h.offers_http1)
-    chain  := tlsmsg::certificate(&s.certs.pairs[at].chain)
+    flight := tlsmsg::encrypted_extensions(if s.chosen { "h2" } else { if h.offers_http1 { "http/1.1" } else { "" } })
+    chain := tlsmsg::certificate(&s.certs.pairs[at].chain)
     bytes::append(&mut flight, &chain, 0, chain.len())
     sha256::write(&mut s.transcript, &flight)
     hashed  := sha256::digest(&s.transcript)
@@ -667,6 +671,32 @@ func feed(s: &mut Server, data: &mut list<byte>) (list<byte>, list<byte>, err) {
     out, plain, used, problem := records(s, &mut buf)
     if used < buf.len() { s.inbox = buf.slice(used.clone(), buf.len()) }
     return out, plain, problem
+}
+
+# Like feed(), for a side that only reads, as another copy of the connection writes. Returns whether the peer wants us to
+# have new keys, for renew() to see to.
+func feed_in(s: &mut Server, data: &mut list<byte>) (bool, list<byte>, err) {
+    out, plain, problem := feed(s, data)
+    return out.len() > 0 && problem == noerr, plain, problem
+}
+
+# Takes new keys for writing. Returns the message that says so, still with the old ones.
+func renew(s: &mut Server) (list<byte>, err) {
+    zero: list<byte> = [0x00]
+    answer := tlsmsg::message(24, zero)
+    out, e1 := wrap(&mut s.writing, 22, &answer)
+    if e1 != noerr { return [], e1 }
+    writing, e2 := updated(&s.writing)
+    if e2 != noerr { return [], e2 }
+    s.writing = writing
+    return out, noerr
+}
+
+# One connection out of the reading side of one copy and the writing side of another.
+func rejoined(reads: Server, writes: &Server) Server {
+    out := reads
+    out.writing = writes.writing.clone()
+    return out
 }
 
 # Encrypts first and then data[from..to] for the client.

@@ -29,6 +29,8 @@ struct Conn {
     handshake: list<byte>,
     # The server has said that nothing more will come.
     ended: bool,
+    # What the server chose to speak, or an empty text.
+    protocol: str,
 }
 
 func wrong(why: str) err { return error("tls: %s", why) }
@@ -41,7 +43,8 @@ func hello(
     random:  list<byte>,
     session: list<byte>,
     x:       list<byte>,
-    p:       list<byte>
+    p:       list<byte>,
+    http2:   bool
 ) list<byte> {
     fast := aes::gcm_is_fast()
     suites := if fast { tlsmsg::u16(tlsmsg::aes_128_gcm()) + tlsmsg::u16(tlsmsg::chacha20_poly1305()) } else { tlsmsg::u16(tlsmsg::chacha20_poly1305()) + tlsmsg::u16(tlsmsg::aes_128_gcm()) }
@@ -54,7 +57,7 @@ func hello(
     shares := tlsmsg::u16(tlsmsg::group_x25519()) + tlsmsg::u16(x.len()) + x +
             tlsmsg::u16(tlsmsg::group_p256()) +
             tlsmsg::u16(p.len()) + p
-    http := u8(8) + "http/1.1".bytes()
+    http := if http2 { u8(2) + "h2".bytes() } else { u8(8) + "http/1.1".bytes() }
     all  := tlsmsg::extension(43, u8(2) + tlsmsg::u16(0x0304)) +
             tlsmsg::extension(10, tlsmsg::u16(groups.len()) + groups) +
             tlsmsg::extension(13, tlsmsg::u16(kinds.len()) + kinds) +
@@ -195,6 +198,25 @@ func server_hello(msg: &list<byte>, session: &list<byte>) (int, int, list<byte>,
     return suite, group, share, noerr
 }
 
+# Finds the protocol that the server chose in its EncryptedExtensions.
+func protocol_of(msg: &list<byte>) str {
+    pos, end := tlsmsg::vector(msg, 4, 2, msg.len())
+    for pos < end {
+        kind := tlsmsg::number(msg, pos.clone(), 2, end.clone())
+        from, to := tlsmsg::vector(msg, pos + 2, 2, end.clone())
+        if to < 0 { return "" }
+        if kind == 16 {
+            a, b := tlsmsg::vector(msg, from, 2, to.clone())
+            c, d := tlsmsg::vector(msg, a, 1, b)
+            if d < 0 { return "" }
+            text, problem := bytes::to_str(msg.slice(c, d))
+            return if problem == noerr { text } else { "" }
+        }
+        pos = to
+    }
+    return ""
+}
+
 # Reads the certificates in a Certificate message.
 func chain_of(msg: &list<byte>) (list<list<byte>>, err) {
     a, b := tlsmsg::vector(msg, 4, 1, msg.len())
@@ -231,7 +253,7 @@ func proves(msg: &list<byte>, leaf: &x509::Certificate, hash: &list<byte>, t: &x
 }
 
 # Does the handshake on a new connection. Every step may take wait milliseconds.
-func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, wait: int) err {
+func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, http2: bool, wait: int) err {
     fresh, e1 := rand::bytes(128)
     if e1 != noerr { return e1 }
     session := fresh.slice(32, 64)
@@ -241,7 +263,7 @@ func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, wait: int) err {
     if e2 != noerr { return e2 }
     p_public, e3 := p256::public_key(&trusted.table, &p_key)
     if e3 != noerr { return e3 }
-    first := hello(host.clone(), fresh.slice(0, 32), session.clone(), x_public, p_public)
+    first := hello(host.clone(), fresh.slice(0, 32), session.clone(), x_public, p_public, http2)
     seen  := sha256::new()
     sha256::write(&mut seen, &first)
     e4 := put(c, 22, &first)
@@ -278,6 +300,7 @@ func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, wait: int) err {
     extensions, e9 := message(c, 8, wait.clone())
     if e9 != noerr { return e9 }
     sha256::write(&mut seen, &extensions)
+    c.protocol = protocol_of(&extensions)
     for c.handshake.len() < 4 {
         kind, body, e := record(c, wait.clone())
         if e != noerr { return e }
@@ -344,7 +367,7 @@ func handshake(c: &mut Conn, trusted: &x509::Trust, host: str, wait: int) err {
 
 func no_conn(tcp: net::TcpConn) Conn {
     return Conn{tcp: tcp, suite: 0, reading: tls13::no_traffic(), writing: tls13::no_traffic(),
-            inbox: [], handshake: [], ended: false}
+            inbox: [], handshake: [], ended: false, protocol: ""}
 }
 
 # Connects to address and checks that it is host. Each step may take wait milliseconds.
@@ -353,12 +376,13 @@ func connect(
     port:    int,
     host:    str,
     trusted: &x509::Trust,
+    http2:   bool,
     wait:    int
 ) (Conn, err) {
     tcp, e1 := net::dial_tcp_within(address, port, wait.clone())
     if e1 != noerr { return no_conn(tcp), e1 }
     c  := no_conn(tcp)
-    e2 := handshake(&mut c, trusted, host, wait)
+    e2 := handshake(&mut c, trusted, host, http2, wait)
     if e2 != noerr {
         e3 := close(&mut c)
         if e3 != noerr { return c, e3 }

@@ -204,6 +204,51 @@ spec:
 """
 
 
+# An app that speaks gRPC, and says so with the port of its service.
+CALLS = """
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: calls}
+spec:
+  selector: {matchLabels: {app: calls}}
+  template:
+    metadata: {labels: {app: calls}}
+    spec:
+      containers:
+      - name: calls
+        image: registry.k8s.io/e2e-test-images/agnhost:2.53
+        args: [grpc-health-checking]
+        ports: [{name: grpc, containerPort: 5000}]
+        readinessProbe: {grpc: {port: 5000}, periodSeconds: 1}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: calls}
+spec: {selector: {app: calls}, ports: [{port: 50051, targetPort: grpc, appProtocol: kubernetes.io/h2c}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: calls}
+spec:
+  ingressClassName: pleb
+  tls: [{hosts: [calls.test], secretName: app-tls}]
+  rules:
+  - host: calls.test
+    http: {paths: [{path: /, pathType: Prefix, backend: {service: {name: calls, port: {number: 50051}}}}]}
+"""
+
+
+def call(site):
+    """Asks for the health of the app over gRPC. Returns the version of HTTP, the message, and the headers and trailers."""
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "ask").write_bytes(bytes(5))
+        version = run("curl", "-sk", "--http2", "--max-time", "10", "--resolve", f"calls.test:{site.https}:{site.nodes[0]}", "-H", "content-type: application/grpc", "-H", "te: trailers",
+                      "--data-binary", f"@{tmp}/ask", "-D", tmp / "heads", "-o", tmp / "answer", "-w", "%{http_version}",
+                      f"https://calls.test:{site.https}/grpc.health.v1.Health/Check", check=False)
+        return version, (tmp / "answer").read_bytes() if (tmp / "answer").exists() else b"", (tmp / "heads").read_text()
+
+
 def pods():
     all = json.loads(kubectl("-n", NAME, "get", "pods", "-o", "json"))["items"]
     return [p for p in all if "deletionTimestamp" not in p["metadata"]]
@@ -263,6 +308,14 @@ def main():
         kubectl("wait", "deployment", "safe", "--for=condition=Available", "--timeout=180s")
         soon(lambda: site.ask(host="safe.test")[0] == 200)
         assert site.ask(host="safe.test")[2].startswith("safe-")
+
+        step("an app that speaks gRPC")
+        apply(CALLS)
+        kubectl("wait", "deployment", "calls", "--for=condition=Available", "--timeout=180s")
+        # The message says "serving".
+        soon(lambda: call(site)[1] == bytes([0, 0, 0, 0, 2, 8, 1]))
+        version, _, heads = call(site)
+        assert version == "2" and "grpc-status: 0" in heads.lower(), (version, heads)
 
         with Load(site) as load:
             time.sleep(3)

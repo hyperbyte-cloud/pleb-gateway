@@ -1,6 +1,6 @@
 # pleb-gateway
 
-An HTTP gateway written entirely in [Pleb](https://pleblang.github.io/pleb/), with its own TLS 1.3 server. It routes HTTP/1.x, HTTPS and WebSockets to backends, with health checks, retries, header changes, metrics and an access log, all set in one file. It has no third-party dependencies. See [Speed](#speed) for how it compares with nginx and Traefik.
+An HTTP gateway written entirely in [Pleb](https://pleblang.github.io/pleb/), with its own TLS 1.3 server. It routes HTTP/1.x, HTTP/2, gRPC and WebSockets to backends, with health checks, retries, header changes, metrics and an access log, all set in one file. It has no third-party dependencies. See [Speed](#speed) for how it compares with nginx and Traefik.
 
 [Website](https://pleb-gateway.hyperbyte.cloud) · [Documentation](https://pleb-gateway.hyperbyte.cloud/docs.html)
 
@@ -77,8 +77,9 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/backend-tls` | Whether to speak HTTPS to the pods | `"false"` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
+| `pleb-gateway.hyperbyte.cloud/backend-http2` | Whether to speak HTTP/2 to the pods, as gRPC needs | `"false"` |
 
-Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
+A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 
 | Value of the chart | Meaning | Default |
 |---|---|---|
@@ -145,6 +146,7 @@ redirect = { scheme = "https", status = 301 }
 |---|---|---|
 | `endpoints` | `address` and `weight`. Weight 0 gets no requests | weight 1 |
 | `tls` | Speak HTTPS to the endpoints. `name` is who they have to be, by default the name or address of each endpoint. `ca` is a PEM file with the authorities to trust, by default the system's | plain HTTP |
+| `http2` | Speak HTTP/2 to the endpoints, as gRPC needs. With `tls` they have to agree to it, and without they have to expect it | false |
 | `health.path` | Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough | |
 | `health.interval_ms`, `health.timeout_ms` | How often to check, and how long to wait | 5000, 2000 |
 
@@ -153,6 +155,18 @@ An endpoint can be a name, such as `api.internal:8080`. It stands for all addres
 **Certificates of backends are always checked**, and there is no setting to skip that. For an authority of your own, set `ca`: `tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }`. `tls = {}` takes the defaults. Backends need TLS 1.3.
 
 Without `health` there are no checks. With it, three failures in a row take an endpoint out and two passes bring it back. If all are out, requests get a 503. Also without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.
+
+### HTTP/2 and gRPC
+
+Clients get HTTP/2 over HTTPS if they ask for it, as browsers do, and on plain listeners if they start with it. `http2 = false` on a listener turns it off. To backends it is HTTP/1.1 unless the service says otherwise. For gRPC, set it there:
+
+```toml
+[services.greeter]
+endpoints = [{ address = "10.0.0.5:50051" }]
+http2 = true
+```
+
+All four kinds of gRPC call work, over TLS and without. A call may be silent for `timeouts.tunnel_idle_ms`. A client can have 128 requests in progress on a connection, and those that send floods of resets, headers or control frames are cut off.
 
 ### Routes
 
@@ -189,7 +203,7 @@ The best fit wins: first an exact host, then the longest wildcard, then `*`. The
 | `timeouts.idle_ms` | Time an open connection may wait for its next request | 15000 |
 | `timeouts.connect_ms` | Time a backend may take to accept a connection. Then the next is tried | 5000 |
 | `timeouts.progress_ms` | Time a body or a backend may make no progress | 60000 |
-| `timeouts.tunnel_idle_ms` | Time nothing may come over a WebSocket | 3600000 |
+| `timeouts.tunnel_idle_ms` | Time nothing may come over a WebSocket or a gRPC call | 3600000 |
 | `timeouts.drain_ms` | Time to go on taking connections after SIGTERM, while `/readyz` already says 503 and answers ask clients to go elsewhere | 0 |
 
 `limits.connections` and `admin.address` only change with a restart.
@@ -197,7 +211,8 @@ The best fit wins: first an exact host, then the longest wildcard, then `*`. The
 ## Limits
 
 - Certificates must be RSA of 2048 to 4096 bits or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients must support TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256, as current browsers, curl and OpenSSL do.
-- No HTTP/2, authentication or rate limits.
+- No authentication or rate limits.
+- HTTP/2 has no server push, no WebSockets (browsers use HTTP/1.1 for those) and no `Upgrade: h2c`. Trailers, which gRPC needs, only get through if both sides speak HTTP/2.
 - `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - Connections to backends are kept for up to 30 seconds. If one closes just as a request goes out, `GET`, `HEAD` and `OPTIONS` without a body are sent again on another. Everything else gets a 502, as the backend may have acted on it. nginx does the same.
 - Every connection has a task of its own, which stays on one thread. Each thread has its own listeners and its own connections to the backends.
@@ -230,6 +245,7 @@ The most requests per second, next to nginx 1.27.5 and Traefik 3.8.3, all tuned 
 
 - **HTTPS** is 8 to 27% ahead of nginx, except for 100 KB uploads, where it is 3% behind.
 - **Plain HTTP** is close to nginx. nginx is 3% ahead with 1,000 connections, and needs 4% less processor time for new connections.
+- **HTTP/2** came later and is not in the table. For small answers over HTTPS it does 20 to 24% fewer requests than nginx, and for 100 KB answers about as many.
 - **Traefik** is ahead in one test, new HTTPS connections, by 1% and with more processor time. In the others pleb-gateway does 1.2 to 3.5 times as many requests.
 
 `bench/run.sh` counts a test as won with at least 98% of the other's requests, both per second and per second of CPU time. That makes 15 of 18 against nginx and 18 of 18 against Traefik. In earlier runs against nginx alone it was 14 of 18 with 1,000 host names, and 12 of 18 with access logs on.
@@ -249,8 +265,9 @@ Measured on 28 December 2026 on an AMD EPYC 7413, in containers on the loopback 
 
 ## Tests
 
-- **Unit tests** use published vectors from RFCs 8439 and 8448.
+- **Unit tests** use published vectors from RFCs 7541, 8439 and 8448.
 - **End-to-end tests**, more than 100, connect with OpenSSL, curl and Python, reload a hundred times under load, and throw thousands of damaged requests, handshakes and settings at it.
+- **HTTP/2** passes all tests of h2spec that apply to it over HTTPS, and works with the gRPC library for Go in both directions.
 - **Cluster tests** (`kube_test.py`) run it against a real Kubernetes API server, with broken objects, expired tokens, an API that goes away, and 1,000 Ingresses. For each release, `cluster_test.py` installs it in a whole cluster on x86-64 and ARM64, and replaces the pods of an app and of the gateway under load without losing a request.
 - **A soak test** runs it under load with failing backends.
 - `route.pleb` and `health.pleb` have laws that Pleb's compiler proves, such as that an endpoint with weight 0 is never chosen.
@@ -274,6 +291,9 @@ pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names,
 | `upstream.pleb`, `health.pleb` | Connections to endpoints; which of them to use |
 | `metrics.pleb`, `log.pleb`, `admin.pleb` | Counting, the access log, and the admin address |
 | `http1.pleb` | HTTP/1 messages |
+| `h2.pleb`, `hpack.pleb` | HTTP/2 connections with their streams; packing headers |
+| `streams.pleb`, `h2client.pleb` | Clients that speak HTTP/2; backends that do |
+| [interop](interop) | A gRPC client and server for the tests |
 | `kube.pleb`, `ingress.pleb`, `kubeapi.pleb` | Watching a cluster; turning its objects into settings; asking its API |
 | `tlsclient.pleb`, `x509.pleb` | The TLS client, and checking certificates |
 | `wire.pleb` | A connection to a backend, encrypted or not |

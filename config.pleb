@@ -26,6 +26,8 @@ struct Listener {
     host:    str,
     port:    int,
     tls:     bool,
+    # Clients may use HTTP/2.
+    http2: bool,
 }
 
 struct Endpoint {
@@ -35,6 +37,8 @@ struct Endpoint {
     name:   str,
     port:   int,
     weight: int,
+    # It speaks HTTP/2.
+    http2: bool,
 }
 
 # How often to ask the endpoints of a service whether they work, and how long to wait for each. Without a path a
@@ -147,14 +151,16 @@ func text(value: json, name: str, usual: str, where: str) (str, err) {
     return usual, noerr
 }
 
-func flag(value: json, name: str, where: str) (bool, err) {
+func flag(value: json, name: str, where: str) (bool, err) { return flag_or(value, name, false, where) }
+
+func flag_or(value: json, name: str, usual: bool, where: str) (bool, err) {
     found := json::obj_get(value, name.clone())
     if found.is_some {
         got := json::as_bool(found.value)
         if got.is_some { return got.value, noerr }
         return false, wrong(where + name, "want true or false")
     }
-    return false, noerr
+    return usual, noerr
 }
 
 func number(
@@ -269,8 +275,8 @@ func new_name(names: &mut map<str, int>, name: str, where: str) (int, err) {
 }
 
 func read_listener(value: json, where: str) (Listener, err) {
-    none := Listener{name: "", address: "", host: "", port: 0, tls: false}
-    e1   := only(value.clone(), ["name", "address", "protocol"], where.clone())
+    none := Listener{name: "", address: "", host: "", port: 0, tls: false, http2: false}
+    e1   := only(value.clone(), ["name", "address", "protocol", "http2"], where.clone())
     if e1 != noerr { return none, e1 }
     name, e2 := text(value.clone(), "name", "", where.clone())
     if e2 != noerr { return none, e2 }
@@ -278,10 +284,13 @@ func read_listener(value: json, where: str) (Listener, err) {
     if e3 != noerr { return none, e3 }
     host, port, e4 := address(addr.clone(), where.clone() + "address")
     if e4 != noerr { return none, e4 }
+    http2, e6 := flag_or(value.clone(), "http2", true, where.clone())
+    if e6 != noerr { return none, e6 }
     protocol, e5 := text(value, "protocol", "http", where.clone())
     if e5 != noerr { return none, e5 }
     if protocol != "http" && protocol != "https" { return none, wrong(where + "protocol", "want http or https") }
-    return Listener{name: name, address: addr, host: host, port: port, tls: protocol == "https"},
+    return Listener{name: name, address: addr, host: host, port: port, tls: protocol == "https",
+            http2: http2},
             noerr
 }
 
@@ -373,13 +382,13 @@ func read_backing(
         if ca == "" { return [], wrong(here + "ca", "this system has no list of authorities, so name a file") }
     }
     known := trusts.get(ca.clone())
-    if known.is_some { return [wire::Backing{name: name, trust: known.value}], noerr }
+    if known.is_some { return [wire::Backing{name: name.clone(), trust: known.value, mark: name + " " + ca}], noerr }
     pem, e5 := os::read_file(ca.clone())
     if e5 != noerr { return [], wrong(here + "ca", "cannot read " + ca) }
     trust, e6 := x509::trust(pem)
     if e6 != noerr { return [], wrong(here + "ca", e6.to_str()) }
-    trusts.put(ca, trust.clone())
-    return [wire::Backing{name: name, trust: trust}], noerr
+    trusts.put(ca.clone(), trust.clone())
+    return [wire::Backing{name: name.clone(), trust: trust, mark: name + " " + ca}], noerr
 }
 
 func read_service(
@@ -390,11 +399,13 @@ func read_service(
 ) (Service, err) {
     none := Service{name: "", endpoints: [], health: Health{on: false, path: "", interval: 0,
             timeout: 0}, tls: []}
-    e1 := only(value.clone(), ["endpoints", "health", "tls"], where.clone())
+    e1 := only(value.clone(), ["endpoints", "health", "tls", "http2"], where.clone())
     if e1 != noerr { return none, e1 }
     list, e2 := items(value.clone(), "endpoints", where.clone())
     if e2 != noerr { return none, e2 }
     endpoints: list<Endpoint>
+    http2, e10 := flag(value.clone(), "http2", where.clone())
+    if e10 != noerr { return none, e10 }
     taken := map<str, int>{}
     for i := 0; i < list.len(); i = i + 1 {
         at   := where.clone() + "endpoints[" + i.to_str() + "]."
@@ -409,7 +420,8 @@ func read_service(
         if e7 != noerr { return none, e7 }
         weight, e6 := number(item, "weight", 1, 0, 1000000, "from 0 to 1000000", at)
         if e6 != noerr { return none, e6 }
-        endpoints.push(Endpoint{host: ip, name: called, port: port, weight: weight})
+        endpoints.push(Endpoint{host: ip, name: called, port: port, weight: weight,
+                http2: http2.clone()})
     }
     health, e8 := read_health(value.clone(), where.clone())
     if e8 != noerr { return none, e8 }

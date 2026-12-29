@@ -1,0 +1,91 @@
+import std/sync
+import std/task
+import std/time
+
+# Clients that speak HTTP/2: every stream is a request, and has a task of its own.
+
+import h2
+import http1
+import proxy
+import sock
+
+# What all streams of a connection have in common.
+struct Base {
+    client:  proxy::Client,
+    shared:  proxy::Shared,
+    version: list<proxy::Version>,
+}
+
+# Serves a connection whose first bytes were those of HTTP/2, until either side is done with it.
+func serve(c: proxy::Client, shared: &proxy::Shared, v: list<proxy::Version>) err {
+    wait := v[0].settings.waits.progress.clone()
+    idle := v[0].settings.waits.idle.clone()
+    door := c.door.clone()
+    r := h2::reader_new(c.conn.clone(), if c.tls { [c.link.clone()] } else { [] }, c.buf.clone(), true)
+    line, e1 := h2::line_new(c.conn.clone(), if c.tls { [c.link.clone()] } else { [] }, shared.fixed.clone(), wait, 2)
+    if e1 != noerr { return e1 }
+    all := [line]
+    c.buf = []
+    if greeted(&all[0], &mut r) && h2::hello(&all[0], true) {
+        # Without tickets and what is waiting for the log.
+        base    := [Base{client: c.clone(), shared: shared.clone(), version: v.clone()}]
+        goodbye := 0
+        for {
+            what, f, text := h2::next(&all, &mut r)
+            if what == h2::the_end() { break }
+            if !v[0].valid.open() {
+                next, e2 := proxy::current(shared)
+                if e2 != noerr { break }
+                v = next
+                base = [Base{client: c.clone(), shared: shared.clone(), version: v.clone()}]
+            }
+            if what == h2::new_stream() {
+                t := task::spawn_here(one, f[0].clone(), text, base.clone())
+                continue
+            }
+            quiet := h2::idle_for(&all[0])
+            if goodbye == 0 && (v[0].last || v[0].doors[door.clone()] < 0 || !shared.going.open() ||
+                    quiet > idle) {
+                goodbye = time::monotonic_ms()
+                h2::say_goodbye(&all[0], r.last.clone(), h2::code_none())
+            }
+            if goodbye > 0 && quiet >= 0 { break }
+            if goodbye > 0 && !shared.going.open() && time::monotonic_ms() - goodbye > 9000 { break }
+        }
+    }
+    h2::hang_up(&all[0])
+    proxy::book(&mut c, shared, true)
+    return h2::shut(&all[0])
+}
+
+# Reads the rest of the greeting.
+func greeted(l: &h2::Line, r: &mut h2::Reader) bool {
+    want := h2::preface()
+    for r.buf.len() < want.len() {
+        if h2::fill(l, r, 5000) != sock::is_ready() { return false }
+    }
+    if r.buf.slice(0, want.len()) != want { return false }
+    r.buf = r.buf.slice(want.len(), r.buf.len())
+    return true
+}
+
+# Answers one request.
+func one(f: h2::Flow, text: list<byte>, base: list<Base>) err {
+    c := base[0].client.clone()
+    v := base[0].version.clone()
+    c.stream = [f.clone()]
+    c.start = time::monotonic_us()
+    proxy::start_over(&mut c, v[0].settings.access_log.clone())
+    c.buf = text.clone()
+    if text.len() == 0 { proxy::too_long(&mut c, v[0].settings.waits.progress.clone()) } else {
+        more := proxy::answer(&mut c, &base[0].shared, &v[0], text.len())
+    }
+    got, sent := h2::counted(&f)
+    if c.logged { c.received = text.len() + got }
+    proxy::record(&mut c, &base[0].shared, &v[0], time::monotonic_us())
+    proxy::book(&mut c, &base[0].shared, false)
+    h2::drain(&f, 1000)
+    # Without an answer it must not look as if all were well.
+    h2::release(&f, if c.headed { h2::code_none() } else { h2::code_internal() })
+    return noerr
+}

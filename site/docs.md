@@ -73,7 +73,8 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/backend-tls` | Whether to speak HTTPS to the pods | `"false"` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-name` | Who the pods have to be | `service.namespace.svc` |
 | `pleb-gateway.hyperbyte.cloud/backend-tls-secret` | A TLS secret whose `ca.crt` has the authority to trust, as cert-manager makes them | the usual ones |
-Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
+| `pleb-gateway.hyperbyte.cloud/backend-http2` | Whether to speak HTTP/2 to the pods, as gRPC needs | `"false"` |
+A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 | Value of the chart | Meaning | Default |
 |---|---|---|
 | `replicas` | How many pods | 2 |
@@ -134,6 +135,7 @@ health = { path = "/healthz" }
 |---|---|---|
 | `endpoints` | `address` and `weight`. Weight 0 gets no requests | weight 1 |
 | `tls` | Speak HTTPS to the endpoints. `name` is who they have to be, by default the name or address of each endpoint. `ca` is a PEM file with the authorities to trust, by default the system's | plain HTTP |
+| `http2` | Speak HTTP/2 to the endpoints, as gRPC needs. With `tls` they have to agree to it, and without they have to expect it | false |
 | `health.path` | Path to ask for. Any status from 200 to 399 is good. Without it, taking a connection is enough | |
 | `health.interval_ms` | How often to check | 5000 |
 | `health.timeout_ms` | How long to wait for an answer | 2000 |
@@ -141,6 +143,17 @@ An endpoint can be a name, such as `api.internal:8080`. It stands for all addres
 **Certificates of backends are always checked**, and there is no setting to skip that. For an authority of your own, set `ca`: `tls = { ca = "/etc/ssl/internal.pem", name = "api.internal" }`. `tls = {}` takes the defaults. Backends need TLS 1.3.
 Without `health` there are no checks. With it, three failures in a row take an endpoint out, and two passes bring it back. If all are out, requests get a 503.
 Even without checks, an endpoint that refuses three connections in a row is left alone for ten seconds, unless there is no other.
+## HTTP/2 and gRPC | HTTP/2, gRPC
+Clients get HTTP/2 over HTTPS if they ask for it, as browsers do, and on plain listeners if they start with it. `http2 = false` on a listener turns it off.
+To backends it is HTTP/1.1, unless the service says otherwise. gRPC needs that:
+```toml
+[services.greeter]
+endpoints = [{ address = "10.0.0.5:50051" }]
+http2 = true
+```
+In Kubernetes, give the port of the Service `appProtocol: kubernetes.io/h2c`, or the Ingress the annotation `backend-http2`.
+All four kinds of gRPC call work, over TLS and without. A call may be silent for as long as `tunnel_idle_ms` says.
+A client can have 128 requests in progress on a connection. Those that send floods of resets, headers or control frames are cut off.
 ## Routes
 ```toml
 [[routes]]
@@ -193,7 +206,7 @@ There are no retries unless you ask for them. They only happen for GET, HEAD and
 | `idle_ms` | The next request on an open connection | 15000 |
 | `connect_ms` | A backend to accept a connection. Then the next is tried | 5000 |
 | `progress_ms` | Any progress of a body or a backend | 60000 |
-| `tunnel_idle_ms` | Anything to come over a WebSocket | 3600000 |
+| `tunnel_idle_ms` | Anything to come over a WebSocket or a gRPC call | 3600000 |
 | `drain_ms` | Going on after `SIGTERM`, while load balancers notice | 0 |
 @@ Operate
 ## Reloading and stopping | Reload and stop
@@ -233,6 +246,7 @@ One vCPU is one hardware thread kept busy all the time. Memory that processes sh
 ### What the numbers say
 - **HTTPS** is 8 to 27% ahead of nginx, except for 100 KB uploads, where it is 3% behind.
 - **Plain HTTP** is close to nginx. nginx is 3% ahead with 1,000 connections, and needs 4% less processor time for new connections.
+- **HTTP/2** came later and is not in the charts. For small answers over HTTPS it does 20 to 24% fewer requests than nginx, and for 100 KB answers about as many.
 - **With 1,000 host names or with access logs on,** nginx does better in a few more tests. That comes from earlier runs without Traefik.
 - **Traefik** is ahead in one test, new HTTPS connections, by 1% and with more processor time.
 All of it was measured on 28 December 2026 on an AMD EPYC 7413, in containers on the loopback interface, with one backend. The numbers are medians of five rounds. Access logs were off for all, and metrics on for pleb-gateway only. A real network, other processors, and features that the others have and this has not would all give other numbers. The script and every round are in [bench](https://github.com/hyperbyte-cloud/pleb-gateway/tree/main/bench).
@@ -244,7 +258,8 @@ All of it was measured on 28 December 2026 on an AMD EPYC 7413, in containers on
 These are our own tests of RFC 9110, 9112 and 8446, in `compliance`. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.
 ## Limits
 - **The cryptography has had no independent review.** It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.
-- There is no HTTP/2, no authentication and no rate limiting yet.
+- There is no authentication and no rate limiting yet.
+- HTTP/2 has no server push and no `Upgrade: h2c`, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.
 - `X-Forwarded-For` always holds the address that the connection came from. What a client or a CDN in front says there is dropped.
 - A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.
 - Each thread keeps about 1 MB of memory for reuse.

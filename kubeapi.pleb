@@ -69,7 +69,7 @@ func ask(api: &Api, method: str, target: str, kind: str, body: str) (Reply, err)
             chunks: http1::chunks_new(), waiting: [], done_with: true}
     if e1 != noerr { return empty, error("kube: cannot read %s: %s", api.token.clone(), e1.to_str()) }
     conn, e2 := tlsclient::connect(api.host.clone(), api.port.clone(), api.host.clone(),
-            &api.trusted[0], 10000)
+            &api.trusted[0], false, 10000)
     if e2 != noerr { return empty, error("kube: cannot connect to the API: %s", e2.to_str()) }
     nl := http1::crlf()
     host := if str::contains(api.host.clone(), ":") { "[" + api.host.clone() + "]" } else { api.host.clone() }

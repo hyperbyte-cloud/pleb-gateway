@@ -58,7 +58,7 @@ func expanded(c: &config::Config, known: &map<str, list<str>>) config::Config {
                 if taken.get(key.clone()).is_some { continue }
                 taken.put(key, true)
                 list.push(config::Endpoint{host: a, name: e.name.clone(), port: e.port.clone(),
-                        weight: e.weight.clone()})
+                        weight: e.weight.clone(), http2: e.http2.clone()})
             }
         }
         out.services[i.clone()].endpoints = list

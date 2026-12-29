@@ -18,7 +18,7 @@ func main() err {
     if e3 != noerr { return e3 }
     trusted, e4 := x509::trust(pem)
     if e4 != noerr { return e4 }
-    c, e5 := tlsclient::connect("127.0.0.1", port, argv[1].clone(), &trusted, 3000)
+    c, e5 := tlsclient::connect("127.0.0.1", port, argv[1].clone(), &trusted, false, 3000)
     if e5 != noerr { return e5 }
     ask := "GET / HTTP/1.0".bytes()
     end: list<byte> = [0x0d, 0x0a, 0x0d, 0x0a]

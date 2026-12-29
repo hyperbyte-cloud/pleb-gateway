@@ -23,6 +23,7 @@ struct Hello {
     rsa:          bool,
     offers_alpn:  bool,
     offers_http1: bool,
+    offers_http2: bool,
 }
 
 func aes_128_gcm() int { return 0x1301 }
@@ -101,6 +102,8 @@ func read_extension(h: &mut Hello, kind: int, data: &list<byte>, from: int, to: 
             name := data.slice(c, d.clone())
             http := "http/1.1".bytes()
             if bytes::equal(&name, &http) { h.offers_http1 = true }
+            two: list<byte> = [0x68, 0x32]
+            if bytes::equal(&name, &two) { h.offers_http2 = true }
             a = d
         }
     } else if kind == 43 {
@@ -132,7 +135,7 @@ func parse_client_hello(msg: &list<byte>) (Hello, err) {
             tls13: false,
             aes: false, chacha: false, x25519: false, p256: false, ecdsa: false, rsa: false,
             offers_alpn: false,
-            offers_http1: false}
+            offers_http1: false, offers_http2: false}
     end := msg.len()
     # Header, legacy_version and random, then legacy_session_id.
     a, b := vector(msg, 38, 1, end.clone())
@@ -216,11 +219,12 @@ func hello_retry_request(session_id: &list<byte>, suite: int, group: int) list<b
     return hello_message(random, session_id, suite, u16(group))
 }
 
-func encrypted_extensions(http1: bool) list<byte> {
+# protocol is what was chosen, or empty.
+func encrypted_extensions(protocol: str) list<byte> {
     extensions: list<byte>
-    if http1 {
-        size: list<byte> = [0x08]
-        names := size + "http/1.1".bytes()
+    if protocol != "" {
+        size: list<byte> = [bits::low_byte(protocol.len())]
+        names := size + protocol.bytes()
         extensions = extension(16, u16(names.len()) + names)
     }
     return message(8, u16(extensions.len()) + extensions)
