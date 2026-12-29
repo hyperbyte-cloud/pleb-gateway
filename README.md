@@ -23,7 +23,7 @@ cd pleb-gateway
 ./pleb-gateway --config example.toml
 ```
 
-[example.toml](example.toml) takes HTTP on port 8080 and sends it to servers on ports 9001 and 9002.
+[example.toml](example.toml) takes requests for `http://localhost:8080` and sends them to servers on ports 9001 and 9002. Any other host name gets a 404, `127.0.0.1` included.
 
 | To do this | Do that |
 |---|---|
