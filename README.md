@@ -10,7 +10,7 @@ An HTTP gateway written entirely in [Pleb](https://pleblang.github.io/pleb/), wi
 
 It runs on Linux on x86-64 and ARM64, and needs nothing else installed.
 
-HTTPS is fast on x86-64 processors with AES, SHA, BMI2 and ADX instructions, as AMD has had since Zen and Intel servers since Ice Lake. On other x86-64 processors and on ARM64 it works, but encryption is much slower, as there is no code made for them yet. Plain HTTP doesn't depend on this.
+HTTPS is fast on x86-64 processors with AES, SHA, BMI2 and ADX instructions, as AMD has had since Zen and Intel servers since Ice Lake, and on ARM64 processors with AES and SHA-2 instructions, as servers and Apple's have. On others, such as a Raspberry Pi 4, it works, but encryption is much slower. Plain HTTP doesn't depend on this.
 
 ```sh
 file=pleb-gateway-linux-$(uname -m).tar.gz       # x86_64 or aarch64

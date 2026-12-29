@@ -5,6 +5,10 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      soak:
+        description: Minutes to run under load, on both processors
+        default: "0"
 permissions:
   contents: read
 env:
@@ -84,6 +88,26 @@ jobs:
           docker build -q -f deploy/Dockerfile --build-arg TARGETARCH=${{ matrix.arch }} -t $IMAGE:test built
           python3 cluster_test.py $IMAGE:test
 
+  soak:
+    if: github.event_name == 'workflow_dispatch' && inputs.soak != '0'
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    name: soak (${{ matrix.arch }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: built, path: built}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
+          /usr/bin/python3 testdata.py
+          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 soak.py ${{ inputs.soak }}
+
   publish:
     needs: [test, cluster]
     runs-on: ubuntu-24.04
@@ -121,3 +145,31 @@ jobs:
           echo "$GH_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           helm push chart/*.tgz oci://ghcr.io/hyperbyte-cloud/charts
           gh release create "$GITHUB_REF_NAME" dist/* --title "pleb-gateway $GITHUB_REF_NAME" --generate-notes --verify-tag
+
+  # What everybody else gets: the documented commands, without an account.
+  verify:
+    if: github.ref_type == 'tag'
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions: {}
+    steps:
+      - name: Install from the public addresses
+        run: |
+          arch=$(dpkg --print-architecture); version="${GITHUB_REF_NAME#v}"
+          curl -fsSLo kind "https://github.com/kubernetes-sigs/kind/releases/download/v0.29.0/kind-linux-$arch"
+          chmod +x kind && ./kind create cluster --wait 120s
+          file=pleb-gateway-linux-$(uname -m).tar.gz
+          from=https://github.com/hyperbyte-cloud/pleb-gateway/releases/download/$GITHUB_REF_NAME
+          curl -fsSLO "$from/$file"
+          curl -fsSL "$from/SHA256SUMS" | grep "$file" | sha256sum -c -
+          tar xzf "$file" && ./pleb-gateway/pleb-gateway check --config pleb-gateway/example.toml
+          helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway --version "$version" \
+            --namespace pleb-gateway --create-namespace --set service.type=NodePort --wait --timeout 180s
+          kubectl -n pleb-gateway get pods -o wide
+          helm uninstall pleb-gateway -n pleb-gateway --wait && kubectl delete namespace pleb-gateway
+          kubectl apply -f "$from/pleb-gateway.yaml"
+          kubectl -n pleb-gateway rollout status deployment pleb-gateway --timeout=180s

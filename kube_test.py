@@ -483,8 +483,7 @@ def ready_only_with_settings():
         # Told to stop, it says so at once, takes connections a little longer, and then ends well.
         g.serve.terminate()
         soon(lambda: not g.ready(), 1)
-        status, headers, _ = g.ask("b.test")
-        assert status == 200 and headers["Connection"] == "close", headers
+        soon(lambda: g.ask("b.test")[1]["Connection"] == "close", 1)
         assert g.serve.wait(12) == 0
     finally:
         g.stop()

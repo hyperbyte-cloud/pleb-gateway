@@ -32,9 +32,9 @@ struct Door {
 
 # What the main thread keeps.
 struct Server {
-    path:        str,
-    certs:       list<keys::KeyPair>,
-    drain:       int,
+    path: str,
+    # What is in use.
+    settings:    config::Config,
     connections: int,
     workers:     list<proxy::Shared>,
     room:        sync::Semaphore,
@@ -110,7 +110,8 @@ func accept_all(
     v, e1 := proxy::current(&shared)
     if e1 != noerr { return e1 }
     # In a list all of it takes one reference for each task.
-    all := [shared.clone()]
+    all  := [shared.clone()]
+    said := false
     for {
         e2 := enter(&shared, &room)
         if e2 != noerr { return e2 }
@@ -127,6 +128,11 @@ func accept_all(
             if e4 != noerr { return e4 }
             if !shared.going.open() { return noerr }
             if v[0].doors[door.clone()] < 0 { return net::close_listener(&mut listener) }
+            if !said {
+                said = true
+                e6 := io::eprint("cannot take connections for now: " + problem.to_str())
+                if e6 != noerr { return e6 }
+            }
             # Out of file descriptors, most likely: wait for some to come free.
             e5 := time::sleep(time::ms(50))
             if e5 != noerr { return e5 }
@@ -261,7 +267,7 @@ func apply(s: &mut Server, settings: config::Config) err {
 func reload(s: &mut Server) str {
     said := "reloaded"
     good := true
-    settings, e1 := config::load(s.path.clone(), s.certs.clone())
+    settings, e1 := config::load(s.path.clone(), s.settings.certs.clone())
     if e1 != noerr {
         good = false
         said = "reload refused: " + e1.to_str()
@@ -273,8 +279,7 @@ func reload(s: &mut Server) str {
             good = false
             said = "reload refused: " + e2.to_str()
         } else {
-            s.certs = settings.certs
-            s.drain = settings.waits.drain
+            s.settings = settings
         }
     }
     e3 := note_reload(&s.names, good)
@@ -400,8 +405,8 @@ func main() err {
     words := http1::words()
     going := sync::channel<bool>(1)
     ready := sync::channel<bool>(1)
-    s     := Server{path: path.clone(), certs: settings.certs.clone(),
-            drain: settings.waits.drain.clone(),
+    s     := Server{path: path.clone(), settings: settings.clone(),
+
             connections: settings.connections.clone(), workers: [], room: room,
             doors: [], marks: map<str, channel<bool>>{}, checking: sync::channel<bool>(1),
             names: sync::channel<metrics::Names>(1), admin: settings.admin.clone(), last: false}
@@ -443,12 +448,14 @@ func main() err {
     # Load balancers in front take a moment to notice that this one is going. Until then it goes on as ever.
     e23 := ready.close()
     if e23 != noerr { return e23 }
-    if s.drain > 0 {
+    drain := s.settings.waits.drain.clone()
+    if drain > 0 {
         s.last = true
-        e27 := io::eprint("stopping: " + reload(&mut s))
+        now := s.settings.clone()
+        e27 := apply(&mut s, now)
         if e27 != noerr { return e27 }
     }
-    for slept := 0; slept < s.drain; slept = slept + 50 {
+    for slept := 0; slept < drain; slept = slept + 50 {
         if calls.len() > 0 {
             signal, e25 := calls.recv()
             if e25 != noerr { return e25 }

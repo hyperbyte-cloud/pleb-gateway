@@ -1068,7 +1068,7 @@ class Gateway:
     """A gateway with settings of its own. services maps names to backends, and rules is short for one route."""
     running = []
 
-    def __init__(self, services, rules=None, routes=None, start=True, options=(), **settings):
+    def __init__(self, services, rules=None, routes=None, start=True, options=(), files=None, **settings):
         self.http, self.https = free_port(), free_port()
         self.folder = tempfile.mkdtemp(prefix="pleb-gateway-")
         self.path = pathlib.Path(self.folder) / "gateway.json"
@@ -1079,7 +1079,7 @@ class Gateway:
             "routes": routes or [{"name": "all", "rules": rules}]} | settings
         self.write()
         self.proc = self.stdout = None
-        self.options = options
+        self.options, self.files = options, files
         Gateway.running.append(self)
         if start:
             self.start()
@@ -1094,7 +1094,7 @@ class Gateway:
     def start(self):
         self.out = self.stdout or open(pathlib.Path(self.folder) / "out", "wb+")
         self.err = open(pathlib.Path(self.folder) / "err", "wb+")
-        self.proc = subprocess.Popen([DIR / "bin" / "main", "--config", str(self.path), *self.options], stdout=self.out, stderr=self.err)
+        self.proc = subprocess.Popen([*(["prlimit", f"--nofile={self.files}:"] if self.files else []), DIR / "bin" / "main", "--config", str(self.path), *self.options], stdout=self.out, stderr=self.err)
         for listener in self.conf["listeners"]:
             wait_for(int(listener["address"].rsplit(":", 1)[1]))
 
@@ -2122,6 +2122,8 @@ def drains_when_told_to_stop():
         assert "Connection" not in g.ask(c=c).headers or g.ask(c=c).headers["Connection"] != "close"
         g.kept = getattr(g, "kept", []) + [c]
     start = time.time()
+    # A broken file is no reason to forget about the clients.
+    g.path.write_text("{")
     g.proc.send_signal(signal.SIGTERM)
     time.sleep(0.3)
     for c in g.kept:
@@ -2131,6 +2133,18 @@ def drains_when_told_to_stop():
         r = g.ask()
         assert r.status == 200 and r.headers["Connection"] == "close", r.headers
     assert g.proc.wait(5) == 0 and 1.4 < time.time() - start < 3.5, time.time() - start
+
+
+@test("gateway")
+def takes_more_connections_than_files_at_first():
+    a = Backend("a")
+    g = Gateway({"a": [a]}, [{"backends": [{"service": "a"}]}], files=64)
+    kept = [g.client() for _ in range(300)]
+    for c in kept:
+        assert g.ask(c=c).status == 200
+    for c in kept:
+        assert g.ask(c=c).status == 200
+        c.close()
 
 
 @test("gateway")
