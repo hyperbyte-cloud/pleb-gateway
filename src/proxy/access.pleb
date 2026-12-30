@@ -1,0 +1,263 @@
+import std/bytes
+import std/math/bits
+
+import backends/upstream
+import backends/wire
+import base/addresses
+import http/http1
+import proxy/client
+import proxy/download
+import proxy/problems
+import proxy/record
+import proxy/refusal
+import proxy/state
+import rules/limits
+import settings/config
+
+# Who may come in: addresses, rate limits, passwords, and services that decide.
+
+# What came of a request to a rule that doesn't let everybody in.
+func allowed() int { return 0 }
+func rejected() int { return 1 }
+func rejected_and_closed() int { return 2 }
+
+# Answers for ourselves instead of passing a request on.
+func reject(
+    c:       &mut client::Client,
+    h:       &http1::Head,
+    status:  int,
+    more:    list<byte>,
+    problem: int,
+    end:     int,
+    keep:    bool,
+    wait:    int
+) int {
+    client::note_endpoint(c, 0, -1)
+    c.problem = problem
+    c.buf = c.buf.slice(end, c.buf.len())
+    return if refusal::refuse_with(c, status, more, h.is_head.clone(), keep, wait) { rejected() } else { rejected_and_closed() }
+}
+
+# Sees whether a client may ask this often, and from where it does, and answers it if not.
+func check_address_and_rate(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    rule:   &config::Rule,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool,
+    wait:   int
+) int {
+    none: list<byte>
+    if rule.rate.len() > 0 {
+        left := limits::count_request(&shared.limits, &rule.rate[0], &c.ip, c.start.clone())
+        if left > 0 {
+            later := ("Retry-After: " + left.to_str() + http1::crlf()).bytes()
+            return reject(c, h, 429, later, problems::too_often(), end, keep, wait)
+        }
+    }
+    if !is_address_allowed(rule, &c.ip) {
+        return reject(c, h, 403, none, problems::not_allowed(), end, keep, wait)
+    }
+    return allowed()
+}
+
+# Sees whether a request may come in, and answers it if not.
+func check_access(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    v:      &state::Version,
+    rule:   &config::Rule,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool
+) int {
+    wait := v.settings.waits.progress.clone()
+    none: list<byte>
+    said := check_address_and_rate(c, shared, rule, h, end.clone(), keep.clone(), wait.clone())
+    if said != allowed() { return said }
+    if rule.password.len() > 0 {
+        said := limits::check_password(&shared.limits, &rule.password[0], &c.buf, h, &shared.words)
+        if said == limits::password_queue_full() {
+            return reject(c, h, 503, none, problems::too_many(), end, keep, wait)
+        }
+        if said != limits::password_good() {
+            return reject(c, h, 401, rule.password[0].ask.clone(), 0, end, keep, wait)
+        }
+    }
+    if rule.login.len() == 0 { return allowed() }
+    return ask_login(c, shared, v, &rule.login[0], h, end, keep)
+}
+
+# The bytes of an address as they can go into the query of another.
+func url_escaped(data: &list<byte>) list<byte> {
+    digits := "0123456789ABCDEF".bytes()
+    out: list<byte>
+    for b in data.clone() {
+        n := bits::byte_to_int(b.clone())
+        if (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 45 || n ==
+                46 || n == 95 || n == 126 {
+            out.push(b)
+        } else {
+            out.push(0x25)
+            out.push(digits[n.clone() / 16].clone())
+            out.push(digits[n % 16].clone())
+        }
+    }
+    return out
+}
+
+# Asks the login service about a request. If it says yes, what it says of the client goes along. Anything else is for the
+# client.
+func ask_login(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    v:      &state::Version,
+    l:      &config::Login,
+    h:      &http1::Head,
+    end:    int,
+    keep:   bool
+) int {
+    wait  := v.settings.waits.progress.clone()
+    until := upstream::now_ms() + (if wait < 10000 { wait.clone() } else { 10000 })
+    nl    := http1::crlf().bytes()
+    url   := (if client::is_secure(c) { "https://" } else { "http://" }).bytes()
+    if h.host_end > h.host { bytes::append(&mut url, &c.buf, h.host.clone(), h.host_end.clone()) }
+    bytes::append(&mut url, &c.buf, h.target.clone(), h.target_end.clone())
+    target := c.buf.slice(h.target.clone(), h.target_end.clone())
+    method := c.buf.slice(0, h.method_end.clone())
+    others: list<byte>
+    for line in [("X-Original-URL: ", url.clone()), ("X-Original-Method: ", method.clone()),
+            ("X-Forwarded-Method: ", method),
+            ("X-Forwarded-Uri: ", target.clone()), ("X-Auth-Request-Redirect: ", target)] {
+        name := line.0.bytes()
+        http1::append_all(&mut others, &name)
+        http1::append_all(&mut others, &line.1)
+        http1::append_all(&mut others, &nl)
+    }
+    head := http1::question_head(h, &c.buf, &l.path, &others, &c.about, &shared.words)
+    s    := l.service.clone()
+    none: list<byte>
+    order := upstream::endpoints_to_try(&v.settings.services[s.clone()].endpoints,
+            &v.pools[s.clone()],
+            client::next_random(c))
+    used := true
+    # The first one a second time, as a connection that was kept may have closed.
+    if order.len() > 0 {
+        again := order[0].clone()
+        order.push(again)
+    }
+    for e in order {
+        conn, ok, was := upstream::connect(&v.pools[s.clone()][e.clone()],
+                &v.settings.services[s.clone()].endpoints[e.clone()],
+                &v.settings.services[s.clone()].tls, &shared.fixed,
+                client::time_left(v.settings.waits.connect.clone(), until.clone()), used.clone(),
+                true,
+                upstream::now_ms())
+        slot := v.numbers.endpoint_slots[s.clone()][e.clone()].clone()
+        used = false
+        if !ok {
+            record::count_attempt(shared, slot, true, false)
+            continue
+        }
+        wire::set_final(&mut conn, true)
+        e1 := wire::send(&mut conn, &head, &none, 0, 0, client::time_left(wait.clone(),
+                until.clone()))
+        bad := e1 != noerr
+        if !bad {
+            answer, data, stop, status := download::read_answer(c, &mut conn, false, false,
+                    &shared.words,
+                    wait.clone(), until.clone())
+            if status == 0 {
+                record::count_attempt(shared, slot.clone(), false, false)
+                return read_login_answer(c, shared, v, l, h, &mut conn, s, e, &answer, &data, stop,
+                        &url,
+                        end, keep)
+            }
+        }
+        record::count_attempt(shared, slot, true, false)
+        e2 := wire::close(&mut conn)
+        if e2 != noerr { continue }
+    }
+    return reject(c, h, 502, none, problems::no_login(), end, keep, wait)
+}
+
+func read_login_answer(
+    c:       &mut client::Client,
+    shared:  &state::Shared,
+    v:       &state::Version,
+    l:       &config::Login,
+    h:       &http1::Head,
+    conn:    &mut wire::Wire,
+    service: int,
+    place:   int,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    stop:    int,
+    url:     &list<byte>,
+    end:     int,
+    keep:    bool
+) int {
+    wait   := v.settings.waits.progress.clone()
+    good   := answer.status >= 200 && answer.status < 300
+    cookie := "set-cookie".bytes()
+    extra: list<byte>
+    cookies: list<byte>
+    pos := answer.first.clone()
+    for pos < answer.stop {
+        colon, last := http1::line_at(data, pos.clone(), &shared.words)
+        for i := 0; i < l.headers.len(); i = i + 1 {
+            if http1::is_word(data, pos.clone(), colon.clone(), &l.headers[i.clone()]) {
+                bytes::append(&mut extra, data, pos.clone(), last + 2)
+            }
+        }
+        if http1::is_word(data, pos.clone(), colon.clone(), &cookie) {
+            bytes::append(&mut cookies, data, pos.clone(), last + 2)
+        }
+        pos = last + 2
+    }
+    turn := answer.status == 401 && l.signin.len() > 0
+    if !good && !turn {
+        # A page that says no, or the way to where one can sign in.
+        client::note_endpoint(c, 0, -1)
+        c.buf = c.buf.slice(end, c.buf.len())
+        shown := answer.clone()
+        if h.is_head { shown.framing = http1::no_body() }
+        same := http1::Changes{drop: [], more: c.tells.clone()}
+        more, clean := download::send_answer(c, conn, h, &same, &shown, data, stop, keep, wait, 0,
+                shared)
+        e1 := wire::close(conn)
+        if e1 != noerr { return rejected_and_closed() }
+        return if more { rejected() } else { rejected_and_closed() }
+    }
+    # Nobody needs a body that comes along.
+    whole := answer.framing == http1::no_body() || (answer.framing == http1::by_length() &&
+            data.len() - stop == answer.size)
+    if whole && answer.keep_alive {
+        e2 := upstream::put_back(&v.pools[service][place], conn.clone(), upstream::now_ms())
+        if e2 != noerr { return rejected_and_closed() }
+    } else {
+        e3 := wire::close(conn)
+        if e3 != noerr { return rejected_and_closed() }
+    }
+    if good {
+        c.extra = extra
+        http1::append_all(&mut c.tells, &cookies)
+        return allowed()
+    }
+    lines := "Location: ".bytes()
+    there := url_escaped(url)
+    http1::append_all(&mut lines, &l.signin)
+    http1::append_all(&mut lines, &there)
+    nl := http1::crlf().bytes()
+    http1::append_all(&mut lines, &nl)
+    http1::append_all(&mut lines, &cookies)
+    return reject(c, h, 302, lines, 0, end, keep, wait)
+}
+
+# Whether a rule lets the client in.
+func is_address_allowed(rule: &config::Rule, client: &list<byte>) bool {
+    ip := addresses::parse_address(client)
+    if addresses::contains(&rule.deny, &ip) { return false }
+    return rule.allow.len() == 0 || addresses::contains(&rule.allow, &ip)
+}

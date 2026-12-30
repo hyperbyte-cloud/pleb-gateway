@@ -1,0 +1,83 @@
+import http/http1
+
+# Which other sites may use an answer (CORS).
+
+# Which sites may. origins are like "https://a.example.com". Of those with a star, starts and ends have what is before
+# and after it.
+struct Cors {
+    any:     bool,
+    origins: list<list<byte>>,
+    starts:  list<list<byte>>,
+    ends:    list<list<byte>>,
+    # Lines for every answer, and for an answer to the question that browsers ask first.
+    always: list<byte>,
+    first:  list<byte>,
+    # Any header may come, or any method.
+    any_header: bool,
+    any_method: bool,
+    # The answer is the same for every site.
+    same: bool,
+}
+
+func allows(c: &Cors, origin: &list<byte>) bool {
+    if c.any { return true }
+    for o in c.origins.clone() {
+        if o.len() == origin.len() && http1::starts_with(origin, &o) { return true }
+    }
+    for i := 0; i < c.starts.len(); i = i + 1 {
+        before := c.starts[i.clone()].len()
+        after  := c.ends[i.clone()].len()
+        if origin.len() <= before + after || !http1::starts_with(origin, &c.starts[i.clone()]) { continue }
+        if origin.slice(origin.len() - after, origin.len()) != c.ends[i.clone()] { continue }
+        # What the star stands for is part of the name of a host, and nothing else.
+        good := true
+        for b in origin.slice(before, origin.len() - after) {
+            if !((b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) || b == 0x2d || b == 0x2e) {
+                good = false
+            }
+        }
+        if good { return true }
+    }
+    return false
+}
+
+# Returns what every answer to a request has to say, and whether the request is the question that browsers ask first.
+# Then what the answer to that says besides.
+func answer_headers(
+    c:    &Cors,
+    data: &list<byte>,
+    h:    &http1::Head,
+    w:    &http1::Words
+) (list<byte>, bool, list<byte>) {
+    out: list<byte>
+    more: list<byte>
+    if !c.same {
+        name := "Origin".bytes()
+        http1::add_header(&mut out, "Vary", &name)
+    }
+    from, to := http1::header_value(data, h, "origin", w)
+    if from < 0 { return out, false, more }
+    origin := data.slice(from, to)
+    good   := allows(c, &origin)
+    if good {
+        if c.same { origin = "*".bytes() }
+        http1::add_header(&mut out, "Access-Control-Allow-Origin", &origin)
+        http1::append_all(&mut out, &c.always)
+    }
+    options := "OPTIONS".bytes()
+    asks, asked := http1::header_value(data, h, "access-control-request-method", w)
+    if asks < 0 || data.slice(0, h.method_end.clone()) != options { return out, false, more }
+    if good {
+        http1::append_all(&mut more, &c.first)
+        if c.any_method {
+            method := data.slice(asks, asked)
+            http1::add_header(&mut more, "Access-Control-Allow-Methods", &method)
+        }
+        a, b := http1::header_value(data, h, "access-control-request-headers", w)
+        if c.any_header && a >= 0 {
+            wanted := data.slice(a, b)
+            http1::add_header(&mut more, "Access-Control-Allow-Headers", &wanted)
+        }
+    }
+    return out, true, more
+}

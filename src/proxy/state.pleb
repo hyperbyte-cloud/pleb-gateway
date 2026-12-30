@@ -1,0 +1,146 @@
+import std/sync
+
+import backends/upstream
+import http/h2
+import http/hpack
+import http/http1
+import observe/log
+import observe/metrics
+import proxy/problems
+import rules/limits
+import settings/config
+import tls/tls13
+
+# What all connections of a thread share, and what is made from one reading of the settings.
+
+# Everything that is made from one reading of the configuration.
+struct Version {
+    settings: config::Config,
+    # The connections kept for each endpoint, by service.
+    pools: list<list<upstream::Pool>>,
+    # What the TLS side of a connection starts as. A copy costs nothing until it changes.
+    # There is one for each listener.
+    fresh: list<tls13::Server>,
+    # Closed once there is a newer version. Looking at it is cheap.
+    valid: channel<bool>,
+    # For each listener that was ever open its place in the settings, or -1 if it is no longer there.
+    doors:   list<int>,
+    numbers: Numbers,
+    # The program is about to stop: every answer asks the client to go elsewhere for the next one.
+    last: bool,
+}
+
+# Under which numbers metrics.pleb knows the listeners, routes and endpoints of the settings, by their places there.
+struct Numbers {
+    listeners: list<int>,
+    routes:    list<int>,
+    # Where the numbers of a route or an endpoint begin in a book.
+    route_slots:    list<int>,
+    endpoint_slots: list<list<int>>,
+    # What the log calls them.
+    listener_names: list<list<byte>>,
+    route_names:    list<list<byte>>,
+    endpoint_names: list<list<list<byte>>>,
+    # The end of a line for one good attempt.
+    endpoint_ends: list<list<list<byte>>>,
+}
+
+# What the connections of one thread share.
+struct Shared {
+    words: http1::Words,
+    # Always holds one list with one version, but for the moment in which that is replaced.
+    now: channel<list<Version>>,
+    # Open until the program is to stop.
+    going: channel<bool>,
+    # Room for connections that this thread keeps for its next ones: see give_room_back() in main.pleb.
+    spare: channel<int>,
+    # Always holds the book of this thread, but for moments.
+    book: channel<metrics::Book>,
+    # The same for its page of the access log.
+    page: channel<log::Page>,
+    # For writing its lines.
+    parts:    log::Parts,
+    problems: list<list<byte>>,
+    # Pieces of the access log for the thread that writes it.
+    pieces: channel<list<byte>>,
+    # For HTTP/2.
+    fixed: list<hpack::Fixed>,
+    # How a client with HTTP/2 begins, up to the first empty line.
+    preface: list<byte>,
+    # For passwords and limits. All threads have the same.
+    limits: limits::Limits,
+}
+
+func most_spare() int { return 8 }
+
+# There is no version until install_version() brings one.
+func shared_new(
+    words:  http1::Words,
+    going:  channel<bool>,
+    pieces: channel<list<byte>>,
+    fixed:  list<hpack::Fixed>,
+    guard:  limits::Limits
+) (Shared, err) {
+    now := sync::channel<list<Version>>(1)
+    none: list<Version>
+    book := sync::channel<metrics::Book>(1)
+    out  := Shared{words: words, now: now, going: going, spare: sync::channel<int>(most_spare()),
+            book: book,
+            page: sync::channel<log::Page>(1), parts: log::parts(),
+            problems: problems::texts(), pieces: pieces, fixed: fixed,
+            preface: h2::preface().slice(0, 18),
+            limits: guard}
+    e1 := out.now.send(none)
+    if e1 != noerr { return out, e1 }
+    e2 := out.book.send(metrics::book_new())
+    if e2 != noerr { return out, e2 }
+    e3 := out.page.send(log::page_new())
+    return out, e3
+}
+
+# Makes a new version the one that holds. Requests that have begun keep the old one, and connections to endpoints
+# that are still there stay in use.
+func install_version(
+    shared:   &Shared,
+    settings: config::Config,
+    fresh:    list<tls13::Server>,
+    doors:    list<int>,
+    marks:    &map<str, channel<bool>>,
+    names:    &metrics::Names,
+    numbers:  Numbers,
+    last:     bool
+) err {
+    # Everything new has a place in the book before the first request can need it.
+    book, e0 := shared.book.recv()
+    if e0 != noerr { return e0 }
+    metrics::grow(&mut book, names)
+    e4 := shared.book.send(book)
+    if e4 != noerr { return e4 }
+    old, e1 := shared.now.recv()
+    if e1 != noerr { return e1 }
+    services: list<config::Service>
+    before: list<list<upstream::Pool>>
+    if old.len() > 0 {
+        services = old[0].settings.services.clone()
+        before = old[0].pools.clone()
+    }
+    pools, rest := upstream::pools_next(&settings.services, &services, &before, marks)
+    next: list<Version>
+    next.push(Version{settings: settings, pools: pools, fresh: fresh,
+            valid: sync::channel<bool>(1), doors: doors, numbers: numbers, last: last})
+    e2 := shared.now.send(next)
+    if e2 != noerr { return e2 }
+    if old.len() == 0 { return noerr }
+    e3 := old[0].valid.close()
+    if e3 != noerr { return e3 }
+    for pool in rest { upstream::close_pool(&pool) }
+    return noerr
+}
+
+# Returns the version that holds now.
+func current_version(shared: &Shared) (list<Version>, err) {
+    v, e1 := shared.now.recv()
+    if e1 != noerr { return [], e1 }
+    e2 := shared.now.send(v.clone())
+    return v, e2
+}

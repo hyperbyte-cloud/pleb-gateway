@@ -1,0 +1,90 @@
+import std/encoding/hex
+import std/str
+import std/testing
+
+import http/hpack
+import http/http1
+
+# Tests for hpack.pleb, with the examples of RFC 7541 appendix C and awkward input. h2_test in e2e.py has more.
+
+func unhex(text: str) list<byte> {
+    data, problem := hex::decode(str::replace_all(text, " ", ""))
+    if problem != noerr { return [] }
+    return data
+}
+
+func read(d: &mut hpack::Decoder, f: &hpack::Fixed, data: list<byte>) (hpack::Block, bool) {
+    b, good := hpack::decode(d, f, &data)
+    return b, good
+}
+
+func test_examples_of_the_rfc() err {
+    t := testing::new("hpack examples")
+    w := http1::words()
+    f := hpack::fixed(&w)
+    # C.3 without and C.4 with Huffman coding: three requests over one connection.
+    for turn in [["828684410f7777772e6578616d706c652e636f6d", "828684be58086e6f2d6361636865",
+            "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"],
+            ["828684418cf1e3c2e5f23a6ba0ab90f4ff", "828684be5886a8eb10649cbf",
+            "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"]] {
+        d := hpack::decoder()
+        a, g1 := read(&mut d, &f, unhex(turn[0].clone()))
+        testing::assert_true(&mut t, "first", g1 && !a.bad && a.method == "GET".bytes() && a.path ==
+                "/".bytes() && a.authority == "www.example.com".bytes() && a.lines.len() == 0)
+        testing::assert_eq_int(&mut t, "table", d.size.clone(), 57)
+        b, g2 := read(&mut d, &f, unhex(turn[1].clone()))
+        testing::assert_true(&mut t, "second", g2 && !b.bad && b.authority ==
+                "www.example.com".bytes() && b.lines == ("cache-control: no-cache" +
+                http1::crlf()).bytes())
+        c, g3 := read(&mut d, &f, unhex(turn[2].clone()))
+        testing::assert_true(&mut t, "third", g3 && !c.bad && c.scheme == "https".bytes() &&
+                c.path == "/index.html".bytes() && c.lines == ("custom-key: custom-value" +
+                http1::crlf()).bytes())
+        testing::assert_eq_int(&mut t, "table at the end", d.size.clone(), 164)
+    }
+    return testing::finish(&t)
+}
+
+func test_there_and_back() err {
+    t      := testing::new("hpack there and back")
+    w      := http1::words()
+    f      := hpack::fixed(&w)
+    nl     := http1::crlf()
+    answer := ("HTTP/1.1 418 I'm a teapot" + nl + "Content-Type: text/plain" + nl + "X-Long:  " +
+            str::repeat("y", 300) + " " + nl + "Connection: close" + nl +
+            "Transfer-Encoding: chunked" + nl + nl).bytes()
+    d := hpack::decoder()
+    b, good := read(&mut d, &f, hpack::pack_answer(&f, &answer, answer.len()))
+    testing::assert_true(&mut t, "answer", good && !b.bad && b.status == "418".bytes() && b.lines ==
+            ("content-type: text/plain" + nl + "x-long: " + str::repeat("y", 300) + nl).bytes())
+    ask := ("PUT /a?b HTTP/1.1" + nl + "Host: h.test:81" + nl + "A: 1" + nl + "content-length: 5" +
+            nl + nl).bytes()
+    r, fine := read(&mut d, &f, hpack::pack_request(&f, &ask, ask.len(), true))
+    testing::assert_true(&mut t, "request", fine && !r.bad && r.method == "PUT".bytes() && r.path ==
+            "/a?b".bytes() && r.authority == "h.test:81".bytes() && r.length == 5 && r.lines ==
+            ("a: 1" + nl).bytes() && r.scheme == "https".bytes())
+    return testing::finish(&t)
+}
+
+func test_refuses() err {
+    t := testing::new("hpack refuses")
+    w := http1::words()
+    f := hpack::fixed(&w)
+    # Not HPACK: index 0, one beyond the table, texts and numbers that end early or are too large, a table size that is too
+    # large or comes late, padding with a zero, of eight bits, and the end-of-string code.
+    for item in ["80", "be", "8286844", "400a63", "ffffffffffff7f", "3fe21f", "8220",
+            "008125a849e95ba97d7e0161", "00821fff0161", "0084ffffffff0161", "00"] {
+        d := hpack::decoder()
+        b, good := read(&mut d, &f, unhex(if item.len() % 2 == 1 { item.clone() + "1" } else { item.clone() }))
+        testing::assert_true(&mut t, item, !good)
+    }
+    # HPACK, but no HTTP: a capital letter, a line break in a value, a forbidden header, an unknown and a doubled
+    # pseudo-header, and one that comes late.
+    for item in ["0001410161", "00016103610d0a", "000a636f6e6e656374696f6e0161", "00023a780161",
+            "8282", "00016101618200"] {
+        d := hpack::decoder()
+        b, good := read(&mut d, &f, unhex(str::trim_suffix(item.clone(), "00")))
+        testing::assert_true(&mut t, item, good && b.bad)
+    }
+    return testing::finish(&t)
+}

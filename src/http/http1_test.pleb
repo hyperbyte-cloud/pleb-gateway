@@ -1,0 +1,319 @@
+import std/bytes
+import std/str
+import std/testing
+
+import http/http1
+
+# Tests for http1.pleb.
+
+# Joins lines with CRLF and adds the empty line that ends a head.
+func head(lines: list<str>) list<byte> {
+    return (str::join(http1::crlf(), lines) + http1::crlf() + http1::crlf()).bytes()
+}
+
+func text(data: list<byte>) str {
+    out, problem := bytes::to_str(data)
+    if problem != noerr { return "not text" }
+    return str::replace_all(out, http1::crlf(), "|")
+}
+
+func part(data: &list<byte>, from: int, to: int) str { return text(data.slice(from.clone(), to.clone())) }
+
+func body_name(h: &http1::Head) str {
+    if h.framing == http1::no_body() { return "none" }
+    if h.framing == http1::by_length() { return "length " + h.size.to_str() }
+    if h.framing == http1::by_chunks() { return "chunked" }
+    return "until close"
+}
+
+func request(data: &list<byte>) http1::Head {
+    w := http1::words()
+    return http1::parse_request(data, data.len(), &w)
+}
+
+func response(data: &list<byte>, method: str) http1::Head {
+    w := http1::words()
+    return http1::parse_response(data, data.len(), method == "HEAD", &w)
+}
+
+func passed_on(h: &http1::Head, data: &list<byte>, ip: str, scheme: str) str {
+    w     := http1::words()
+    from  := ip.bytes()
+    about := http1::about_client(&from, scheme == "https", &w)
+    none: list<byte>
+    same := http1::no_changes()
+    return text(http1::request_head(h, data, &none, &none, &same, &about, &w))
+}
+
+func answered(h: &http1::Head, data: &list<byte>, keep_alive: bool, framing: int) str {
+    w    := http1::words()
+    same := http1::no_changes()
+    return text(http1::response_head(h, data, keep_alive.clone(), framing.clone(), &same, &w))
+}
+
+func test_reads_a_request() err {
+    t   := testing::new("http1 request")
+    raw := head(["POST /a/b?x=1 HTTP/1.1", "Host: a.test:80", "X-A: 1", "x-a:  2 ", "X-Empty:",
+            "Content-Length: 12"])
+    r := request(&raw)
+    testing::assert_true(&mut t, "no error", r.bad == 0)
+    testing::assert_eq_str(&mut t, "method", part(&raw, 0, r.method_end.clone()), "POST")
+    testing::assert_eq_str(&mut t, "target", part(&raw, r.target.clone(), r.target_end.clone()),
+            "/a/b?x=1")
+    testing::assert_eq_str(&mut t, "host", part(&raw, r.host.clone(), r.host_end.clone()),
+            "a.test:80")
+    testing::assert_eq_int(&mut t, "minor", r.minor.clone(), 1)
+    testing::assert_eq_str(&mut t, "body", body_name(&r), "length 12")
+    testing::assert_true(&mut t, "keep alive", r.keep_alive.clone())
+    got := passed_on(&r, &raw, "9.8.7.6", "https")
+    testing::assert_eq_str(&mut t, "forwarded", got,
+            "POST /a/b?x=1 HTTP/1.1|Host: a.test:80|X-A: 1|x-a:  2 |X-Empty:|Content-Length: 12|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: https|X-Forwarded-Host: a.test:80||")
+    return testing::finish(&t)
+}
+
+func test_versions_and_keep_alive() err {
+    t := testing::new("http1 keep alive")
+    for item in [("HTTP/1.1", "X: y", true), ("HTTP/1.1", "Connection: Close", false),
+            ("HTTP/1.1", "Connection: foo, close", false), ("HTTP/1.0", "X: y", false),
+            ("HTTP/1.0", "Connection: Keep-Alive", true)] {
+        raw := head(["GET / " + item.0.clone(), "Host: a", item.1.clone()])
+        r   := request(&raw)
+        testing::assert_true(&mut t, "no error", r.bad == 0)
+        testing::assert_eq_bool(&mut t, item.0.clone() + " " + item.1.clone(), r.keep_alive.clone(),
+                item.2.clone())
+        testing::assert_eq_str(&mut t, "no body", body_name(&r), "none")
+    }
+    old := head(["GET / HTTP/1.0"])
+    r   := request(&old)
+    testing::assert_true(&mut t, "1.0 needs no Host", r.bad == 0 && r.host_end < r.host.clone())
+    full := head(["GET http://b.test:81/x?y HTTP/1.1", "Host: a.test"])
+    f    := request(&full)
+    testing::assert_true(&mut t, "absolute form", f.bad == 0)
+    testing::assert_eq_str(&mut t, "its host wins", part(&full, f.host.clone(), f.host_end.clone()),
+            "b.test:81")
+    testing::assert_eq_str(&mut t, "its target", part(&full, f.target.clone(),
+            f.target_end.clone()), "/x?y")
+    return testing::finish(&t)
+}
+
+func test_refuses_bad_requests() err {
+    t  := testing::new("http1 bad requests")
+    cr := str::cr()
+    lf := str::newline()
+    for item in [("both lengths", "Content-Length: 5|Transfer-Encoding: chunked", 400),
+            ("two lengths", "Content-Length: 5|Content-Length: 6", 400), ("list of lengths",
+            "Content-Length: 5, 5", 400),
+            ("signed length", "Content-Length: +5", 400), ("negative length", "Content-Length: -1",
+            400),
+            ("empty length", "Content-Length:", 400), ("hex length", "Content-Length: 0x5", 400),
+            ("endless length", "Content-Length: 99999999999999999999", 400),
+            ("space before colon", "Content-Length : 5", 400), ("folded line", "X: a| b", 400),
+            ("no colon", "Nonsense", 400), ("empty name", ": x", 400), ("bad name", "X(: x", 400),
+            ("two hosts", "Host: b", 400), ("bare CR", "X: a" + cr + "b", 400), ("bare LF", "X: a" +
+            lf + "Y: b", 400),
+            ("gzip coding", "Transfer-Encoding: gzip", 501), ("gzip, chunked",
+            "Transfer-Encoding: gzip, chunked", 501),
+            ("chunked twice", "Transfer-Encoding: chunked|Transfer-Encoding: chunked", 400)] {
+        raw := head(["GET / HTTP/1.1", "Host: a"] + item.1.split("|"))
+        r   := request(&raw)
+        testing::assert_true(&mut t, item.0.clone(), r.bad != 0)
+        testing::assert_eq_int(&mut t, item.0.clone(), r.bad.clone(), item.2.clone())
+    }
+    for line in ["GET /", "GET  / HTTP/1.1", "GET / HTTP/2.0", "GET / HTTP/1.1 x", "G(T / HTTP/1.1",
+            "GET x HTTP/1.1",
+            " GET / HTTP/1.1", "CONNECT a:1 HTTP/1.1", ""] {
+        raw := head([line.clone(), "Host: a"])
+        r   := request(&raw)
+        testing::assert_true(&mut t, "request line '" + line.clone() + "'", r.bad ==
+                400)
+    }
+    bare := head(["GET / HTTP/1.1", "X: y"])
+    r    := request(&bare)
+    testing::assert_true(&mut t, "no Host", r.bad == 400)
+    old := head(["POST / HTTP/1.0", "Host: a", "Transfer-Encoding: chunked"])
+    r2  := request(&old)
+    testing::assert_true(&mut t, "chunked in 1.0", r2.bad == 400)
+    nul := head(["GET / HTTP/1.1", "Host: a", "X: ab"])
+    nul[nul.len() - 5] = 0x00
+    r3 := request(&nul)
+    testing::assert_true(&mut t, "NUL", r3.bad == 400)
+    del := head(["GET / HTTP/1.1", "Host: a", "X: ab"])
+    del[del.len() - 5] = 0x7f
+    r4 := request(&del)
+    testing::assert_true(&mut t, "DEL", r4.bad == 400)
+    return testing::finish(&t)
+}
+
+func test_passes_other_bytes_on() err {
+    t   := testing::new("http1 bytes above 127")
+    w   := http1::words()
+    raw := head(["GET / HTTP/1.1", "Host: a", "X: ab"])
+    raw[raw.len() - 5] = 0xff
+    r := request(&raw)
+    testing::assert_true(&mut t, "taken", r.bad == 0)
+    ip    := "9.8.7.6".bytes()
+    about := http1::about_client(&ip, false, &w)
+    none: list<byte>
+    same := http1::no_changes()
+    out  := http1::request_head(&r, &raw, &none, &none, &same, &about, &w)
+    want := raw.slice(raw.len() - 9, raw.len() - 2)
+    testing::assert_true(&mut t, "passed on", bytes::index_of(&out, &want) > 0)
+    empty := head(["POST / HTTP/1.1", "Host: a", "Content-Length: 0"])
+    e     := request(&empty)
+    testing::assert_eq_str(&mut t, "empty body", passed_on(&e, &empty, "9.8.7.6", "http"),
+            "POST / HTTP/1.1|Host: a|Content-Length: 0|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
+    return testing::finish(&t)
+}
+
+func test_drops_what_is_not_for_the_backend() err {
+    t   := testing::new("http1 hop by hop")
+    raw := head(["POST / HTTP/1.1", "Host: a", "Connection: keep-alive, X-Mine", "X-Mine: 1",
+            "Keep-Alive: 5",
+            "TE: trailers", "Trailer: X-T", "Upgrade: websocket", "Proxy-Connection: x",
+            "Expect: 100-continue",
+            "X-Forwarded-For: 1.1.1.1", "x-forwarded-proto: https", "X-Forwarded-Host: evil",
+            "Transfer-Encoding: Chunked", "Cookie: a=b"])
+    r := request(&raw)
+    testing::assert_true(&mut t, "no error", r.bad == 0)
+    testing::assert_true(&mut t, "expects 100", r.expects.clone())
+    testing::assert_eq_str(&mut t, "head", passed_on(&r, &raw, "9.8.7.6", "http"),
+            "POST / HTTP/1.1|Host: a|Cookie: a=b|Transfer-Encoding: chunked|X-Real-IP: 9.8.7.6|X-Forwarded-For: 9.8.7.6|X-Forwarded-Proto: http|X-Forwarded-Host: a||")
+    return testing::finish(&t)
+}
+
+func test_responses() err {
+    t := testing::new("http1 responses")
+    for item in [("GET", "HTTP/1.1 200 OK", "Content-Length: 3", "length 3"),
+            ("GET", "HTTP/1.1 200 OK", "Transfer-Encoding: chunked", "chunked"),
+            ("GET", "HTTP/1.1 200 OK", "X: y", "until close"), ("GET", "HTTP/1.0 200", "X: y",
+            "until close"),
+            ("HEAD", "HTTP/1.1 200 OK", "Content-Length: 3", "none"),
+            ("GET", "HTTP/1.1 304 Not Modified", "Content-Length: 3", "none"),
+            ("GET", "HTTP/1.1 204 No Content", "X: y", "none"), ("GET", "HTTP/1.1 103 Early Hints",
+            "X: y", "none"),
+            ("GET", "HTTP/1.1 200 OK", "Content-Length: 3|Transfer-Encoding: chunked", "chunked")] {
+        raw := head([item.1.clone()] + item.2.split("|"))
+        r   := response(&raw, item.0.clone())
+        testing::assert_true(&mut t, item.1.clone(), r.bad == 0)
+        testing::assert_eq_str(&mut t, item.0.clone() + " " + item.1.clone() + " " + item.2.clone(),
+                body_name(&r), item.3.clone())
+    }
+    for item in [("HTTP/1.1 20 OK", "X: y"), ("HTTP/2 200 OK", "X: y"), ("nonsense", "X: y"),
+            ("HTTP/1.1 200 OK", "Content-Length: 3|Content-Length: 4"), ("HTTP/1.1 200 OK",
+            "Content-Length: x"),
+            ("HTTP/1.1 200 OK", "Transfer-Encoding: gzip")] {
+        raw := head([item.0.clone()] + item.1.split("|"))
+        r   := response(&raw, "GET")
+        testing::assert_true(&mut t, item.0.clone() + " " + item.1.clone() + " is refused", r.bad !=
+                0)
+    }
+    raw := head(["HTTP/1.1 200 Fine", "Set-Cookie: a", "Set-Cookie: b", "Connection: close, X-B",
+            "X-B: 1", "Content-Length: 3"])
+    r := response(&raw, "GET")
+    testing::assert_true(&mut t, "no error", r.bad == 0)
+    testing::assert_eq_str(&mut t, "kept", answered(&r, &raw, true, r.framing.clone()),
+            "HTTP/1.1 200 Fine|Set-Cookie: a|Set-Cookie: b|Content-Length: 3|Connection: keep-alive||")
+    testing::assert_eq_str(&mut t, "chunked", answered(&r, &raw, false, http1::by_chunks()),
+            "HTTP/1.1 200 Fine|Set-Cookie: a|Set-Cookie: b|Transfer-Encoding: chunked|Connection: close||")
+    h := response(&raw, "HEAD")
+    testing::assert_true(&mut t, "no error", h.bad == 0)
+    testing::assert_eq_str(&mut t, "HEAD keeps its length", answered(&h, &raw, true,
+            h.framing.clone()),
+            "HTTP/1.1 200 Fine|Set-Cookie: a|Set-Cookie: b|Content-Length: 3|Connection: keep-alive||")
+    return testing::finish(&t)
+}
+
+func test_which_backend_connections_stay_open() err {
+    t := testing::new("http1 response keep alive")
+    for item in [("HTTP/1.1", "X: y", true), ("HTTP/1.1", "Connection: Close", false), ("HTTP/1.0",
+            "X: y", false),
+            ("HTTP/1.0", "Connection: keep-alive", true)] {
+        raw := head([item.0.clone() + " 200 OK", item.1.clone()])
+        r   := response(&raw, "GET")
+        testing::assert_true(&mut t, "no error", r.bad == 0)
+        testing::assert_eq_bool(&mut t, item.0.clone() + " " + item.1.clone(), r.keep_alive.clone(),
+                item.2.clone())
+    }
+    return testing::finish(&t)
+}
+
+func test_chunks() err {
+    t   := testing::new("http1 chunks")
+    nl  := http1::crlf()
+    raw := ("5" + nl.clone() + "hello" + nl.clone() + "C;name=x" + nl.clone() + ", chunked wo" +
+            nl.clone() + "3" + nl.clone() + "rld" + nl.clone() + "0" + nl.clone() + "X-Trailer: 1" +
+            nl.clone() + nl.clone() + "GET /next").bytes()
+    size := raw.len()
+    for at := 0; at <= size; at = at + 1 {
+        c: http1::Chunks = http1::chunks_new()
+        first := raw.slice(0, at.clone())
+        a, used, finished, e := http1::chunk_feed(&mut c, &first)
+        testing::assert_true(&mut t, "first part", e == noerr)
+        rest := raw.slice(used.clone(), size.clone())
+        b: list<byte>
+        more := 0
+        if !finished {
+            b2, used2, done2, e2 := http1::chunk_feed(&mut c, &rest)
+            testing::assert_true(&mut t, "second part", e2 == noerr && done2)
+            b = b2
+            more = used2
+        }
+        testing::assert_eq_str(&mut t, "split at " + at.to_str(), text(a + b),
+                "hello, chunked world")
+        testing::assert_eq_int(&mut t, "leaves the next request", size.clone() - used - more, 9)
+    }
+    for bad in ["x|", "|", "5|hellox", "-1|", "+1|", "0x1|a|", "1 |a|", "FFFFFFFFFFFFFFFFF|"] {
+        c: http1::Chunks = http1::chunks_new()
+        data := str::replace_all(bad.clone(), "|", nl.clone()).bytes()
+        p, used, finished, e := http1::chunk_feed(&mut c, &data)
+        testing::assert_true(&mut t, "'" + bad + "' is refused", e != noerr && !finished)
+    }
+    lf: http1::Chunks = http1::chunks_new()
+    data := ("1" + str::newline() + "a").bytes()
+    p, used, finished, e := http1::chunk_feed(&mut lf, &data)
+    testing::assert_true(&mut t, "bare LF is refused", e != noerr)
+    return testing::finish(&t)
+}
+
+func test_head_end() err {
+    t   := testing::new("http1 head end")
+    w   := http1::words()
+    raw := (http1::crlf() + "x" + http1::crlf() + http1::crlf() + "body").bytes()
+    testing::assert_eq_int(&mut t, "found", http1::head_end(&raw, 0, &w), 7)
+    testing::assert_eq_int(&mut t, "found from the middle", http1::head_end(&raw, 5, &w), 7)
+    some := raw.slice(0, 6)
+    testing::assert_eq_int(&mut t, "not yet", http1::head_end(&some, 0, &w), -1)
+    return testing::finish(&t)
+}
+
+func test_websockets() err {
+    t  := testing::new("http1 websockets")
+    w  := http1::words()
+    nl := http1::crlf()
+    for item in [("GET / HTTP/1.1|Host: h|Connection: keep-alive, Upgrade|Upgrade: WebSocket",
+            true),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade|Upgrade: h2c", false),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade|Upgrade: h2c, websocket", false),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade|Upgrade: websocket|Upgrade: h2c", false),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade, HTTP2-Settings|Upgrade: h2c|HTTP2-Settings: x", false),
+            ("GET / HTTP/1.1|Host: h|Upgrade: websocket", false),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade", false),
+            ("GET / HTTP/1.0|Host: h|Connection: Upgrade|Upgrade: websocket", false),
+            ("POST / HTTP/1.1|Host: h|Connection: Upgrade|Upgrade: websocket", false),
+            ("GET / HTTP/1.1|Host: h|Connection: Upgrade|Upgrade: websocket|Content-Length: 1",
+            false)] {
+        data := (str::replace_all(item.0.clone(), "|", nl.clone()) + nl.clone() +
+                nl.clone()).bytes()
+        h := http1::parse_request(&data, data.len(), &w)
+        testing::assert_true(&mut t, item.0.clone() + " is read", h.bad == 0)
+        testing::assert_true(&mut t, item.0.clone(), h.websocket == item.1)
+        none: list<byte>
+        same := http1::no_changes()
+        out  := text(http1::request_head(&h, &data, &none, &none, &same, &none, &w))
+        testing::assert_true(&mut t, "passed on: " + item.0.clone(), str::contains(out.clone(),
+                "Upgrade: websocket") == item.1)
+        testing::assert_true(&mut t, "never h2c: " + item.0.clone(),
+                !str::contains(str::to_lower(out), "h2"))
+    }
+    return testing::finish(&t)
+}

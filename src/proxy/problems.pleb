@@ -1,0 +1,47 @@
+# What can go wrong with a request, and what the log says of it.
+func no_answer() int { return 1 }
+func bad_answer() int { return 2 }
+func client_gone() int { return 3 }
+func bad_body() int { return 4 }
+func cut_off() int { return 5 }
+func long_head() int { return 6 }
+func late_head() int { return 7 }
+func none_up() int { return 8 }
+func malformed() int { return 9 }
+func no_rule() int { return 10 }
+func no_backends() int { return 11 }
+func refused() int { return 12 }
+func hung_up() int { return 13 }
+func not_allowed() int { return 14 }
+func too_large() int { return 15 }
+func too_often() int { return 16 }
+func no_login() int { return 17 }
+func too_many() int { return 18 }
+func two_ways() int { return 19 }
+
+func texts() list<list<byte>> {
+    out: list<list<byte>>
+    for text in ["",
+            "the backend did not answer in time",
+            "the backend sent no proper answer",
+            "the client went away",
+            "the request body is bad or late",
+            "the answer was cut off",
+            "the request head is too long",
+            "the request head is late",
+            "no endpoint is up",
+            "the request is malformed",
+            "no rule is for this",
+            "the rule has no backends",
+            "no endpoint takes connections",
+            "the backend closed the connection",
+            "the client is not allowed",
+            "the request body is too large",
+            "the client asks too often",
+            "the login service gave no answer",
+            "too many passwords to check",
+            "the path can be read in two ways"] {
+        out.push(text.bytes())
+    }
+    return out
+}

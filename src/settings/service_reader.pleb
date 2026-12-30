@@ -1,0 +1,149 @@
+import std/encoding/json
+import std/net
+import std/os
+import std/str
+
+import rules/sticky
+import settings/config
+import settings/values
+import tls/x509
+
+# Reads services: their endpoints, health checks, sticky cookies, and HTTPS to them.
+
+func read_health(value: json, where: str) (config::Health, err) {
+    none := config::Health{on: false, path: "", interval: 0, timeout: 0}
+    if !json::obj_get(value.clone(), "health").is_some { return none, noerr }
+    all  := values::table_in(value, "health")
+    here := where + "health."
+    e1   := values::check_known(all.clone(), ["path", "interval_ms", "timeout_ms"], here.clone())
+    if e1 != noerr { return none, e1 }
+    path, e2 := values::text(all.clone(), "path", "", here.clone())
+    if e2 != noerr { return none, e2 }
+    if path != "" && (!str::starts_with(path.clone(), "/") || !values::is_visible(path.clone())) {
+        return none, values::wrong(here + "path", "want a path that starts with /, without spaces")
+    }
+    interval, e3 := values::number(all.clone(), "interval_ms", 5000, 100, 3600000,
+            "from 100 to 3600000",
+            here.clone())
+    if e3 != noerr { return none, e3 }
+    timeout, e4 := values::milliseconds(all, "timeout_ms", 2000, here)
+    if e4 != noerr { return none, e4 }
+    return config::Health{on: true, path: path, interval: interval, timeout: timeout}, noerr
+}
+
+# The authorities that come with most systems.
+func default_authorities() list<str> {
+    return ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/cert.pem"]
+}
+
+func default_authority() str {
+    for path in default_authorities() {
+        if os::exists(path.clone()) { return path }
+    }
+    return ""
+}
+
+func read_backing(
+    value:  json,
+    trusts: &mut map<str, x509::Trust>,
+    where:  str
+) (list<config::Backing>, err) {
+    if !json::obj_get(value.clone(), "tls").is_some { return [], noerr }
+    all  := values::table_in(value, "tls")
+    here := where + "tls."
+    e1   := values::check_known(all.clone(), ["name", "ca"], here.clone())
+    if e1 != noerr { return [], e1 }
+    name, e2 := values::text(all.clone(), "name", "", here.clone())
+    if e2 != noerr { return [], e2 }
+    if name != "" && !net::is_valid_ipv4(name.clone()) && !net::is_valid_ipv6(name.clone()) {
+        low, e3 := values::read_host(name.clone(), here.clone() + "name")
+        if e3 != noerr { return [], e3 }
+        if str::contains(low.clone(), "*") { return [], values::wrong(here + "name", "must not have a *") }
+        name = low
+    }
+    ca, e4 := values::text(all, "ca", "", here.clone())
+    if e4 != noerr { return [], e4 }
+    if ca == "" {
+        ca = default_authority()
+        if ca == "" {
+            return [], values::wrong(here + "ca",
+                    "this system has no list of authorities, so name a file")
+        }
+    }
+    known := trusts.get(ca.clone())
+    if known.is_some {
+        return [config::Backing{name: name.clone(), trust: known.value, mark: name + " " + ca}],
+                noerr
+    }
+    pem, e5 := os::read_file(ca.clone())
+    if e5 != noerr { return [], values::wrong(here + "ca", "cannot read " + ca) }
+    trust, e6 := x509::trust(pem)
+    if e6 != noerr { return [], values::wrong(here + "ca", e6.to_str()) }
+    trusts.put(ca.clone(), trust.clone())
+    return [config::Backing{name: name.clone(), trust: trust, mark: name + " " + ca}], noerr
+}
+
+func read_sticky(value: json, where: str) (list<sticky::Sticky>, err) {
+    if !json::obj_get(value.clone(), "sticky").is_some { return [], noerr }
+    all  := values::table_in(value, "sticky")
+    here := where + "sticky."
+    e1   := values::check_known(all.clone(), ["cookie", "max_age_s"], here.clone())
+    if e1 != noerr { return [], e1 }
+    name, e2 := values::text(all.clone(), "cookie", "route", here.clone())
+    if e2 != noerr { return [], e2 }
+    if !values::is_token(name.clone()) {
+        return [], values::wrong(here + "cookie", "not a name for a cookie")
+    }
+    age, e3 := values::number(all, "max_age_s", 0, 1, 31536000, "from 1 to 31536000", here)
+    if e3 != noerr { return [], e3 }
+    rest := "; Path=/; HttpOnly; SameSite=Lax" + (if age > 0 { "; Max-Age=" + age.to_str() } else { "" })
+    return [sticky::Sticky{cookie: name.bytes(), rest: rest.bytes()}], noerr
+}
+
+func read_service(
+    name:   str,
+    value:  json,
+    trusts: &mut map<str, x509::Trust>,
+    where:  str
+) (config::Service, err) {
+    none := config::Service{name: "", endpoints: [], health: config::Health{on: false, path: "",
+            interval: 0,
+            timeout: 0}, tls: [], sticky: [], missing: false}
+    e1 := values::check_known(value.clone(), ["endpoints", "health", "tls", "http2", "sticky",
+            "missing"],
+            where.clone())
+    if e1 != noerr { return none, e1 }
+    list, e2 := values::items(value.clone(), "endpoints", where.clone())
+    if e2 != noerr { return none, e2 }
+    endpoints: list<config::Endpoint>
+    http2, e10 := values::flag(value.clone(), "http2", where.clone())
+    if e10 != noerr { return none, e10 }
+    taken := map<str, int>{}
+    for i := 0; i < list.len(); i = i + 1 {
+        at   := where.clone() + "endpoints[" + i.to_str() + "]."
+        item := list[i.clone()].clone()
+        e3   := values::check_known(item.clone(), ["address", "weight"], at.clone())
+        if e3 != noerr { return none, e3 }
+        addr, e4 := values::text(item.clone(), "address", "", at.clone())
+        if e4 != noerr { return none, e4 }
+        ip, port, called, e5 := values::address_or_name(addr.clone(), at.clone() + "address")
+        if e5 != noerr { return none, e5 }
+        place, e7 := values::new_name(&mut taken, addr, at.clone() + "address")
+        if e7 != noerr { return none, e7 }
+        weight, e6 := values::number(item, "weight", 1, 0, 1000000, "from 0 to 1000000", at)
+        if e6 != noerr { return none, e6 }
+        endpoints.push(config::Endpoint{host: ip, name: called, port: port, weight: weight,
+                http2: http2.clone()})
+    }
+    health, e8 := read_health(value.clone(), where.clone())
+    if e8 != noerr { return none, e8 }
+    sticky, e11 := read_sticky(value.clone(), where.clone())
+    if e11 != noerr { return none, e11 }
+    missing, e12 := values::flag(value.clone(), "missing", where.clone())
+    if e12 != noerr { return none, e12 }
+    backing, e9 := read_backing(value, trusts, where)
+    if e9 != noerr { return none, e9 }
+    return config::Service{name: name, endpoints: endpoints, health: health, tls: backing,
+            sticky: sticky, missing: missing}, noerr
+}

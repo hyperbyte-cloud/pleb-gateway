@@ -1,0 +1,216 @@
+import std/bytes
+import std/net
+import std/sync
+import std/task
+
+import backends/wire
+import http/h2
+import http/http1
+import proxy/client
+
+# The body of a request on its way to the backend.
+
+# Waits for the client or the backend to send something. Returns whether the backend did, and what became of
+# the wait.
+func backend_speaks(client_fd: int, backend: &mut wire::Wire, wait: int) (bool, int) {
+    fds    := [backend.tcp.fd.clone(), client_fd.clone()]
+    events := [net::poll_in(), net::poll_in()]
+    # A stream has no socket of its own to wait for, so look at it now and then.
+    if backend.two.len() > 0 {
+        for waited := 0; waited < wait; waited = waited + 50 {
+            if wire::has_input(backend) { return true, client::ready() }
+            seen, problem := net::poll_fd(client_fd.clone(), net::poll_in(), 50)
+            if problem != noerr { return false, client::broken() }
+            if seen != 0 { return false, client::ready() }
+        }
+        return false, client::late()
+    }
+    for {
+        if backend.ahead.len() > 0 { return true, client::ready() }
+        seen, problem := net::poll_many(fds.clone(), events.clone(), wait.clone())
+        if problem != noerr || seen.len() != 2 { return false, client::broken() }
+        if seen[0] != 0 && wire::has_input(backend) { return true, client::ready() }
+        if seen[1] != 0 { return false, client::ready() }
+        if seen[0] == 0 { return false, client::late() }
+    }
+}
+
+# Passes the request's body on, after head, which is what to send first. What there is of it so far starts at
+# c.buf[from]. Returns 0 when all of it is sent, 1 when the backend answered or hung up before that, or the status
+# to refuse the request with, -1 for none.
+func upload(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    head:    list<byte>,
+    from:    int,
+    most:    int,
+    wait:    int,
+    until:   int
+) int {
+    left := h.size.clone()
+    came := 0
+    c_in: list<http1::Chunks>
+    out := head
+    for {
+        finished := h.framing == http1::no_body()
+        if !finished && c.buf.len() > from {
+            if h.framing == http1::by_length() {
+                have := c.buf.len() - from
+                take := if left < have { left.clone() } else { have }
+                if left == take && backend.two.len() > 0 { wire::set_final(backend, true) }
+                if take > 4096 {
+                    problem := wire::send(backend, &out, &c.buf, from.clone(), from + take,
+                            client::time_left(wait.clone(), until.clone()))
+                    if problem != noerr { return 1 }
+                    out = []
+                } else { bytes::append(&mut out, &c.buf, from.clone(), from + take) }
+                c.buf = if from + take == c.buf.len() { [] } else { c.buf.slice(from + take, c.buf.len()) }
+                from = 0
+                left = left.clone() - take
+                finished = left == 0
+            } else {
+                if c_in.len() == 0 { c_in.push(http1::chunks_new()) }
+                plain, used, last, problem := http1::chunk_feed(&mut c_in[0], &c.buf)
+                if problem != noerr { return 400 }
+                came = came + plain.len()
+                if most > 0 && came > most { return 413 }
+                c.buf = c.buf.slice(used.clone(), c.buf.len())
+                # HTTP/2 has no chunks.
+                piece := if backend.two.len() > 0 { plain } else { http1::chunk(&plain) }
+                http1::append_all(&mut out, &piece)
+                if last && backend.two.len() == 0 {
+                    end := http1::last_chunk()
+                    http1::append_all(&mut out, &end)
+                }
+                finished = last
+            }
+        }
+        if backend.two.len() > 0 { wire::set_final(backend, finished.clone()) }
+        if out.len() > 0 {
+            problem := wire::send(backend, &out, &c.buf, 0, 0, client::time_left(wait.clone(),
+                    until.clone()))
+            if problem != noerr { return 1 }
+            out = []
+        }
+        if finished {
+            # The end may still have to be said, and does no harm if it was.
+            if backend.two.len() > 0 {
+                nothing: list<byte>
+                said := wire::finish_stream(backend, &nothing)
+            }
+            return 0
+        }
+        # As long as the client is faster, there is no need to wait.
+        there := client::read_more(c, 0, client::time_left(wait.clone(), until.clone()))
+        if there == client::ready() { continue }
+        if there != client::late() { return -1 }
+        early, got := backend_speaks(c.conn.fd.clone(), backend, client::time_left(wait.clone(),
+                until.clone()))
+        if got == client::late() { return if client::is_past(until.clone()) { 504 } else { 408 } }
+        if got != client::ready() { return -1 }
+        if early { return 1 }
+        more := client::read_more(c, client::time_left(wait.clone(), until.clone()),
+                client::time_left(wait.clone(), until.clone()))
+        if more == client::late() { return if client::is_past(until.clone()) { 504 } else { 408 } }
+        if more != client::ready() { return -1 }
+    }
+}
+
+# Carries the body of a request on a stream to the backend, while another task waits for the answer.
+func upload_in_task(
+    from:    h2::Flow,
+    to:      wire::Wire,
+    chunked: bool,
+    most:    int,
+    wait:    int,
+    out:     channel<client::UploadResult>
+) err {
+    code := 1
+    came := 0
+    none: list<byte>
+    for {
+        kind, data := h2::recv(&from, wait.clone())
+        if kind == h2::got_data() {
+            came = came + data.len()
+            if most > 0 && came > most {
+                code = 413
+                break
+            }
+            # HTTP/2 to the backend needs no chunks.
+            if chunked && to.two.len() == 0 { data = http1::chunk(&data) }
+            e1 := wire::send(&mut to, &data, &none, 0, 0, wait.clone())
+            if e1 != noerr { break }
+            continue
+        }
+        if kind == h2::got_trailers() {
+            if to.two.len() == 0 { continue }
+            if wire::finish_stream(&mut to, &data) { code = 0 }
+            break
+        }
+        if kind != h2::got_end() { break }
+        if to.two.len() > 0 {
+            if wire::finish_stream(&mut to, &none) { code = 0 }
+            break
+        }
+        if !chunked {
+            code = 0
+            break
+        }
+        last := http1::last_chunk()
+        e2   := wire::send(&mut to, &last, &none, 0, 0, wait.clone())
+        if e2 == noerr { code = 0 }
+        break
+    }
+    # A request that is not whole must not look like one, and nobody should wait for an answer to it.
+    if code != 0 {
+        if to.two.len() > 0 {
+            if to.two[0].stream.len() > 0 { h2::quit_unanswered(&to.two[0].stream[0]) }
+        } else { close_quietly(&mut to) }
+    }
+    return out.send(client::UploadResult{code: code, wire: to})
+}
+
+func close_quietly(w: &mut wire::Wire) {
+    if w.two.len() > 0 {
+        if w.two[0].stream.len() > 0 { h2::quit(&w.two[0].stream[0]) }
+        return
+    }
+    e := net::tcp_shutdown(&w.tcp, net::shut_rdwr())
+    if e != noerr { return }
+}
+
+# Sends the head of a stream's request, and has a task carry the body if there is one. Returns what upload() would.
+func start_stream_upload(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    head:    &list<byte>,
+    most:    int,
+    wait:    int,
+    until:   int
+) int {
+    none: list<byte>
+    body := h.framing != http1::no_body()
+    wire::set_final(backend, !body)
+    e := wire::send(backend, head, &none, 0, 0, client::time_left(wait.clone(), until))
+    wire::set_final(backend, false)
+    if e != noerr { return 1 }
+    if !body { return 0 }
+    c.busy.push(sync::channel<client::UploadResult>(1))
+    t := task::spawn_here(upload_in_task, c.stream[0].clone(), wire::writing_copy(backend),
+            h.framing ==
+            http1::by_chunks(), most, wait, c.busy[0].clone())
+    return 0
+}
+
+# Whether the task that carried the body has stopped because there was too much of it.
+func is_too_large(c: &mut client::Client) bool {
+    if c.busy[0].len() == 0 { return false }
+    left, e1 := c.busy[0].recv()
+    if e1 != noerr { return false }
+    out := left.code == 413
+    e2  := c.busy[0].send(left)
+    if e2 != noerr { return false }
+    return out
+}

@@ -1,0 +1,406 @@
+import std/bytes
+import std/math/bits
+import std/sort
+import std/strconv
+
+import base/ascii
+import http/http1
+
+# Which rule a request falls under, and which endpoint gets it.
+
+# What a rule asks of a request besides its host. A path is a prefix of whole segments without a slash at its end,
+# unless it is exact. An empty method stands for all. Header names are in lower case.
+struct Match {
+    path:    list<byte>,
+    exact:   bool,
+    method:  list<byte>,
+    headers: list<(list<byte>, list<byte>)>,
+    query:   list<(list<byte>, list<byte>)>,
+}
+
+# One way into a rule. listeners says for each listener whether it counts there, and is empty for all of them.
+struct Entry {
+    fits:      Match,
+    rule:      int,
+    listeners: list<bool>,
+}
+
+# The entries by host, best first. A host has its entries in one group: names holds the exact ones, and wild
+# "*.example.com" as ".example.com". level has wildcards that stand for a single label only. any is the group for all hosts, or -1. always is the rule that everything
+# falls under if there is just one, or -1.
+struct Table {
+    names:  map<str, int>,
+    wild:   map<str, int>,
+    level:  map<str, int>,
+    any:    int,
+    groups: list<list<Entry>>,
+    always: int,
+}
+
+func table_new() Table {
+    return Table{names: map<str, int>{}, wild: map<str, int>{}, level: map<str, int>{}, any: -1,
+            groups: [], always: -1}
+}
+
+# A number that is higher the better an entry fits: an exact path comes first, then a longer one, a method, more
+# headers, more query parameters, and the place in the file.
+func rank(exact: bool, path: int, method: bool, headers: int, query: int, place: int) int {
+    return (if exact { 36028797018963968 } else { 0 }) + path * 274877906944 +
+            (if method { 137438953472 } else { 0 }) + headers * 268435456 + query * 1048576 +
+            1048575 - place
+}
+
+# How long a path, how many headers and query parameters, and how many entries for a host rank() has room for.
+func most_path() int { return 65535 }
+func most_pairs() int { return 255 }
+func most_entries() int { return 1048575 }
+
+# Adds a way into a rule for a host in lower case: "a.example.com", "*.example.com" or "*". single says that the star
+# stands for one label only.
+func table_add(t: &mut Table, host: str, single: bool, e: Entry) {
+    group := -1
+    wild  := host.len() > 1 && host.slice(0, 1) == "*"
+    name  := if wild { host.slice(1, host.len()) } else { host.clone() }
+    if host == "*" { group = t.any.clone() } else {
+        found := t.names.get(name.clone())
+        if wild { found = if single { t.level.get(name.clone()) } else { t.wild.get(name.clone()) } }
+        if found.is_some { group = found.value }
+    }
+    if group < 0 {
+        t.groups.push([])
+        group = t.groups.len() - 1
+        if host == "*" {
+            t.any = group.clone()
+        } else if wild && single {
+            t.level.put(name, group.clone())
+        } else if wild {
+            t.wild.put(name, group.clone())
+        } else {
+            t.names.put(name, group.clone())
+        }
+    }
+    t.groups[group].push(e)
+}
+
+# Puts everything in order after the last table_add.
+func table_done(t: &mut Table) {
+    for g := 0; g < t.groups.len(); g = g + 1 {
+        old := t.groups[g.clone()].clone()
+        ranks: list<int>
+        for i := 0; i < old.len(); i = i + 1 {
+            m := old[i.clone()].fits.clone()
+            # Lowest first, so the ranks are turned around.
+            ranks.push(0 - rank(m.exact, m.path.len(), m.method.len() > 0, m.headers.len(),
+                    m.query.len(), i.clone()))
+        }
+        new: list<Entry>
+        for r in sort::ints(ranks) {
+            place := 1048575 - (0 - r) % 1048576
+            new.push(old[place].clone())
+        }
+        t.groups[g.clone()] = new
+    }
+    t.always = -1
+    if t.groups.len() == 1 && t.any == 0 {
+        e := t.groups[0][0].clone()
+        m := e.fits
+        if m.path.len() == 0 && !m.exact && m.method.len() == 0 && m.headers.len() == 0 &&
+                m.query.len() == 0 && e.listeners.len() == 0 { t.always = e.rule }
+    }
+}
+
+# Tells whether data[from..to] is text, which is in lower case, in any case.
+func same(data: &list<byte>, from: int, to: int, text: &list<byte>) bool {
+    n := text.len()
+    if to - from != n { return false }
+    for i := 0; i < n; i = i + 1 {
+        b := bits::byte_to_int(data[from + i].clone())
+        if b >= 65 && b <= 90 { b = b + 32 }
+        if b != bits::byte_to_int(text[i].clone()) { return false }
+    }
+    return true
+}
+
+# Tells whether a path, data[from..to], is prefix or below it. prefix has no slash at its end.
+func path_fits(prefix: &list<byte>, data: &list<byte>, from: int, to: int) bool {
+    n := prefix.len()
+    if to - from < n { return false }
+    for i := 0; i < n; i = i + 1 {
+        if data[from + i] != prefix[i] { return false }
+    }
+    return to - from == n || data[from + n] == 0x2f
+}
+
+# Tells whether a header called name has just this value.
+func header_is(
+    data:  &list<byte>,
+    h:     &http1::Head,
+    name:  &list<byte>,
+    value: &list<byte>,
+    w:     &http1::Words
+) bool {
+    pos := h.first.clone()
+    for pos < h.stop {
+        colon, end := http1::line_at(data, pos.clone(), w)
+        if same(data, pos, colon.clone(), name) {
+            from := colon + 1
+            to   := end.clone()
+            for from < to && http1::blank(data[from.clone()].clone()) { from = from + 1 }
+            for to > from && http1::blank(data[to - 1].clone()) { to = to - 1 }
+            if exactly(data, from, to, value) { return true }
+        }
+        pos = end + 2
+    }
+    return false
+}
+
+func exactly(data: &list<byte>, from: int, to: int, text: &list<byte>) bool {
+    if to - from != text.len() { return false }
+    for i := 0; i < text.len(); i = i + 1 {
+        if data[from + i] != text[i] { return false }
+    }
+    return true
+}
+
+# Tells whether the first query parameter called name has this value. Both are compared as sent. The query is
+# data[from..to], without its question mark.
+func query_is(data: &list<byte>, from: int, to: int, name: &list<byte>, value: &list<byte>) bool {
+    for from < to {
+        end := from.clone()
+        for end < to && data[end.clone()] != 0x26 { end = end + 1 }
+        mid := from.clone()
+        for mid < end && data[mid.clone()] != 0x3d { mid = mid + 1 }
+        if exactly(data, from.clone(), mid.clone(), name) {
+            return exactly(data, if mid < end { mid + 1 } else { end.clone() }, end.clone(), value)
+        }
+        from = end + 1
+    }
+    return false
+}
+
+# Returns the rule of the first entry of a group that fits a request, or -1, and how long its path is.
+func pick(
+    group:    &list<Entry>,
+    listener: int,
+    data:     &list<byte>,
+    h:        &http1::Head,
+    path_end: int,
+    w:        &http1::Words
+) (int, int) {
+    for i := 0; i < group.len(); i = i + 1 {
+        if group[i].fits.exact {
+            if !exactly(data, h.target.clone(), path_end.clone(), &group[i].fits.path) { continue }
+        } else if !path_fits(&group[i].fits.path, data, h.target.clone(), path_end.clone()) { continue }
+        if group[i].fits.method.len() > 0 {
+            if !exactly(data, 0, h.method_end.clone(), &group[i].fits.method) { continue }
+        }
+        if group[i].listeners.len() > 0 {
+            if !group[i].listeners[listener.clone()] { continue }
+        }
+        good := true
+        for k := 0; good && k < group[i].fits.headers.len(); k = k + 1 {
+            good = header_is(data, h, &group[i].fits.headers[k].0, &group[i].fits.headers[k].1, w)
+        }
+        for k := 0; good && k < group[i].fits.query.len(); k = k + 1 {
+            good = query_is(data, path_end + 1, h.target_end.clone(), &group[i].fits.query[k].0,
+                    &group[i].fits.query[k].1)
+        }
+        if good { return group[i].rule.clone(), group[i].fits.path.len() }
+    }
+    return -1, 0
+}
+
+# Returns the rule for a request whose head is in data and whose path ends at path_end, or -1, and how much of
+# the path the rule asked for. The host decides first: its own entries, then those of the longest wildcard, and last those for all hosts.
+func find(
+    t:        &Table,
+    listener: int,
+    data:     &list<byte>,
+    h:        &http1::Head,
+    path_end: int,
+    w:        &http1::Words
+) (int, int) {
+    if t.always >= 0 { return t.always.clone(), 0 }
+    if t.names.len() + t.wild.len() + t.level.len() > 0 {
+        low := host_name(data, h.host.clone(), h.host_end.clone())
+        if low.len() > 0 {
+            exact := t.names.get(low.clone())
+            if exact.is_some {
+                got, size := pick(&t.groups[exact.value], listener.clone(), data, h,
+                        path_end.clone(), w)
+                if got >= 0 { return got, size }
+            }
+            dot := if t.level.len() > 0 { ascii::find(low.clone(), ".") } else { -1 }
+            if dot > 0 {
+                above := t.level.get(low.slice(dot, low.len()))
+                if above.is_some {
+                    got, size := pick(&t.groups[above.value], listener.clone(), data, h,
+                            path_end.clone(), w)
+                    if got >= 0 { return got, size }
+                }
+            }
+            if t.wild.len() > 0 {
+                letters := low.bytes()
+                for i := 1; i < letters.len(); i = i + 1 {
+                    if letters[i.clone()] != 0x2e { continue }
+                    under := t.wild.get(low.slice(i.clone(), low.len()))
+                    if under.is_some {
+                        got, size := pick(&t.groups[under.value], listener.clone(), data, h,
+                                path_end.clone(), w)
+                        if got >= 0 { return got, size }
+                    }
+                }
+            }
+        }
+    }
+    if t.any < 0 { return -1, 0 }
+    return pick(&t.groups[t.any], listener, data, h, path_end, w)
+}
+
+# Returns the host in data[from..to] in lower case, without a port and a final dot. It is empty if there is none
+# that a name could match.
+func host_name(data: &list<byte>, from: int, to: int) str {
+    out: list<byte>
+    for i := from; i < to; i = i + 1 {
+        b := bits::byte_to_int(data[i.clone()].clone())
+        # No name that is configured has colons, brackets or bytes beyond ASCII.
+        if b == 58 { break }
+        if b == 91 || b > 126 { return "" }
+        out.push(if b >= 65 && b <= 90 { bits::low_byte(b + 32) } else { bits::low_byte(b) })
+    }
+    n := out.len()
+    if n > 0 && out[n - 1] == 0x2e { out = out.slice(0, n - 1) }
+    text, problem := bytes::to_str(out)
+    return if problem == noerr { text } else { "" }
+}
+
+# Tells whether a roll lands on a backend whose share of the weights begins at start.
+func lands(roll: int, start: int, weight: int) bool {
+    return roll >= start && roll < start + weight
+}
+
+# Returns the place in a list of weights that a roll of the dice picks, then the others to try if that one can't
+# be reached. Those with weight 0 are left out.
+func order(weights: &list<int>, roll: int) list<int> {
+    total := 0
+    for w in weights.clone() { total = total + w }
+    if total <= 0 { return [] }
+    at    := roll % total
+    first := -1
+    start := 0
+    others: list<int>
+    for i := 0; i < weights.len(); i = i + 1 {
+        weight := weights[i.clone()].clone()
+        if lands(at.clone(), start.clone(), weight.clone()) { first = i.clone() } else if weight > 0 {
+            others.push(i.clone())
+        }
+        start = start + weight
+    }
+    return [first] + others
+}
+
+# ---- Paths that can be written in more than one way
+
+# The value of two hexadecimal digits at pos, or -1.
+func coded(path: &list<byte>, pos: int) int {
+    if pos + 1 >= path.len() { return -1 }
+    a := strconv::digit_value(bits::byte_to_int(path[pos.clone()].clone()))
+    b := strconv::digit_value(bits::byte_to_int(path[pos + 1].clone()))
+    if a < 0 || a > 15 || b < 0 || b > 15 { return -1 }
+    return a * 16 + b
+}
+
+# Letters, digits and - . _ ~ mean the same whether they are written as themselves or as %61 (RFC 3986 section 6.2.2.2).
+func is_unreserved(n: int) bool {
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 45 || n ==
+            46 || n == 95 ||
+            n == 126
+}
+
+# Takes out "." and "..", with what the latter goes back over, and empty parts if merge says so.
+func without_dots(path: &list<byte>, merge: bool) list<byte> {
+    parts: list<list<byte>>
+    last := false
+    from := 1
+    for i := 1; i <= path.len(); i = i + 1 {
+        if i < path.len() {
+            if path[i.clone()] != 0x2f { continue }
+        }
+        part := path.slice(from.clone(), i.clone())
+        from = i + 1
+        size := part.len()
+        dots := size > 0 && size < 3 && part[0] == 0x2e
+        if dots && size == 2 { dots = part[1] == 0x2e }
+        # A path that ends with one of these ends with a slash.
+        last = dots || size == 0
+        if dots {
+            if size == 2 && parts.len() > 0 { parts = parts.slice(0, parts.len() - 1) }
+            continue
+        }
+        if size == 0 && (merge || i == path.len()) { continue }
+        parts.push(part)
+    }
+    out: list<byte>
+    for part in parts {
+        out.push(0x2f)
+        http1::append_all(&mut out, &part)
+    }
+    if last || out.len() == 0 { out.push(0x2f) }
+    return out
+}
+
+# The same path as everybody has to understand it.
+func plain_path(path: &list<byte>) list<byte> {
+    out: list<byte>
+    for i := 0; i < path.len(); i = i + 1 {
+        if path[i.clone()] == 0x25 {
+            n := coded(path, i + 1)
+            if is_unreserved(n.clone()) {
+                out.push(bits::low_byte(n))
+                i = i + 2
+                continue
+            }
+        }
+        out.push(path[i.clone()].clone())
+    }
+    return without_dots(&out, false)
+}
+
+# The path as some programs understand it: coded characters are what they stand for, a backslash is a slash, what
+# follows a semicolon doesn't count, and several slashes are one.
+func loose_path(path: &list<byte>) list<byte> {
+    out: list<byte>
+    skipping := false
+    for i := 0; i < path.len(); i = i + 1 {
+        b := path[i.clone()].clone()
+        if b == 0x25 {
+            n := coded(path, i + 1)
+            # Not what would end the path, or start another code.
+            if n > 32 && n < 127 && n != 35 && n != 37 && n != 63 {
+                b = bits::low_byte(n)
+                i = i + 2
+            }
+        }
+        if b == 0x5c { b = 0x2f }
+        if b == 0x3b { skipping = true }
+        if b == 0x2f { skipping = false }
+        if !skipping { out.push(b) }
+    }
+    return without_dots(&out, true)
+}
+
+law weight_zero_is_never_chosen(roll: int, start: int) {
+    !lands(roll, start, 0)
+}
+
+law a_roll_lands_on_one_of_two_neighbours(roll: int, start: int, a: int, b: int) {
+    !(lands(roll, start, a) && lands(roll, start + a, b))
+}
+proof {
+    case roll < start + a {
+        done
+    }
+    case roll >= start + a {
+        done
+    }
+}

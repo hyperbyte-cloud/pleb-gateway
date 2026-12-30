@@ -1,0 +1,103 @@
+import std/bytes
+import std/net
+import std/str
+import std/sync
+import std/task
+import std/time
+
+import http/http1
+import observe/metrics
+
+# The admin address: metrics, and whether the gateway is alive and ready. Meant for a private network, as it asks
+# for no password.
+
+struct AdminState {
+    # The books of all threads.
+    books: list<channel<metrics::Book>>,
+    # Always holds the names, but for moments.
+    names: channel<metrics::Names>,
+    # Open until the program is told to stop.
+    ready: channel<bool>,
+}
+
+func report(o: &AdminState) (str, err) {
+    names, e1 := o.names.recv()
+    if e1 != noerr { return "", e1 }
+    e2 := o.names.send(names.clone())
+    if e2 != noerr { return "", e2 }
+    all := metrics::book_new()
+    metrics::grow(&mut all, &names)
+    for ch in o.books.clone() {
+        book, e3 := ch.recv()
+        if e3 != noerr { return "", e3 }
+        e4 := ch.send(book.clone())
+        if e4 != noerr { return "", e4 }
+        metrics::merge(&mut all, &book)
+    }
+    return metrics::text(&all, &names), noerr
+}
+
+# Reads one request within five seconds. Returns its method and target.
+func read_request(conn: &net::TcpConn) (str, err) {
+    words    := http1::words()
+    deadline := time::monotonic_ms() + 5000
+    buf: list<byte>
+    for {
+        end := http1::head_end(&buf, 0, &words)
+        if end > 0 {
+            h := http1::parse_request(&buf, end, &words)
+            if h.bad != 0 { return "", error("admin: bad request") }
+            return bytes::to_str(buf.slice(0, h.target_end.clone()))
+        }
+        left := deadline - time::monotonic_ms()
+        if left <= 0 || buf.len() > 65536 { return "", error("admin: no request") }
+        events, e1 := net::poll_fd(conn.fd.clone(), net::poll_in(), left)
+        if e1 != noerr { return "", e1 }
+        if events == 0 { continue }
+        more, empty, eof, e2 := net::tcp_read_nb(conn, 65536)
+        if e2 != noerr { return "", e2 }
+        if eof { return "", error("admin: no request") }
+        if !empty { http1::append_all(&mut buf, &more) }
+    }
+}
+
+func answer(conn: net::TcpConn, o: AdminState) err {
+    asked, e1 := read_request(&conn)
+    if e1 != noerr { return net::tcp_close(&mut conn) }
+    status := "404 Not Found"
+    body   := "there are /metrics, /healthz and /readyz" + str::newline()
+    if asked == "GET /metrics" {
+        text, e2 := report(&o)
+        if e2 == noerr {
+            status = "200 OK"
+            body = text
+        }
+    } else if asked == "GET /healthz" {
+        status = "200 OK"
+        body = "alive" + str::newline()
+    } else if asked == "GET /readyz" {
+        ready := o.ready.open()
+        status = if ready { "200 OK" } else { "503 Service Unavailable" }
+        body = (if ready { "ready" } else { "stopping" }) + str::newline()
+    }
+    nl   := http1::crlf()
+    data := ("HTTP/1.1 " + status + nl + "Content-Type: text/plain; version=0.0.4" + nl +
+            "Content-Length: " + body.bytes().len().to_str() + nl + "Connection: close" + nl + nl +
+            body).bytes()
+    e3 := net::tcp_write_all(&conn, &data)
+    if e3 != noerr { return net::tcp_close(&mut conn) }
+    return net::tcp_close(&mut conn)
+}
+
+# Answers for as long as the program runs, also while it is stopping.
+func serve(listener: net::TcpListener, o: AdminState) err {
+    for {
+        conn, problem := net::accept(&listener)
+        if problem != noerr {
+            e1 := time::sleep(time::ms(50))
+            if e1 != noerr { return e1 }
+            continue
+        }
+        h := task::spawn_here(answer, conn, o.clone())
+    }
+}

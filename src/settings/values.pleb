@@ -1,0 +1,286 @@
+import std/encoding/json
+import std/math
+import std/math/bits
+import std/net
+import std/sort
+import std/str
+import std/strconv
+
+import base/addresses
+import base/ascii
+import http/http1
+import rules/route
+
+# Reading single values: numbers, texts, lists, addresses, names. Each says what is wrong, and where.
+
+func wrong(field: str, why: str) err { return error("config: %s: %s", field, why) }
+
+# Checks that value is an object with no settings but the known ones. where goes in front of names.
+func check_known(value: json, known: list<str>, where: str) err {
+    entries := json::as_obj(value)
+    if entries.is_some {
+        names := entries.value.keys()
+        for name in names {
+            ok := false
+            for k in known.clone() {
+                if k == name { ok = true }
+            }
+            if !ok { return wrong(where + name, "unknown setting") }
+        }
+        return noerr
+    }
+    return wrong(str::trim_suffix(where, "."), "want an object")
+}
+
+func text(value: json, name: str, usual: str, where: str) (str, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_str(found.value)
+        if got.is_some { return got.value, noerr }
+        return "", wrong(where + name, "want a string")
+    }
+    return usual, noerr
+}
+
+func flag(value: json, name: str, where: str) (bool, err) { return flag_or(value, name, false, where) }
+
+func flag_or(value: json, name: str, usual: bool, where: str) (bool, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_bool(found.value)
+        if got.is_some { return got.value, noerr }
+        return false, wrong(where + name, "want true or false")
+    }
+    return usual, noerr
+}
+
+func number(
+    value: json,
+    name:  str,
+    usual: int,
+    least: int,
+    most:  int,
+    range: str,
+    where: str
+) (int, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        whole := json::as_int(found.value.clone())
+        exact := json::as_float(found.value)
+        if whole.is_some {
+            n := whole.value
+            # as_int cuts off what is behind the point.
+            if exact.is_some {
+                if n >= least && n <= most && math::from_int(n.clone()) == exact.value { return n, noerr }
+            }
+        }
+        return 0, wrong(where + name, "want a whole number " + range)
+    }
+    return usual, noerr
+}
+
+func milliseconds(value: json, name: str, usual: int, where: str) (int, err) {
+    return number(value, name, usual, 1, 86400000, "from 1 to 86400000", where)
+}
+
+func items(value: json, name: str, where: str) (list<json>, err) {
+    found := json::obj_get(value, name.clone())
+    if found.is_some {
+        got := json::as_arr(found.value)
+        if got.is_some { return got.value, noerr }
+        return [], wrong(where + name, "want a list")
+    }
+    return [], noerr
+}
+
+# Reads "10.0.0.1:80" or "[2001:db8::1]:80".
+func address(value: str, field: str) (str, int, err) {
+    colon := ascii::find_last(value.clone(), ":")
+    if colon > 0 {
+        host := value.slice(0, colon.clone())
+        port, e := strconv::atoi(value.slice(colon + 1, value.len()))
+        good := net::is_valid_ipv4(host.clone())
+        if !good && str::starts_with(host.clone(), "[") && str::ends_with(host.clone(), "]") {
+            host = host.slice(1, host.len() - 1)
+            good = net::is_valid_ipv6(host.clone())
+        }
+        if e == noerr && port > 0 && port < 65536 && good { return host, port, noerr }
+    }
+    return "", 0, wrong(field, "want an IP address and a port, such as 10.0.0.1:80 or [::1]:80")
+}
+
+# Returns a part of value, or an empty table.
+func table_in(value: json, name: str) json {
+    found := json::obj_get(value, name)
+    if found.is_some { return found.value }
+    return json.jobj(map<str, json>{})
+}
+
+# Returns the entries of a table in the order of their names, and whether value is a table.
+func entries(value: json) (list<(str, json)>, bool) {
+    out: list<(str, json)>
+    found := json::as_obj(value)
+    if found.is_some {
+        all := found.value
+        for key in sort::strs(all.keys()) {
+            item := all.get(key.clone())
+            if item.is_some { out.push((key, item.value)) }
+        }
+        return out, true
+    }
+    return [], false
+}
+
+# Returns what a name stands for, or -1.
+func index_of(names: &map<str, int>, name: str) int {
+    found := names.get(name)
+    if found.is_some { return found.value }
+    return -1
+}
+
+# Reads a list of strings.
+func texts(value: json, name: str, usual: list<str>, where: str) (list<str>, err) {
+    if !json::obj_get(value.clone(), name.clone()).is_some { return usual, noerr }
+    list, e := items(value, name.clone(), where.clone())
+    if e != noerr { return [], e }
+    out: list<str>
+    for item in list {
+        got := json::as_str(item)
+        if got.is_some {
+            out.push(got.value)
+        } else {
+            return [], wrong(where + name, "want a list of strings")
+        }
+    }
+    return out, noerr
+}
+
+# Reads a list of addresses and networks.
+func networks(value: json, name: str, where: str) (list<addresses::Net>, err) {
+    list, e := texts(value.clone(), name.clone(), [], where.clone())
+    if e != noerr { return [], e }
+    if list.len() == 0 && json::obj_get(value, name.clone()).is_some {
+        return [], wrong(where + name, "want at least one")
+    }
+    out: list<addresses::Net>
+    for item in list {
+        written := item.bytes()
+        net, good := addresses::parse_network(&written)
+        if !good {
+            return [], wrong(where + name, "\"" + item +
+                    "\" is no address or network, such as 10.0.0.0/8")
+        }
+        out.push(net)
+    }
+    return out, noerr
+}
+
+# Remembers a name, which must be new and not empty. Returns its place.
+func new_name(names: &mut map<str, int>, name: str, where: str) (int, err) {
+    if name == "" { return 0, wrong(where, "want a name") }
+    if names.get(name.clone()).is_some { return 0, wrong(where, "\"" + name + "\" is taken already") }
+    place := names.len()
+    names.put(name, place.clone())
+    return place, noerr
+}
+
+# Whether text can be the name of a host. One whose last part is a number is a mistyped address.
+func is_name(text: str) bool {
+    low, e := read_host(str::trim_suffix(text.clone(), "."), "")
+    if e != noerr { return false }
+    if str::contains(low.clone(), "*") || low.len() > 253 { return false }
+    parts := low.split(".")
+    for b in parts[parts.len() - 1].bytes() {
+        if b < 0x30 || b > 0x39 { return true }
+    }
+    return false
+}
+
+# Like address(), but it can be a name as well, which is returned at the end.
+func address_or_name(value: str, field: str) (str, int, str, err) {
+    colon := ascii::find_last(value.clone(), ":")
+    if colon > 0 {
+        name := ascii::lower(value.slice(0, colon.clone()))
+        port, e := strconv::atoi(value.slice(colon + 1, value.len()))
+        if e == noerr {
+            if port > 0 && port < 65536 && is_name(name.clone()) { return name.clone(), port, name, noerr }
+        }
+    }
+    host, number, e1 := address(value, field.clone())
+    if e1 != noerr {
+        return "", 0, "", wrong(field,
+                "want an address or a name, and a port, such as 10.0.0.1:80, [::1]:80 or api.example.com:80")
+    }
+    return host, number, "", noerr
+}
+
+# Tells whether text is a method or a header name (RFC 9110 section 5.6.2).
+func is_token(text: str) bool {
+    if text == "" { return false }
+    for b in text.bytes() {
+        if !http1::token_byte(bits::byte_to_int(b)) { return false }
+    }
+    return true
+}
+
+# Tells whether text could be part of a request's target as it is: no spaces, no control characters.
+func is_visible(text: str) bool {
+    for b in text.bytes() {
+        if bits::byte_to_int(b.clone()) <= 32 || b == 0x7f { return false }
+    }
+    return true
+}
+
+# Returns a host in lower case: "a.example.com", "*.example.com" or "*".
+func read_host(value: str, field: str) (str, err) {
+    low  := ascii::lower(value)
+    name := if str::starts_with(low.clone(), "*.") { low.slice(2, low.len()) } else { low.clone() }
+    good := low == "*" || name != ""
+    last := 46
+    for b in name.bytes() {
+        n  := bits::byte_to_int(b.clone())
+        ok := (n >= 97 && n <= 122) || (n >= 48 && n <= 57) || n == 45 || n == 95 || (n == 46 &&
+                last != 46)
+        if !ok && low != "*" { good = false }
+        last = n
+    }
+    if last == 46 || !good {
+        return "", wrong(field, "want a host such as a.example.com, *.example.com or *")
+    }
+    return low, noerr
+}
+
+# Reads a table of strings as pairs in the order of their names.
+func pairs(value: json, name: str, where: str) (list<(str, str)>, err) {
+    list, is_table := entries(table_in(value, name.clone()))
+    if !is_table { return [], wrong(where + name, "want a table") }
+    out: list<(str, str)>
+    for item in list {
+        got := json::as_str(item.1.clone())
+        if got.is_some {
+            out.push((item.0.clone(), got.value))
+        } else {
+            return [], wrong(where.clone() + name.clone() + "." + item.0, "want a string")
+        }
+    }
+    if out.len() > route::most_pairs() { return [], wrong(where + name, "too many") }
+    return out, noerr
+}
+
+# Checks the name of a header that a rule changes. Some are ours to write.
+func header_name(name: str, field: str, words: &http1::Words) (list<byte>, err) {
+    if !is_token(name.clone()) { return [], wrong(field, "not a header name") }
+    low := ascii::lower(name).bytes()
+    if http1::is_ours(&low, words) { return [], wrong(field, "the gateway writes this header itself") }
+    return low, noerr
+}
+
+# Reads a list of names of headers or methods, for a line that says them.
+func joined_names(value: json, name: str, usual: str, where: str) (str, err) {
+    list, e := texts(value, name.clone(), [], where.clone())
+    if e != noerr { return "", e }
+    for item in list.clone() {
+        if !is_token(item.clone()) { return "", wrong(where + name, "\"" + item + "\" is no name") }
+    }
+    return if list.len() == 0 { usual } else { str::join(", ", list) }, noerr
+}

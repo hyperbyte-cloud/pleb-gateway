@@ -1,0 +1,249 @@
+import std/bytes
+import std/net
+
+import base/sock
+import http/h2
+import http/hpack
+import http/http1
+import settings/config
+import tls/tls13
+import tls/tlsclient
+import tls/x509
+
+# A connection to a backend, encrypted or not, for those who don't want to know which.
+
+struct Wire {
+    tcp: net::TcpConn,
+    # Our side of TLS, or nothing.
+    link: list<tls13::Server>,
+    # What has come and was not asked for yet.
+    ahead: list<byte>,
+    # For HTTP/2, or nothing.
+    two: list<Two>,
+}
+
+# The connection, and our stream on it once the head of the request is out. headed says that it is, and final that what
+# goes out next is the last of it. Then there are the trailers that came, as lines, and whether the backend has said that
+# it did nothing with the request.
+struct Two {
+    line:     list<h2::Line>,
+    stream:   list<h2::Flow>,
+    headed:   bool,
+    final:    bool,
+    trailers: list<byte>,
+    unused:   bool,
+}
+
+func nobody() Wire {
+    return Wire{tcp: net::TcpConn{fd: -1, peer_host: "", peer_port: 0, closed: true}, link: [],
+            ahead: [], two: []}
+}
+
+# For one request over a connection with HTTP/2.
+func over_h2(line: list<h2::Line>) Wire {
+    w := nobody()
+    w.two = [Two{line: line, stream: [], headed: false, final: false, trailers: [], unused: false}]
+    return w
+}
+
+# Says that what goes out next is the last of the request, or that it is not.
+func set_final(w: &mut Wire, final: bool) {
+    if w.two.len() > 0 { w.two[0].final = final }
+}
+
+# Whether the backend has done nothing with the request, and says so.
+func is_unused(w: &mut Wire) bool { return w.two.len() > 0 && w.two[0].unused }
+
+func plain(tcp: net::TcpConn) Wire {
+    return Wire{tcp: tcp, link: [], ahead: [], two: []}
+}
+
+# Connects to an address within limit milliseconds, and with TLS if there is a backing. host is who it is, unless the
+# backing says otherwise.
+func dial(
+    address: str,
+    port:    int,
+    host:    str,
+    backing: &list<config::Backing>,
+    http2:   bool,
+    limit:   int
+) (Wire, err) {
+    if backing.len() == 0 {
+        tcp, e1 := net::dial_tcp_within(address, port, limit)
+        return plain(tcp), e1
+    }
+    who := if backing[0].name != "" { backing[0].name.clone() } else { host }
+    c, e2 := tlsclient::connect(address, port, who, &backing[0].trust, http2.clone(), limit)
+    if e2 != noerr { return nobody(), e2 }
+    if http2 && c.protocol != "h2" {
+        e3 := tlsclient::close(&mut c)
+        if e3 != noerr { return nobody(), e3 }
+        return nobody(), error("the backend does not speak HTTP/2")
+    }
+    out := plain(c.tcp.clone())
+    out.link = [tlsclient::link(&c)]
+    return out, noerr
+}
+
+# Sends first and then data[from..to] to the backend.
+func send(w: &mut Wire, first: &list<byte>, data: &list<byte>, from: int, to: int, wait: int) err {
+    if w.two.len() > 0 { return send_on_stream(w, first, data, from, to, wait) }
+    if w.link.len() == 0 {
+        if from == to { return sock::send(&w.tcp, first, wait) }
+        return sock::send_both(&w.tcp, first, data, from, to, wait)
+    }
+    out, e := tls13::write(&mut w.link[0], first, data, from, to)
+    if e != noerr { return e }
+    return sock::send(&w.tcp, &out, wait)
+}
+
+func send_on_stream(
+    w:     &mut Wire,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    gone := error("the backend has given up")
+    if w.two[0].headed {
+        if !h2::send_data(&w.two[0].stream[0], first, data, from, to, w.two[0].final.clone(),
+                wait) {
+            return gone
+        }
+        return noerr
+    }
+    # The head comes first, and whole.
+    end := head_size(first)
+    if end < 0 { return error("no head") }
+    w.two[0].headed = true
+    block := hpack::pack_request(&w.two[0].line[0].fixed[0], first, end.clone(),
+            w.two[0].line[0].tls.clone())
+    alone := first.len() == end && from == to
+    w.two[0].stream = h2::open(&w.two[0].line, &block, alone && w.two[0].final)
+    if w.two[0].stream.len() == 0 {
+        # Nobody has seen it, so it can go elsewhere.
+        w.two[0].unused = true
+        return gone
+    }
+    if alone { return noerr }
+    rest := first.slice(end, first.len())
+    if !h2::send_data(&w.two[0].stream[0], &rest, data, from, to, w.two[0].final.clone(), wait) {
+        return gone
+    }
+    return noerr
+}
+
+# Where the head at the start of data ends, with the empty line after it, or -1.
+func head_size(data: &list<byte>) int {
+    stop: list<byte> = [0x0d, 0x0a, 0x0d, 0x0a]
+    at := bytes::index_of(data, &stop)
+    return if at < 0 { -1 } else { at + 4 }
+}
+
+# Says that the request is complete, with these lines as trailers if there are any.
+func finish_stream(w: &mut Wire, trailers: &list<byte>) bool {
+    if trailers.len() == 0 { return h2::send_end(&w.two[0].stream[0]) }
+    block: list<byte>
+    line := w.two[0].stream[0].line[0].clone()
+    hpack::put_lines(&mut block, &line.fixed[0], trailers, 0, trailers.len())
+    return h2::send_head(&w.two[0].stream[0], &block, true)
+}
+
+# Whether nothing more will come than what receive() has returned.
+func is_over(w: &mut Wire) bool { return w.two.len() > 0 && w.two[0].stream.len() > 0 && h2::is_done(&w.two[0].stream[0]) }
+
+# A copy for a task that only writes, while this one reads. rejoin() brings back what it has written.
+func writing_copy(w: &mut Wire) Wire { return w.clone() }
+
+func rejoin(w: &mut Wire, other: &Wire) {
+    if w.link.len() > 0 { w.link = [tls13::rejoined(w.link[0].clone(), &other.link[0])] }
+}
+
+# Encrypts data for the backend, for those who send it by themselves.
+func sealed(w: &mut Wire, data: list<byte>) (list<byte>, err) {
+    if w.link.len() == 0 || data.len() == 0 { return data, noerr }
+    none: list<byte>
+    out, e := tls13::write(&mut w.link[0], &none, &data, 0, data.len())
+    return out, e
+}
+
+# Like sock::receive(), with what the backend means.
+func receive(w: &mut Wire, wait: int) (list<byte>, int) {
+    if w.two.len() > 0 {
+        if w.two[0].stream.len() == 0 { return [], sock::is_broken() }
+        for {
+            kind, data := h2::recv(&w.two[0].stream[0], wait.clone())
+            if kind == h2::got_head() || kind == h2::got_data() { return data, sock::is_ready() }
+            if kind == h2::got_trailers() {
+                w.two[0].trailers = data
+                continue
+            }
+            if kind == h2::got_end() { return [], sock::is_ended() }
+            if kind == h2::got_late() { return [], sock::is_late() }
+            w.two[0].unused = h2::gone(&w.two[0].stream[0]) == h2::code_refused()
+            return [], sock::is_broken()
+        }
+    }
+    if w.link.len() == 0 { return sock::receive(&w.tcp, wait) }
+    if w.ahead.len() > 0 {
+        data := w.ahead.clone()
+        w.ahead = []
+        return data, sock::is_ready()
+    }
+    for {
+        if tls13::peer_closed(&w.link[0]) { return [], sock::is_ended() }
+        data, got := sock::receive(&w.tcp, wait.clone())
+        # Without a goodbye somebody may have cut the answer short.
+        if got == sock::is_ended() { return [], sock::is_broken() }
+        if got != sock::is_ready() { return [], got }
+        out, plain, problem := tls13::feed(&mut w.link[0], &mut data)
+        failed := problem != noerr
+        if out.len() > 0 {
+            e := sock::send(&w.tcp, &out, 1000)
+            if e != noerr { return [], sock::is_broken() }
+        }
+        if failed { return [], sock::is_broken() }
+        if plain.len() > 0 { return plain, sock::is_ready() }
+    }
+}
+
+# Whether the backend has said something, after its socket has something to read. With TLS that can be a message that
+# is only for us.
+func has_input(w: &mut Wire) bool {
+    if w.two.len() > 0 { return w.two[0].stream.len() == 0 || h2::speaks(&w.two[0].stream[0]) }
+    if w.link.len() == 0 || w.ahead.len() > 0 { return true }
+    data, got := receive(w, 0)
+    w.ahead = data
+    return got != sock::is_late()
+}
+
+# Whether a connection that was idle can be used: anything to read is a goodbye, or something that no request asked for.
+func usable(w: &mut Wire) bool {
+    if w.ahead.len() > 0 { return false }
+    events, problem := net::poll_fd(w.tcp.fd.clone(), net::poll_in(), 0)
+    if problem != noerr { return false }
+    if events == 0 { return true }
+    return w.link.len() > 0 && !has_input(w)
+}
+
+# Tells the backend that nothing more will come. What it returns still has to be sent, if anything.
+func finish_sending(w: &mut Wire) (list<byte>, err) {
+    if w.link.len() > 0 {
+        bye, e1 := tls13::close_notify(&mut w.link[0])
+        return bye, e1
+    }
+    return [], net::tcp_shutdown(&w.tcp, net::shut_wr())
+}
+
+func close(w: &mut Wire) err {
+    if w.two.len() > 0 {
+        if w.two[0].stream.len() > 0 {
+            h2::release(&w.two[0].stream[0], h2::code_cancel())
+        } else if !w.two[0].headed {
+            h2::forget(&w.two[0].line[0])
+        }
+        return noerr
+    }
+    return net::tcp_close(&mut w.tcp)
+}

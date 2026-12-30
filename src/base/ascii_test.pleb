@@ -1,0 +1,27 @@
+import std/testing
+
+import base/ascii
+
+# Tests for ascii.pleb.
+
+func test_finds_in_any_text() err {
+    t := testing::new("ascii find")
+    # The standard library's index_of stops the process on the first two.
+    for item in [("aé€b:c:", ":", 7, 9), ("é", ":", -1, -1), ("", ":", -1, -1), (":", ":", 0, 0),
+            ("a.b", ".", 1, 1)] {
+        testing::assert_eq_int(&mut t, "first in " + item.0.clone(), ascii::find(item.0.clone(),
+                item.1.clone()), item.2.clone())
+        testing::assert_eq_int(&mut t, "last in " + item.0.clone(), ascii::find_last(item.0.clone(),
+                item.1.clone()), item.3.clone())
+    }
+    return testing::finish(&t)
+}
+
+func test_lowers_only_ascii() err {
+    t := testing::new("ascii lower")
+    for item in [("Content-Type", "content-type"), ("host", "host"), ("", ""), ("@AZ[`az{",
+            "@az[`az{"), ("ÄÉx-Y", "ÄÉx-y")] {
+        testing::assert_eq_str(&mut t, item.0.clone(), ascii::lower(item.0.clone()), item.1.clone())
+    }
+    return testing::finish(&t)
+}

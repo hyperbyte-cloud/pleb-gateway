@@ -1,0 +1,413 @@
+import std/bytes
+import std/time
+
+import backends/upstream
+import backends/wire
+import http/h2
+import http/http1
+import observe/metrics
+import proxy/client
+import proxy/download
+import proxy/problems
+import proxy/record
+import proxy/refusal
+import proxy/state
+import proxy/tunnel
+import proxy/upload
+import rules/change
+import rules/route
+import rules/sticky
+import settings/config
+
+# Picking an endpoint for a request, sending it there, and trying again if that is allowed.
+
+# Why a request may be tried again: the backend closed a connection that was used before just as the request came, or
+# the answer is one that the rule doesn't want.
+func was_stale() int { return 1 }
+func status_to_retry() int { return 2 }
+
+# The backend has said that it did nothing with the request, so that it can go out again whatever it is. And the
+# backend hung up, but the request can't go out again.
+func backend_did_nothing() int { return 3 }
+func cannot_retry() int { return 4 }
+
+# Waits for the task that still carries the body of a request, once its answer is through or lost. Returns what try_endpoint()
+# would for the two together.
+func finish_upload(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    clean:   bool,
+    again:   int
+) (bool, int) {
+    # The answer can be there before all of the request is. Then nobody needs the rest.
+    if c.busy[0].len() == 0 {
+        clean = false
+        h2::quit(&c.stream[0])
+        upload::close_quietly(backend)
+    }
+    left, e := c.busy[0].recv()
+    c.busy = []
+    h2::resume(&c.stream[0])
+    if e != noerr { return false, again }
+    if left.code != 0 { clean = false } else { wire::rejoin(backend, &left.wire) }
+    # What has gone out can't go out again.
+    if again == was_stale() || again == backend_did_nothing() { return clean, cannot_retry() }
+    return clean, again
+}
+
+# Passes one request on, and its answer back. Returns whether the client's connection can go on, whether the
+# backend's can, and why the request may be tried again, or 0. retry says that the rule still allows it. head is
+# what the backend gets, and what there is of the body starts at c.buf[from]. used says that the connection to the
+# backend was used before.
+func try_endpoint(
+    c:       &mut client::Client,
+    h:       &http1::Head,
+    head:    list<byte>,
+    from:    int,
+    backend: &mut wire::Wire,
+    used:    bool,
+    wait:    int,
+    until:   int,
+    idle:    int,
+    rule:    &config::Rule,
+    retry:   bool,
+    shared:  &state::Shared
+) (bool, bool, int) {
+    if h.expects && h.framing != http1::no_body() && c.buf.len() == from && h.minor == 1 {
+        go := ("HTTP/1.1 100 Continue" + http1::crlf() + http1::crlf()).bytes()
+        e1 := client::send(c, go.clone(), wait.clone())
+        if e1 != noerr { return false, false, 0 }
+    }
+    sent := 0
+    if c.stream.len() > 0 {
+        sent = upload::start_stream_upload(c, backend, h, &head, rule.body_limit.clone(),
+                wait.clone(),
+                until.clone())
+    } else {
+        sent = upload::upload(c, backend, h, head, from.clone(), rule.body_limit.clone(),
+                wait.clone(),
+                until.clone())
+    }
+    if sent < 0 {
+        # What nginx says for a client that is gone.
+        client::note_status(c, 499)
+        c.problem = problems::client_gone()
+        return false, false, 0
+    }
+    if sent > 1 {
+        c.problem = if sent == 413 { problems::too_large() } else { problems::bad_body() }
+        return refusal::refuse(c, sent.clone(), h.is_head.clone(), false, wait.clone()), false, 0
+    }
+    # Without a body, nothing of the request is left to lose or to read, even if the backend hung up.
+    keep := h.keep_alive && (sent == 0 || h.framing == http1::no_body()) && shared.going.open() &&
+            !c.leaving
+    if sent == 1 { c.unread = true }
+    answer, data, end, status := download::read_answer(c, backend, h.is_head.clone(),
+            h.websocket.clone(),
+            &shared.words,
+            wait.clone(), until.clone())
+    # The program may be about to stop by now.
+    if !shared.going.open() { keep = false }
+    if status != 0 && c.busy.len() > 0 {
+        if upload::is_too_large(c) {
+            c.problem = problems::too_large()
+            return refusal::refuse(c, 413, h.is_head.clone(), false, wait.clone()), false, 0
+        }
+    }
+    if status == -1 && backend.two.len() > 0 && wire::is_unused(backend) {
+        return keep, false, backend_did_nothing()
+    }
+    if status == -1 && used { return keep, false, was_stale() }
+    if status == -1 { status = 502 }
+    if status > 0 {
+        c.failed = true
+        c.problem = if status == 504 { problems::no_answer() } else { problems::bad_answer() }
+    }
+    # Nothing has gone to the client yet, so another attempt can still take the place of this one.
+    if retry && (status > 0 || answer.status >= 500) {
+        got := if status > 0 { status.clone() } else { answer.status.clone() }
+        for s in rule.retry_on.clone() {
+            if s == got { return keep, false, status_to_retry() }
+        }
+    }
+    if status != 0 {
+        return refusal::refuse(c, status.clone(), h.is_head.clone(), keep.clone(), wait.clone()),
+                false, 0
+    }
+    if answer.status == 101 {
+        client::note_status(c, 101)
+        c.opened = time::monotonic_us()
+        changes := rule.response.clone()
+        http1::append_all(&mut changes.more, &c.tells)
+        first := http1::response_head(&answer, &data, true, http1::no_body(), &changes,
+                &shared.words)
+        e2 := client::send(c, first, wait.clone())
+        if e2 != noerr { return false, false, 0 }
+        record::flush_counts(c, shared, false)
+        record::count_event(shared, metrics::tunnels(), 1)
+        tunnel::tunnel(c, backend, data.slice(end, data.len()), idle, shared)
+        record::count_event(shared, metrics::tunnels(), -1)
+        return false, false, 0
+    }
+    # Whatever came after a request for a WebSocket was meant for that, and must not be taken for a request.
+    if h.websocket && c.buf.len() > 0 { keep = false }
+    if c.tells.len() > 0 {
+        changes := rule.response.clone()
+        http1::append_all(&mut changes.more, &c.tells)
+        a, b := download::send_answer(c, backend, h, &changes, &answer, &data, end, keep, wait,
+                until, shared)
+        return a, b && sent == 0 && answer.keep_alive, 0
+    }
+    more, clean := download::send_answer(c, backend, h, &rule.response, &answer, &data, end, keep,
+            wait, until,
+            shared)
+    return more, clean && sent == 0 && answer.keep_alive, 0
+}
+
+# Sends a request where its rule says. Returns whether another may follow.
+func send_by_rule(
+    c:        &mut client::Client,
+    shared:   &state::Shared,
+    v:        &state::Version,
+    rule:     &config::Rule,
+    h:        &http1::Head,
+    end:      int,
+    path_end: int,
+    matched:  int,
+    keep:     bool
+) bool {
+    wait    := v.settings.waits.progress.clone()
+    patient := false
+    if c.stream.len() > 0 {
+        # Calls may be silent for as long as they like: they have deadlines of their own.
+        grpc := "content-type: application/grpc".bytes()
+        patient = bytes::index_of(&c.buf, &grpc) >= 0
+    }
+    target: list<byte>
+    if rule.rewrite.kind != change::keep() {
+        target = change::target(rule.rewrite.kind.clone(), &rule.rewrite.path, matched, &c.buf,
+                h.target.clone(), path_end, h.target_end.clone())
+    }
+    head: list<byte>
+    if c.extra.len() > 0 {
+        changes := rule.request.clone()
+        http1::append_all(&mut changes.more, &c.extra)
+        head = http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &changes, &c.about,
+                &shared.words)
+    } else {
+        head = http1::request_head(h, &c.buf, &target, &rule.rewrite.host, &rule.request, &c.about,
+                &shared.words)
+    }
+    # Which endpoint the client had before, for each service that remembers.
+    s := -1
+    before: list<byte>
+    for t in rule.targets.clone() {
+        if v.settings.services[t.service.clone()].sticky.len() == 0 { continue }
+        mark := sticky::cookie_value(&c.buf, h,
+                &v.settings.services[t.service.clone()].sticky[0].cookie, &shared.words)
+        if mark.len() == 0 || t.weight == 0 { continue }
+        if find_marked(&v.settings.services[t.service.clone()].endpoints, &mark) >= 0 {
+            s = t.service
+            before = mark
+            break
+        }
+    }
+    # The start of a long body can go out from where it is.
+    from := if h.framing == http1::by_length() { end.clone() } else { 0 }
+    if from == 0 { c.buf = if end == c.buf.len() { [] } else { c.buf.slice(end.clone(), c.buf.len()) } }
+    if rule.targets.len() == 0 {
+        client::note_endpoint(c, 0, -1)
+        c.problem = problems::no_backends()
+        return refusal::refuse(c, 500, h.is_head.clone(), keep, wait)
+    }
+    if s >= 0 {
+        return send_to_service(c, shared, s.clone(), &v.settings.waits, patient, rule,
+                &v.settings.services[s].endpoints,
+                &v.pools[s], &v.settings.services[s].tls, &v.settings.services[s].sticky, &before,
+                &v.numbers.endpoint_slots[s], h, head, from, keep)
+    }
+    s = rule.targets[0].service.clone()
+    if rule.targets.len() > 1 {
+        picks := route::order(&rule.weights, client::next_random(c))
+        if picks.len() == 0 { return refusal::refuse_without_endpoint(c, h.is_head.clone(), keep, wait) }
+        s = rule.targets[picks[0]].service.clone()
+    } else if rule.weights[0] == 0 {
+        return refusal::refuse_without_endpoint(c, h.is_head.clone(), keep, wait)
+    }
+    if v.settings.services[s.clone()].missing {
+        client::note_endpoint(c, 0, -1)
+        c.problem = problems::no_backends()
+        return refusal::refuse(c, 500, h.is_head.clone(), keep, wait)
+    }
+    return send_to_service(c, shared, s.clone(), &v.settings.waits, patient, rule,
+            &v.settings.services[s].endpoints,
+            &v.pools[s], &v.settings.services[s].tls, &v.settings.services[s].sticky, &before,
+            &v.numbers.endpoint_slots[s], h, head, from, keep)
+}
+
+# Finds the endpoint that a cookie names, or returns -1.
+func find_marked(endpoints: &list<config::Endpoint>, mark: &list<byte>) int {
+    for i := 0; i < endpoints.len(); i = i + 1 {
+        if endpoints[i.clone()].weight == 0 { continue }
+        name := sticky::endpoint_mark(config::address_text(endpoints[i.clone()].host.clone(),
+                endpoints[i.clone()].port.clone()))
+        if name.len() == mark.len() && http1::starts_with(mark, &name) { return i }
+    }
+    return -1
+}
+
+# Puts one before the others, if it is there at all.
+func move_to_front(order: list<int>, first: int) list<int> {
+    if first < 0 || !order.contains(first.clone()) { return order }
+    out: list<int> = [first.clone()]
+    for e in order {
+        if e != first { out.push(e) }
+    }
+    return out
+}
+
+# Tells the client to come back to this endpoint.
+func set_sticky_cookie(c: &mut client::Client, s: &sticky::Sticky, e: &config::Endpoint) {
+    line := "Set-Cookie: ".bytes()
+    http1::append_all(&mut line, &s.cookie)
+    line.push(0x3d)
+    mark := sticky::endpoint_mark(config::address_text(e.host.clone(), e.port.clone()))
+    http1::append_all(&mut line, &mark)
+    http1::append_all(&mut line, &s.rest)
+    end := ((if client::is_secure(c) { "; Secure" } else { "" }) + http1::crlf()).bytes()
+    http1::append_all(&mut line, &end)
+    http1::append_all(&mut c.tells, &line)
+}
+
+# Passes a request on to one of these endpoints, and to others if need be and the rule allows it. Returns whether
+# another may follow. For head and from see try_endpoint().
+func send_to_service(
+    c:         &mut client::Client,
+    shared:    &state::Shared,
+    service:   int,
+    waits:     &config::Waits,
+    patient:   bool,
+    rule:      &config::Rule,
+    endpoints: &list<config::Endpoint>,
+    pools:     &list<upstream::Pool>,
+    backing:   &list<config::Backing>,
+    sticky:    &list<sticky::Sticky>,
+    before:    &list<byte>,
+    slots:     &list<int>,
+    h:         &http1::Head,
+    head:      list<byte>,
+    from:      int,
+    keep:      bool
+) bool {
+    known := if before.len() > 0 { find_marked(endpoints, before) } else { -1 }
+    tells := c.tells.clone()
+    wait  := if patient { waits.tunnel.clone() } else { waits.progress.clone() }
+    now   := c.start / 1000
+    # Connections that are kept may close just as we send on them.
+    sure    := h.repeatable && h.framing == http1::no_body()
+    used    := true
+    total   := if rule.request_limit > 0 { now + rule.request_limit } else { 0 }
+    retries := if sure { rule.retries.clone() } else { 0 }
+    spared  := 0
+    tried: list<int>
+    for {
+        until := total.clone()
+        if rule.attempt_limit > 0 {
+            until = upstream::now_ms() + rule.attempt_limit
+            if total > 0 && total < until { until = total.clone() }
+        }
+        backend   := wire::nobody()
+        connected := false
+        old       := false
+        which     := 0
+        limit     := client::time_left(waits.connect.clone(), until.clone())
+        if upstream::is_simple(endpoints, pools) {
+            conn, ok, was := upstream::connect(&pools[0], &endpoints[0], backing, &shared.fixed,
+                    limit,
+                    used.clone(),
+                    sure.clone(),
+                    now.clone())
+            backend = conn
+            connected = ok
+            old = was
+            if !connected { record::count_attempt(shared, slots[0].clone(), true, false) }
+        } else {
+            order := upstream::endpoints_to_try(endpoints, pools, client::next_random(c))
+            if order.len() == 0 {
+                return refusal::refuse_without_endpoint(c, h.is_head.clone(), keep.clone(),
+                        wait.clone())
+            }
+            for e in upstream::untried_first(move_to_front(order, known.clone()), &tried) {
+                conn, ok, was := upstream::connect(&pools[e], &endpoints[e], backing, &shared.fixed,
+                        limit.clone(),
+                        used.clone(),
+                        sure.clone(), now.clone())
+                if ok {
+                    backend = conn
+                    connected = true
+                    old = was
+                    which = e
+                    break
+                }
+                record::count_attempt(shared, slots[e].clone(), true, false)
+                if c.logged { c.attempts = c.attempts + 1 }
+                limit = client::time_left(waits.connect.clone(), until.clone())
+            }
+        }
+        if c.logged { c.attempts = c.attempts + 1 }
+        if !connected {
+            client::note_endpoint(c, 0, -1)
+            c.problem = problems::refused()
+            status := if client::is_past(until.clone()) { 504 } else { 502 }
+            return refusal::refuse(c, status, h.is_head.clone(), keep.clone(), wait.clone())
+        }
+        client::note_endpoint(c, service.clone(), which.clone())
+        if sticky.len() > 0 && which != known {
+            # Of several attempts the last one counts.
+            c.tells = tells.clone()
+            set_sticky_cookie(c, &sticky[0], &endpoints[which.clone()])
+        }
+        more, clean, again := try_endpoint(c, h, head.clone(), from.clone(), &mut backend,
+                old.clone(),
+                wait.clone(), until.clone(), waits.tunnel.clone(), rule, retries > 0 &&
+                !client::is_past(total.clone()), shared)
+        if c.busy.len() > 0 {
+            all_clean, then := finish_upload(c, &mut backend, clean, again)
+            clean = all_clean
+            again = then
+        }
+        if clean {
+            now = upstream::now_ms()
+            e2 := upstream::put_back(&pools[which], backend, now.clone())
+            if e2 != noerr { return false }
+            return more
+        }
+        e3 := wire::close(&mut backend)
+        if e3 != noerr { return false }
+        if again == 0 { return more }
+        now = upstream::now_ms()
+        if again == status_to_retry() {
+            record::count_attempt(shared, slots[which.clone()].clone(), c.failed.clone(), true)
+            c.failed = false
+            c.problem = 0
+            client::note_endpoint(c, service.clone(), -1)
+            retries = retries - 1
+            tried.push(which)
+            continue
+        }
+        if again == backend_did_nothing() && spared < 3 {
+            spared = spared + 1
+            if c.logged { c.attempts = c.attempts - 1 }
+            continue
+        }
+        # Whatever cannot be sent twice ends here: the backend may have acted on it.
+        if !sure || again == cannot_retry() || again == backend_did_nothing() {
+            c.failed = true
+            c.problem = problems::hung_up()
+            return refusal::refuse(c, 502, h.is_head.clone(), false, wait.clone())
+        }
+        used = false
+        client::note_endpoint(c, service.clone(), -1)
+        if c.logged { c.attempts = c.attempts - 1 }
+    }
+}

@@ -119,7 +119,7 @@ spec:
 </tbody></table></div>
 <p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
 <h3>Gateway API</h3>
-<p>If the cluster has the <a class="link" href="https://gateway-api.sigs.k8s.io">Gateway API</a>, from version 1.0 on, <code>Gateway</code>, <code>HTTPRoute</code>, <code>GRPCRoute</code> (from 1.1 on) and <code>ReferenceGrant</code> objects are served too, next to Ingresses. It passes the <a class="link" href="https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/compliance/gateway-api-v1.7.0.yaml">conformance tests</a> of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.</p>
+<p>If the cluster has the <a class="link" href="https://gateway-api.sigs.k8s.io">Gateway API</a>, from version 1.0 on, <code>Gateway</code>, <code>HTTPRoute</code>, <code>GRPCRoute</code> (from 1.1 on) and <code>ReferenceGrant</code> objects are served too, next to Ingresses. It passes the <a class="link" href="https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/tests/compliance/gateway-api-v1.7.0.yaml">conformance tests</a> of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.</p>
 <p>The chart makes a GatewayClass called <code>pleb</code> if the cluster has the Gateway API when you install it. If you add that later, run <code>helm upgrade</code>. Without Helm, make it yourself:</p>
 <div class="panel"><pre><code class="yaml">apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -433,7 +433,7 @@ access = "json"           # or "off"</code></pre></div>
 <tr><td>pleb-gateway</td><td>40 of 40</td><td>6 of 7</td></tr>
 <tr><td>nginx 1.27.5</td><td>37 of 40</td><td>4 of 7</td></tr>
 </tbody></table></div>
-<p>These are our own tests of RFC 9110, 9112 and 8446, in <code>compliance</code>. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.</p>
+<p>These are our own tests of RFC 9110, 9112 and 8446, in <code>tests/compliance</code>. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.</p>
 <h2 id="limits">Limits</h2>
 <ul>
 <li><strong>The cryptography has had no independent review.</strong> It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.</li>

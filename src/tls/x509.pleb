@@ -1,0 +1,333 @@
+import std/bytes
+import std/crypto/ecdsa
+import std/crypto/p256
+import std/crypto/rsa
+import std/crypto/sha256
+import std/crypto/sha512
+import std/math/bits
+import std/net
+import std/str
+import std/strconv
+import std/time
+
+import base/addresses
+import base/ascii
+import tls/keys
+
+# Checking a server's certificate against certificates that we trust (RFC 5280), for connections that we open.
+# Signatures may be RSA or ECDSA, on P-256 or P-384, with SHA-256, SHA-384 or SHA-512.
+
+struct Certificate {
+    raw: list<byte>,
+    # What is signed, the names of who signed it and of whom it is for, the algorithm, and the signature.
+    body:      list<byte>,
+    issuer:    list<byte>,
+    subject:   list<byte>,
+    algorithm: list<byte>,
+    signature: list<byte>,
+    # Unix time.
+    from:  int,
+    until: int,
+    # An ECDSA key as a point, whose size says on which curve, or an RSA one.
+    point: list<byte>,
+    rsa:   rsa::Public,
+    # The names and addresses that it is for.
+    hosts:     list<str>,
+    addresses: list<list<byte>>,
+    # Whether it may sign others, and how many of those may stand between it and the server's, or -1.
+    authority: bool,
+    depth:     int,
+    # Whether it may be used by a server.
+    server: bool,
+    # Whether it has a condition that must be understood and isn't.
+    strange: bool,
+}
+
+# Who we trust, and what checking needs that takes a moment to make.
+struct Trust {
+    roots: list<Certificate>,
+    small: ecdsa::Curve,
+    large: ecdsa::Curve,
+    table: p256::Tables,
+}
+
+func trust(pem: str) (Trust, err) {
+    all, e := roots(pem)
+    return Trust{roots: all, small: ecdsa::p256(), large: ecdsa::p384(), table: p256::tables()}, e
+}
+
+# Tells whether signature is one of digest by the owner of an ECDSA key.
+func signed_with(t: &Trust, point: &list<byte>, digest: &list<byte>, signature: &list<byte>) bool {
+    if point.len() == 65 { return ecdsa::verify(&t.small, point, digest, signature) }
+    return point.len() == 97 && ecdsa::verify(&t.large, point, digest, signature)
+}
+
+func none() Certificate {
+    return Certificate{raw: [], body: [], issuer: [], subject: [], algorithm: [], signature: [],
+            from: 0, until: 0, point: [], rsa: rsa::no_public(), hosts: [], addresses: [],
+            authority: false, depth: -1, server: true, strange: false}
+}
+
+func bad() err { return error("x509: malformed certificate") }
+
+func piece(data: &list<byte>, part: (int, int, int)) list<byte> { return data.slice(part.1, part.2) }
+
+# Reads UTCTime or GeneralizedTime in the only forms that certificates may have.
+func moment(tag: int, data: list<byte>) (int, err) {
+    text, problem := bytes::to_str(data)
+    if problem != noerr { return 0, bad() }
+    if tag == 0x17 && text.len() == 13 {
+        text = (if text.slice(0, 1) < "5" { "20" } else { "19" }) + text
+    } else if tag != 0x18 || text.len() != 15 { return 0, bad() }
+    if text.slice(14, 15) != "Z" { return 0, bad() }
+    n: list<int>
+    for at in [(0, 4), (4, 6), (6, 8), (8, 10), (10, 12), (12, 14)] {
+        for b in text.slice(at.0.clone(), at.1.clone()).bytes() {
+            if b < 0x30 || b > 0x39 { return 0, bad() }
+        }
+        v, e := strconv::atoi(text.slice(at.0, at.1))
+        if e != noerr { return 0, bad() }
+        n.push(v)
+    }
+    if n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > time::days_in_month(n[0].clone(),
+            n[1].clone()) ||
+            !time::valid_hms(n[3].clone(), n[4].clone(), n[5].clone()) {
+        return 0, bad()
+    }
+    return time::to_unix(time::DateTime{year: n[0].clone(), month: n[1].clone(), day: n[2].clone(),
+            hour: n[3].clone(), minute: n[4].clone(), second: n[5].clone(), ns: 0}), noerr
+}
+
+# Reads the extension with this object identifier, whose value is data.
+func extension(c: &mut Certificate, name: &list<byte>, critical: bool, data: &list<byte>) err {
+    # All that matter are 2.5.29.x.
+    kind := if name.len() == 3 && name[0] == 0x55 && name[1] == 0x1d { bits::byte_to_int(name[2].clone()) } else { 0 }
+    if kind == 17 {
+        # subjectAltName
+        parts, e := keys::sequence(data)
+        if e != noerr { return e }
+        for p in parts {
+            if p.0 == 0x82 {
+                host, wrong := bytes::to_str(piece(data, p.clone()))
+                if wrong != noerr { return bad() }
+                c.hosts.push(ascii::lower(host))
+            }
+            if p.0 == 0x87 { c.addresses.push(piece(data, p)) }
+        }
+    } else if kind == 19 {
+        # basicConstraints
+        parts, e := keys::sequence(data)
+        if e != noerr { return e }
+        for p in parts {
+            value := piece(data, p.clone())
+            if p.0 == 0x01 { c.authority = value.len() == 1 && value[0] != 0x00 }
+            if p.0 == 0x02 {
+                if value.len() != 1 || value[0] > 0x7f { return bad() }
+                c.depth = bits::byte_to_int(value[0].clone())
+            }
+        }
+    } else if kind == 37 {
+        # extendedKeyUsage: id-kp-serverAuth, or any.
+        server: list<byte> = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
+        any: list<byte> = [0x55, 0x1d, 0x25, 0x00]
+        parts, e := keys::sequence(data)
+        if e != noerr { return e }
+        c.server = false
+        for p in parts {
+            use := piece(data, p)
+            if use == server || use == any { c.server = true }
+        }
+    } else if kind == 15 {
+        # keyUsage. For an authority it has to allow signing certificates, which is bit 5.
+        tag, from, to, e := keys::element(data, 0)
+        if e != noerr { return e }
+        if tag != 0x03 || to - from < 2 { return bad() }
+        if bits::byte_to_int(data[from + 1].clone()) / 4 % 2 == 0 { c.authority = false }
+    } else if critical { c.strange = true }
+    return noerr
+}
+
+# Reads one certificate from DER.
+func parse(raw: list<byte>) (Certificate, err) {
+    c := none()
+    outer, e1 := keys::sequence(&raw)
+    if e1 != noerr { return none(), e1 }
+    if outer.len() != 3 || outer[0].0 != 0x30 || outer[1].0 != 0x30 || outer[2].0 != 0x03 {
+        return none(), bad()
+    }
+    start, from, to, e2 := keys::element(&raw, 0)
+    if e2 != noerr { return none(), e2 }
+    c.body = raw.slice(from, outer[0].2.clone())
+    c.algorithm = piece(&raw, outer[1].clone())
+    signature := piece(&raw, outer[2].clone())
+    if signature.len() < 2 || signature[0] != 0x00 { return none(), bad() }
+    c.signature = signature.slice(1, signature.len())
+    fields, e3 := keys::children(&raw, outer[0].1.clone(), outer[0].2.clone())
+    if e3 != noerr { return none(), e3 }
+    # Only version 3 has extensions, and nothing without them is of use.
+    if fields.len() < 7 || fields[0].0 != 0xa0 { return none(), error("x509: not a version 3 certificate") }
+    if piece(&raw, fields[2].clone()) != c.algorithm { return none(), bad() }
+    c.issuer = piece(&raw, fields[3].clone())
+    c.subject = piece(&raw, fields[5].clone())
+    dates, e4 := keys::children(&raw, fields[4].1.clone(), fields[4].2.clone())
+    if e4 != noerr { return none(), e4 }
+    if dates.len() != 2 { return none(), bad() }
+    first, e5 := moment(dates[0].0.clone(), piece(&raw, dates[0].clone()))
+    if e5 != noerr { return none(), e5 }
+    last, e6 := moment(dates[1].0.clone(), piece(&raw, dates[1].clone()))
+    if e6 != noerr { return none(), e6 }
+    c.from = first
+    c.until = last
+    info, e7 := keys::children(&raw, fields[6].1.clone(), fields[6].2.clone())
+    if e7 != noerr { return none(), e7 }
+    if info.len() != 2 || info[1].0 != 0x03 || info[1].1 >= info[1].2 { return none(), bad() }
+    kind := piece(&raw, info[0].clone())
+    key  := raw.slice(info[1].1.clone() + 1, info[1].2.clone())
+    # Of another kind it stays empty, and checks nothing.
+    if kind == keys::p256_algorithm() || kind == keys::p384_algorithm() {
+        c.point = key
+    } else if kind == keys::rsa_algorithm() {
+        public, e8 := keys::rsa_public(&key)
+        if e8 == noerr { c.rsa = public }
+    }
+    for f in fields.slice(7, fields.len()) {
+        if f.0 != 0xa3 { continue }
+        list, e9 := keys::children(&raw, f.1, f.2)
+        if e9 != noerr { return none(), e9 }
+        if list.len() != 1 { return none(), bad() }
+        all, e10 := keys::children(&raw, list[0].1.clone(), list[0].2.clone())
+        if e10 != noerr { return none(), e10 }
+        # Authority may be taken away again by keyUsage, wherever that stands.
+        for turn in [false, true] {
+            for x in all.clone() {
+                parts, e11 := keys::children(&raw, x.1, x.2)
+                if e11 != noerr { return none(), e11 }
+                if parts.len() < 2 || parts[0].0 != 0x06 || parts[parts.len() - 1].0 != 0x04 {
+                    return none(), bad()
+                }
+                name := piece(&raw, parts[0].clone())
+                if (name.len() == 3 && name[2] == 0x0f) != turn { continue }
+                value := piece(&raw, parts[parts.len() - 1].clone())
+                e12   := extension(&mut c, &name, parts.len() == 3, &value)
+                if e12 != noerr { return none(), e12 }
+            }
+        }
+    }
+    c.raw = raw
+    return c, noerr
+}
+
+# Reads all certificates in a PEM file. Those that can't be read are left out, as long as there are others.
+func roots(pem: str) (list<Certificate>, err) {
+    all, e1 := keys::certificates(pem)
+    if e1 != noerr { return [], e1 }
+    out: list<Certificate>
+    for raw in all {
+        c, e2 := parse(raw)
+        if e2 == noerr { out.push(c) }
+    }
+    if out.len() == 0 { return [], error("x509: no usable certificate in the file") }
+    return out, noerr
+}
+
+# Tells whether signer's key made c's signature.
+func signed_by(c: &Certificate, signer: &Certificate, t: &Trust) bool {
+    # The object identifiers up to their last byte: sha256WithRSAEncryption and ecdsa-with-SHA256, whose siblings for
+    # SHA-384 and SHA-512 are one and two above.
+    rsa_with: list<byte> = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01]
+    ecdsa_with: list<byte> = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03]
+    size := c.algorithm.len()
+    end: list<byte> = [0x05, 0x00]
+    by_rsa := size == 13 && c.algorithm.slice(0, 10) == rsa_with && c.algorithm.slice(11, 13) == end
+    by_ec  := size == 10 && c.algorithm.slice(0, 9) == ecdsa_with
+    if !by_rsa && !by_ec { return false }
+    which := bits::byte_to_int(c.algorithm[if by_rsa { 10 } else { 9 }].clone()) - (if by_rsa { 10 } else { 1 })
+    digest: list<byte>
+    if which == 1 { digest = sha256::sum(&c.body) }
+    if which == 2 { digest = sha512::sum384(&c.body) }
+    if which == 3 { digest = sha512::sum(&c.body) }
+    if digest.len() == 0 { return false }
+    if by_ec { return signed_with(t, &signer.point, &digest, &c.signature) }
+    return signer.rsa.size > 0 && rsa::verify_pkcs1(&signer.rsa, &digest, &c.signature)
+}
+
+# The four bytes of an IPv4 address or the sixteen of an IPv6 one, or nothing for a name.
+func address_bytes(host: str) list<byte> {
+    text := host.bytes()
+    out  := addresses::parse_address(&text)
+    return if out.len() == 16 && !str::contains(host, ":") { out.slice(12, 16) } else { out }
+}
+
+# Tells whether a certificate is for a host, which is a name or an address.
+func is_for(c: &Certificate, host: str) bool {
+    address := address_bytes(host.clone())
+    if address.len() > 0 {
+        for a in c.addresses.clone() {
+            if a == address { return true }
+        }
+        return false
+    }
+    low := ascii::lower(host)
+    dot := ascii::find(low.clone(), ".")
+    for h in c.hosts.clone() {
+        if h == low { return true }
+        if dot > 0 && str::starts_with(h.clone(), "*.") && h.slice(1, h.len()) ==
+                low.slice(dot.clone(), low.len()) {
+            return true
+        }
+    }
+    return false
+}
+
+func in_time(c: &Certificate, now: int) bool { return now >= c.from && now <= c.until }
+
+# Checks that chain, as a server sent it, leads from a certificate for host to one of the trusted ones. Returns the
+# server's certificate, whose key the server then has to prove it has.
+func check(
+    chain:   &list<list<byte>>,
+    trusted: &Trust,
+    host:    str,
+    now:     int
+) (Certificate, err) {
+    if chain.len() == 0 || chain.len() > 10 {
+        return none(), error("x509: want 1 to 10 certificates from the server")
+    }
+    sent: list<Certificate>
+    for raw in chain.clone() {
+        c, e := parse(raw)
+        if e != noerr { return none(), e }
+        sent.push(c)
+    }
+    leaf := sent[0].clone()
+    if !is_for(&leaf, host.clone()) { return none(), error("x509: the certificate is not for %s", host) }
+    if !leaf.server || leaf.strange { return none(), error("x509: the certificate is not for servers") }
+    if !in_time(&leaf, now.clone()) {
+        return none(), error("x509: the certificate has expired or is not valid yet")
+    }
+    at := leaf.clone()
+    # How many authorities are below the next one.
+    under := 0
+    for under < 10 {
+        for t in trusted.roots.clone() {
+            # A server's own certificate can be a trusted one.
+            if t.raw == at.raw { return leaf, noerr }
+            if t.subject == at.issuer && t.authority && !t.strange && in_time(&t, now.clone()) &&
+                    (t.depth < 0 || under <= t.depth) && signed_by(&at, &t, trusted) {
+                return leaf, noerr
+            }
+        }
+        found := false
+        for c in sent.slice(1, sent.len()) {
+            if found || c.subject != at.issuer || !c.authority || c.strange || !in_time(&c,
+                    now.clone()) ||
+                    (c.depth >= 0 && under > c.depth) || !signed_by(&at, &c, trusted) {
+                continue
+            }
+            at = c
+            found = true
+        }
+        if !found { return none(), error("x509: no trusted authority has signed the certificate") }
+        under = under + 1
+    }
+    return none(), error("x509: too many certificates")
+}

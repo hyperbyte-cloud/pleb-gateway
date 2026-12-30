@@ -1,0 +1,727 @@
+import std/bytes
+import std/crypto/aes
+import std/crypto/hmac
+import std/crypto/p256
+import std/crypto/rand
+import std/crypto/rsa
+import std/crypto/sha256
+import std/crypto/x25519
+import std/encoding/binary
+import std/math/bits
+import std/str
+
+import base/ascii
+import tls/aead
+import tls/keys
+import tls/tlsmsg
+
+# A TLS 1.3 server (RFC 8446) that turns bytes in into bytes out and never touches a socket.
+#
+# It speaks TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256, exchanges keys with X25519 or P-256, and signs
+# with ECDSA P-256 or RSA-PSS. It sends no session tickets, asks for no client certificate, and refuses older versions.
+#
+# Give what the client sends to feed(), and send the client whatever feed(), write() and close_notify()
+# return. When feed() fails, the bytes it returns hold the alert that says why: send them, then close.
+
+# How far a connection has come.
+choice Stage {
+    hello,
+    second_hello,
+    finished,
+    open,
+    closed,
+    failed,
+}
+
+# One direction's keys. Records are not encrypted while suite is 0.
+struct Traffic {
+    secret: list<byte>,
+    suite:  int,
+    aes:    aes::Gcm,
+    chacha: list<byte>,
+    iv:     list<byte>,
+    seq:    int,
+}
+
+# Certificates, and which of them are for each name, in lower case. A wildcard is under its name with the star.
+struct Shelf {
+    pairs: list<keys::KeyPair>,
+    names: map<str, list<int>>,
+}
+
+struct Server {
+    certs: Shelf,
+    stage: Stage,
+    # Part of a record, and part of a handshake message, that wait for the rest.
+    inbox:      list<byte>,
+    handshake:  list<byte>,
+    transcript: sha256::Hash,
+    # The cipher suite, and the group that we asked for a key share of, if we did.
+    suite:       int,
+    asked:       int,
+    reading:     Traffic,
+    writing:     Traffic,
+    next_read:   list<byte>,
+    flight_hash: list<byte>,
+    server_name: str,
+    # This is the client's side, made by for_client().
+    client: bool,
+    # Whether we take HTTP/2 from clients who offer it, and whether it was chosen.
+    http2:  bool,
+    chosen: bool,
+}
+
+func no_traffic() Traffic {
+    return Traffic{secret: [], suite: 0, aes: aes::Gcm{key: [], native: []}, chacha: [], iv: [],
+            seq: 0}
+}
+
+# Starts a connection. The first of certs is for clients that name no host, or one that none is for.
+func new(certs: list<keys::KeyPair>) Server {
+    return Server{certs: shelf(certs), stage: Stage.hello, inbox: [], handshake: [],
+            transcript: sha256::new(), suite: 0,
+            asked: 0, reading: no_traffic(), writing: no_traffic(), next_read: [], flight_hash: [],
+            server_name: "", client: false, http2: false, chosen: false}
+}
+
+# Takes over a connection on which we are the client, once its handshake is done. inbox and handshake are bytes that came
+# after it.
+func for_client(
+    reading:   Traffic,
+    writing:   Traffic,
+    suite:     int,
+    inbox:     list<byte>,
+    handshake: list<byte>
+) Server {
+    s := new([])
+    s.stage = Stage.open
+    s.reading = reading
+    s.writing = writing
+    s.suite = suite
+    s.inbox = inbox
+    s.handshake = handshake
+    s.client = true
+    return s
+}
+
+func is_open(stage: Stage) bool {
+    return case stage{
+            hello => false,
+            second_hello => false,
+            finished => false,
+            open => true,
+            closed => false,
+            failed => false,
+    }
+}
+
+func is_closed(stage: Stage) bool {
+    return case stage{
+            hello => false,
+            second_hello => false,
+            finished => false,
+            open => false,
+            closed => true,
+            failed => false,
+    }
+}
+
+func is_failed(stage: Stage) bool {
+    return case stage{
+            hello => false,
+            second_hello => false,
+            finished => false,
+            open => false,
+            closed => false,
+            failed => true,
+    }
+}
+
+func wants_hello(stage: Stage) bool {
+    return case stage{
+            hello => true,
+            second_hello => true,
+            finished => false,
+            open => false,
+            closed => false,
+            failed => false,
+    }
+}
+
+func wants_second_hello(stage: Stage) bool {
+    return case stage{
+            hello => false,
+            second_hello => true,
+            finished => false,
+            open => false,
+            closed => false,
+            failed => false,
+    }
+}
+
+# Tells whether the handshake is done and data can be written.
+func established(s: &Server) bool { return is_open(s.stage.clone()) }
+
+# Tells whether the client has said that it will send nothing more.
+func peer_closed(s: &Server) bool { return is_closed(s.stage.clone()) }
+
+# HKDF-Expand-Label (RFC 8446 section 7.1), for up to 32 bytes.
+func expand(secret: &list<byte>, label: str, context: &list<byte>, length: int) list<byte> {
+    name := ("tls13 " + label).bytes()
+    info: list<byte> = [0x00, bits::low_byte(length.clone()), bits::low_byte(name.len())]
+    bytes::append(&mut info, &name, 0, name.len())
+    info.push(bits::low_byte(context.len()))
+    bytes::append(&mut info, context, 0, context.len())
+    info.push(0x01)
+    return hmac::sum_sha256(secret, &info).slice(0, length.clone())
+}
+
+func zeros(n: int) list<byte> {
+    out: list<byte>
+    for out.len() < n { out.push(0x00) }
+    return out
+}
+
+# Moves the key schedule on: extracts from input, salted with what secret derives.
+func next_secret(secret: &list<byte>, input: &list<byte>) list<byte> {
+    nothing: list<byte>
+    hash := sha256::sum(&nothing)
+    salt := expand(secret, "derived", &hash, 32)
+    return hmac::sum_sha256(&salt, input)
+}
+
+# Computes the handshake secret from what the key exchange gave.
+func handshake_secret(shared: &list<byte>) list<byte> {
+    zero  := zeros(32)
+    early := hmac::sum_sha256(&zero, &zero)
+    return next_secret(&early, shared)
+}
+
+func master_secret(handshake: &list<byte>) list<byte> {
+    zero := zeros(32)
+    return next_secret(handshake, &zero)
+}
+
+# Computes the contents of a Finished message.
+func finished(secret: &list<byte>, hash: &list<byte>) list<byte> {
+    empty: list<byte>
+    key := expand(secret, "finished", &empty, 32)
+    return hmac::sum_sha256(&key, hash)
+}
+
+func traffic(secret: list<byte>, suite: int) (Traffic, err) {
+    empty: list<byte>
+    t := no_traffic()
+    t.suite = suite.clone()
+    t.iv = expand(&secret, "iv", &empty, 12)
+    if suite.clone() == tlsmsg::aes_128_gcm() {
+        key := expand(&secret, "key", &empty, 16)
+        gcm, problem := aes::gcm_new(&key)
+        if problem != noerr { return no_traffic(), problem }
+        t.aes = gcm
+    } else { t.chacha = expand(&secret, "key", &empty, 32) }
+    t.secret = secret
+    return t, noerr
+}
+
+# Returns the keys that follow after a KeyUpdate.
+func updated(old: &Traffic) (Traffic, err) {
+    empty: list<byte>
+    return traffic(expand(&old.secret, "traffic upd", &empty, 32), old.suite.clone())
+}
+
+# The nonce for the next record: the number of records before it, added to the iv without carries.
+func nonce(iv: &list<byte>, seq: int) list<byte> {
+    out := iv.clone()
+    for i := 11; seq > 0; i = i - 1 {
+        out[i] = bits::low_byte(bits::bit_xor(bits::byte_to_int(out[i].clone()), seq % 256))
+        seq = seq / 256
+    }
+    return out
+}
+
+func record_head(kind: int, size: int) list<byte> {
+    head: list<byte> = [bits::low_byte(kind), 0x03, 0x03]
+    return head + binary::put_u16_be(size)
+}
+
+# Puts first and then data[from..to] into as many records as it takes, encrypted once there are keys, and appends
+# those to out.
+func seal(
+    out:   &mut list<byte>,
+    t:     &mut Traffic,
+    kind:  int,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int
+) err {
+    at   := 0
+    left := first.len() + to - from
+    bytes::reserve(out, left + 22 * (left / 16384 + 1))
+    for left > 0 {
+        size := if left < 16384 { left.clone() } else { 16384 }
+        plain := t.suite == 0
+        head := if plain { record_head(kind.clone(), size.clone()) } else { record_head(23, size + 17) }
+        bytes::append(out, &head, 0, 5)
+        start := out.len()
+        one   := if first.len() - at < size { first.len() - at } else { size.clone() }
+        bytes::append(out, first, at.clone(), at + one)
+        bytes::append(out, data, from.clone(), from.clone() + size - one)
+        at = at + one
+        from = from + size - one
+        left = left.clone() - size
+        if plain { continue }
+        out.push(bits::low_byte(kind.clone()))
+        n := nonce(&t.iv, t.seq.clone())
+        t.seq = t.seq + 1
+        if t.suite == tlsmsg::aes_128_gcm() {
+            problem := aes::gcm_seal_in(&t.aes, &n, &head, out, start.clone())
+            if problem != noerr { return problem }
+            continue
+        }
+        inner := out.slice(start.clone(), out.len())
+        body, problem := aead::seal(&t.chacha, &n, &head, &inner)
+        if problem != noerr { return problem }
+        for i := 0; i < inner.len(); i = i + 1 { out[start + i] = body[i].clone() }
+        bytes::append(out, &body, inner.len(), body.len())
+    }
+    return noerr
+}
+
+# Returns records with one message.
+func wrap(t: &mut Traffic, kind: int, message: &list<byte>) (list<byte>, err) {
+    out: list<byte>
+    none: list<byte>
+    problem := seal(&mut out, t, kind.clone(), &none, message, 0, message.len())
+    return out, problem
+}
+
+# Ends the connection with an alert.
+func fail(s: &mut Server, alert: int, why: str) (list<byte>, err) {
+    s.stage = Stage.failed
+    body: list<byte> = [0x02, bits::low_byte(alert)]
+    out, problem := wrap(&mut s.writing, 21, &body)
+    if problem != noerr { return [], problem }
+    return out, error("tls: %s", why)
+}
+
+func shelf(pairs: list<keys::KeyPair>) Shelf {
+    names := map<str, list<int>>{}
+    for i := 0; i < pairs.len(); i = i + 1 {
+        for host in pairs[i.clone()].hosts.clone() {
+            low   := ascii::lower(host)
+            found := names.get(low.clone())
+            places: list<int>
+            if found.is_some { places = found.value }
+            places.push(i.clone())
+            names.put(low, places)
+        }
+    }
+    return Shelf{pairs: pairs, names: names}
+}
+
+# Whether the client accepts what a certificate's key signs.
+func suits(pair: &keys::KeyPair, h: &tlsmsg::Hello) bool {
+    return if pair.key.len() > 0 { h.ecdsa.clone() } else { h.rsa.clone() }
+}
+
+# Picks a certificate that the client can check: by server name, exactly and then with a wildcard for one label, or
+# else the first. Returns -1 if there is none.
+func choose(certs: &Shelf, h: &tlsmsg::Hello) int {
+    dot    := ascii::find(h.server_name.clone(), ".")
+    wanted := [h.server_name.clone()]
+    if dot > 0 { wanted.push("*" + h.server_name.slice(dot, h.server_name.len())) }
+    for name in wanted {
+        found := certs.names.get(name)
+        places: list<int>
+        if found.is_some { places = found.value }
+        for i in places {
+            if suits(&certs.pairs[i.clone()], h) { return i }
+        }
+    }
+    for i := 0; i < certs.pairs.len(); i = i + 1 {
+        if suits(&certs.pairs[i.clone()], h) { return i }
+    }
+    return -1
+}
+
+func change_cipher_spec() list<byte> {
+    one: list<byte> = [0x01]
+    return record_head(20, 1) + one
+}
+
+# Answers a ClientHello with everything up to the server's Finished, or with a request for another hello.
+func on_hello(s: &mut Server, msg: list<byte>) (list<byte>, err) {
+    h, bad := tlsmsg::parse_client_hello(&msg)
+    if bad != noerr { return fail(s, 50, "malformed ClientHello") }
+    if !h.tls13 { return fail(s, 70, "the client does not offer TLS 1.3") }
+    if !h.aes && !h.chacha { return fail(s, 40, "the client offers no cipher that we have") }
+    if !h.x25519 && !h.p256 { return fail(s, 40, "the client offers no group that we have") }
+    if !h.has_shares { return fail(s, 109, "the client sent no key_share extension") }
+    s.chosen = s.http2 && h.offers_http2
+    if h.offers_alpn && !h.offers_http1 && !s.chosen {
+        return fail(s, 120, "the client offers no protocol that we have")
+    }
+    if s.certs.pairs.len() == 0 { return fail(s, 112, "no certificate to serve") }
+    at := choose(&s.certs, &h)
+    if at < 0 { return fail(s, 40, "the client accepts no signature that our certificates make") }
+    second := wants_second_hello(s.stage.clone())
+    suite := if h.aes && (aes::gcm_is_fast() || !h.chacha) { tlsmsg::aes_128_gcm() } else { tlsmsg::chacha20_poly1305() }
+    if second && suite != s.suite { return fail(s, 47, "the client changed its ciphers") }
+    s.suite = suite.clone()
+    # Take a group with a key share, to spare the client a round trip.
+    group := if h.x25519 { tlsmsg::group_x25519() } else { tlsmsg::group_p256() }
+    if h.x25519_share.len() == 0 && h.p256_share.len() > 0 { group = tlsmsg::group_p256() }
+    if second { group = s.asked.clone() }
+    share := if group == tlsmsg::group_x25519() { h.x25519_share.clone() } else { h.p256_share.clone() }
+    if share.len() == 0 {
+        if second { return fail(s, 47, "the client sent no key of the group it was asked for") }
+        # The first hello goes into the transcript as its hash.
+        stub: list<byte> = [0xfe, 0x00, 0x00, 0x20]
+        hashed := sha256::sum(&msg)
+        retry  := tlsmsg::hello_retry_request(&h.session_id, suite.clone(), group.clone())
+        sha256::write(&mut s.transcript, &stub)
+        sha256::write(&mut s.transcript, &hashed)
+        sha256::write(&mut s.transcript, &retry)
+        s.asked = group
+        s.stage = Stage.second_hello
+        sent, e := wrap(&mut s.writing, 22, &retry)
+        if e != noerr { return [], e }
+        return sent + change_cipher_spec(), noerr
+    }
+    s.server_name = h.server_name.clone()
+
+    fresh, e1 := rand::bytes(64)
+    if e1 != noerr { return [], e1 }
+    private := fresh.slice(0, 32)
+    public: list<byte>
+    shared: list<byte>
+    if group == tlsmsg::group_x25519() {
+        if share.len() != 32 { return fail(s, 47, "bad X25519 key share") }
+        ours, e2 := x25519::public_key(&private)
+        if e2 != noerr { return [], e2 }
+        both, e3 := x25519::scalar_mult(&private, &share)
+        if e3 != noerr { return fail(s, 47, "unusable X25519 key share") }
+        public = ours
+        shared = both
+    } else {
+        ours, e2 := p256::public_key_with(&s.certs.pairs[at].table, &private)
+        if e2 != noerr { return [], e2 }
+        both, e3 := p256::shared(&private, &share)
+        if e3 != noerr { return fail(s, 47, "unusable P-256 key share") }
+        public = ours
+        shared = both
+    }
+    hello := tlsmsg::server_hello(fresh.slice(32, 64), &h.session_id, suite.clone(), group.clone(),
+            public.clone())
+    sha256::write(&mut s.transcript, &msg)
+    sha256::write(&mut s.transcript, &hello)
+    out, e5 := wrap(&mut s.writing, 22, &hello)
+    if e5 != noerr { return [], e5 }
+    if h.session_id.len() > 0 && !second { out = out + change_cipher_spec() }
+
+    secret := handshake_secret(&shared)
+    hash   := sha256::digest(&s.transcript)
+    s_hs   := expand(&secret, "s hs traffic", &hash, 32)
+    reading, e8 := traffic(expand(&secret, "c hs traffic", &hash, 32), suite.clone())
+    if e8 != noerr { return [], e8 }
+    writing, e9 := traffic(s_hs.clone(), suite.clone())
+    if e9 != noerr { return [], e9 }
+    s.reading = reading
+    s.writing = writing
+
+    flight := tlsmsg::encrypted_extensions(if s.chosen { "h2" } else { if h.offers_http1 { "http/1.1" } else { "" } })
+    chain := tlsmsg::certificate(&s.certs.pairs[at].chain)
+    bytes::append(&mut flight, &chain, 0, chain.len())
+    sha256::write(&mut s.transcript, &flight)
+    hashed  := sha256::digest(&s.transcript)
+    content := tlsmsg::signed_content(&hashed)
+    digest  := sha256::sum(&content)
+    proven: list<byte>
+    if s.certs.pairs[at].key.len() > 0 {
+        signature, e10 := p256::sign_with(&s.certs.pairs[at].table, &s.certs.pairs[at].key, &digest)
+        if e10 != noerr { return [], e10 }
+        proven = tlsmsg::certificate_verify(tlsmsg::ecdsa_p256_sha256(), signature)
+    } else {
+        salt, e13 := rand::bytes(32)
+        if e13 != noerr { return [], e13 }
+        signature, e10 := rsa::sign_pss(&s.certs.pairs[at].rsa, &digest, &salt)
+        if e10 != noerr { return [], e10 }
+        proven = tlsmsg::certificate_verify(tlsmsg::rsa_pss_sha256(), signature)
+    }
+    sha256::write(&mut s.transcript, &proven)
+    signed := sha256::digest(&s.transcript)
+    last   := tlsmsg::message(20, finished(&s_hs, &signed))
+    sha256::write(&mut s.transcript, &last)
+    s.flight_hash = sha256::digest(&s.transcript)
+    flight = flight + proven + last
+    none: list<byte>
+    e12 := seal(&mut out, &mut s.writing, 22, &none, &flight, 0, flight.len())
+    if e12 != noerr { return [], e12 }
+
+    master := master_secret(&secret)
+    s.next_read = expand(&master, "c ap traffic", &s.flight_hash, 32)
+    opened, e16 := traffic(expand(&master, "s ap traffic", &s.flight_hash, 32), suite.clone())
+    if e16 != noerr { return [], e16 }
+    s.writing = opened
+    s.stage = Stage.finished
+    return out, noerr
+}
+
+func on_finished(s: &mut Server, msg: &list<byte>) (list<byte>, err) {
+    want := finished(&s.reading.secret, &s.flight_hash)
+    got  := msg.slice(4, msg.len())
+    if !hmac::equal(&got, &want) { return fail(s, 51, "wrong Finished from the client") }
+    reading, problem := traffic(s.next_read.clone(), s.suite.clone())
+    if problem != noerr { return [], problem }
+    s.reading = reading
+    s.next_read = []
+    s.stage = Stage.open
+    return [], noerr
+}
+
+func on_key_update(s: &mut Server, msg: &list<byte>) (list<byte>, err) {
+    if msg.len() != 5 { return fail(s, 50, "malformed KeyUpdate") }
+    asked := bits::byte_to_int(msg[4].clone())
+    if asked > 1 { return fail(s, 47, "bad KeyUpdate") }
+    reading, e1 := updated(&s.reading)
+    if e1 != noerr { return [], e1 }
+    s.reading = reading
+    if asked == 0 { return [], noerr }
+    zero: list<byte> = [0x00]
+    answer := tlsmsg::message(24, zero)
+    out, e2 := wrap(&mut s.writing, 22, &answer)
+    if e2 != noerr { return [], e2 }
+    writing, e3 := updated(&s.writing)
+    if e3 != noerr { return [], e3 }
+    s.writing = writing
+    return out, noerr
+}
+
+# Takes handshake bytes from one record and acts on every message they complete.
+func on_handshake(s: &mut Server, data: list<byte>) (list<byte>, err) {
+    if data.len() == 0 { return fail(s, 10, "empty handshake record") }
+    s.handshake = s.handshake.clone() + data
+    out: list<byte>
+    for s.handshake.len() >= 4 {
+        kind := bits::byte_to_int(s.handshake[0].clone())
+        size := tlsmsg::number(&s.handshake, 1, 3, 4)
+        want := 20
+        if wants_hello(s.stage.clone()) { want = 1 }
+        if is_open(s.stage.clone()) { want = 24 }
+        # Session tickets, which are of no use to us.
+        if s.client && kind == 4 && size <= 65536 {
+            if s.handshake.len() < size + 4 { return out, noerr }
+            s.handshake = s.handshake.slice(size + 4, s.handshake.len())
+            continue
+        }
+        if kind != want {
+            bye, why := fail(s, 10, "unexpected handshake message")
+            return out + bye, why
+        }
+        if size > 65536 {
+            bye, why := fail(s, 50, "handshake message too long")
+            return out + bye, why
+        }
+        if s.handshake.len() < size + 4 { return out, noerr }
+        msg := s.handshake.slice(0, size.clone() + 4)
+        s.handshake = s.handshake.slice(size + 4, s.handshake.len())
+        # Each of these changes the keys, so nothing may follow it in the same record.
+        if s.handshake.len() != 0 {
+            bye, why := fail(s, 10, "data after a handshake message that changes keys")
+            return out + bye, why
+        }
+        if kind == 1 {
+            more, problem := on_hello(s, msg)
+            out = out + more
+            if problem != noerr { return out, problem }
+        } else if kind == 20 {
+            more, problem := on_finished(s, &msg)
+            out = out + more
+            if problem != noerr { return out, problem }
+        } else {
+            more, problem := on_key_update(s, &msg)
+            out = out + more
+            if problem != noerr { return out, problem }
+        }
+    }
+    return out, noerr
+}
+
+# Handles an alert from the client. None is answered with an alert.
+func on_alert(s: &mut Server, body: &list<byte>) err {
+    code := if body.len() == 2 { bits::byte_to_int(body[1].clone()) } else { -1 }
+    # user_canceled comes just before a close_notify.
+    if code == 90 { return noerr }
+    if code == 0 {
+        s.stage = Stage.closed
+        return noerr
+    }
+    s.stage = Stage.failed
+    return error("tls: the client sent alert %s", code.to_str())
+}
+
+# Like fail, for a record.
+func refuse(s: &mut Server, alert: int, why: str) (list<byte>, list<byte>, err) {
+    out, problem := fail(s, alert, why)
+    return out, [], problem
+}
+
+# Handles one record, whose type is kind, whose head is buf[at..at + 5] and whose contents go up to end. Returns
+# bytes to send back and data received.
+func on_record(
+    s:    &mut Server,
+    kind: int,
+    buf:  &mut list<byte>,
+    at:   int,
+    end:  int
+) (list<byte>, list<byte>, err) {
+    from      := at + 5
+    inner     := kind.clone()
+    encrypted := s.reading.suite != 0
+    if kind.clone() == 20 {
+        # A leftover from TLS 1.2 that clients send for the sake of old middleboxes.
+        if end - from == 1 && buf[from] == 0x01 && !is_open(s.stage.clone()) && (encrypted ||
+                s.transcript.size > 0) {
+            return [], [], noerr
+        }
+        return refuse(s, 10, "unexpected ChangeCipherSpec")
+    }
+    # A client that gives up on our hello can't always encrypt its alert.
+    if encrypted && !(kind == 21 && !is_open(s.stage.clone())) {
+        if kind != 23 { return refuse(s, 10, "unencrypted record") }
+        head := buf.slice(at.clone(), from.clone())
+        n    := nonce(&s.reading.iv, s.reading.seq.clone())
+        if s.reading.suite == tlsmsg::aes_128_gcm() {
+            wrong := aes::gcm_open_in(&s.reading.aes, &n, &head, buf, from.clone(), end.clone())
+            if wrong != noerr { return refuse(s, 20, "record does not decrypt") }
+        } else {
+            body := buf.slice(from.clone(), end.clone())
+            data, wrong := aead::open(&s.reading.chacha, &n, &head, &body)
+            if wrong != noerr { return refuse(s, 20, "record does not decrypt") }
+            for i := 0; i < data.len(); i = i + 1 { buf[from + i] = data[i].clone() }
+        }
+        s.reading.seq = s.reading.seq + 1
+        end = end - 16
+        # The type is behind the data, and may have zeros behind it.
+        for end > from && buf[end - 1] == 0x00 { end = end - 1 }
+        if end == from { return refuse(s, 10, "record without a type") }
+        end = end - 1
+        if end - from > 16384 { return refuse(s, 22, "record too long") }
+        inner = bits::byte_to_int(buf[end].clone())
+    }
+    if inner == 23 && is_open(s.stage.clone()) && s.handshake.len() == 0 {
+        return [], buf.slice(from.clone(), end.clone()), noerr
+    }
+    if inner == 21 {
+        alert   := buf.slice(from.clone(), end.clone())
+        problem := on_alert(s, &alert)
+        return [], [], problem
+    }
+    if inner == 22 {
+        out, problem := on_handshake(s, buf.slice(from.clone(), end.clone()))
+        return out, [], problem
+    }
+    return refuse(s, 10, "unexpected record")
+}
+
+# Handles the whole records in buf, and changes it. Returns bytes to send back, data received, how much of buf is
+# used up, and what went wrong.
+func records(s: &mut Server, buf: &mut list<byte>) (list<byte>, list<byte>, int, err) {
+    out: list<byte>
+    plain: list<byte>
+    pos := 0
+    for pos < buf.len() && !is_closed(s.stage.clone()) {
+        kind := bits::byte_to_int(buf[pos].clone())
+        # Tell at the first byte that this is not TLS, rather than wait for a record to fill up.
+        if kind < 20 || kind > 23 || (kind == 23 && s.reading.suite == 0) {
+            bye, why := fail(s, 10, "not a TLS record")
+            return out + bye, plain, pos, why
+        }
+        if pos + 5 > buf.len() { break }
+        size := bits::byte_to_int(buf[pos + 3].clone()) * 256 + bits::byte_to_int(buf[pos +
+                4].clone())
+        limit := if kind == 23 { 16384 + 256 } else { 16384 }
+        if size > limit {
+            bye, why := fail(s, 22, "record too long")
+            return out + bye, plain, pos, why
+        }
+        if pos + 5 + size > buf.len() { break }
+        answer, got, problem := on_record(s, kind.clone(), buf, pos.clone(), pos + 5 + size)
+        if plain.len() == 0 { plain = got } else { bytes::append(&mut plain, &got, 0, got.len()) }
+        if answer.len() > 0 { bytes::append(&mut out, &answer, 0, answer.len()) }
+        if problem != noerr { return out, plain, pos, problem }
+        pos = pos + 5 + size
+    }
+    return out, plain, pos, noerr
+}
+
+# Takes bytes from the client, which it decrypts in place. Returns bytes to send back, data received, and what went
+# wrong.
+func feed(s: &mut Server, data: &mut list<byte>) (list<byte>, list<byte>, err) {
+    if is_failed(s.stage.clone()) { return [], [], error("tls: the connection has failed") }
+    if s.inbox.len() == 0 {
+        out, plain, used, problem := records(s, data)
+        if used < data.len() { s.inbox = data.slice(used.clone(), data.len()) }
+        return out, plain, problem
+    }
+    buf := s.inbox.clone()
+    s.inbox = []
+    more := data.clone()
+    bytes::append(&mut buf, &more, 0, more.len())
+    out, plain, used, problem := records(s, &mut buf)
+    if used < buf.len() { s.inbox = buf.slice(used.clone(), buf.len()) }
+    return out, plain, problem
+}
+
+# Like feed(), for a side that only reads, as another copy of the connection writes. Returns whether the peer wants us to
+# have new keys, for renew() to see to.
+func feed_in(s: &mut Server, data: &mut list<byte>) (bool, list<byte>, err) {
+    out, plain, problem := feed(s, data)
+    return out.len() > 0 && problem == noerr, plain, problem
+}
+
+# Takes new keys for writing. Returns the message that says so, still with the old ones.
+func renew(s: &mut Server) (list<byte>, err) {
+    zero: list<byte> = [0x00]
+    answer := tlsmsg::message(24, zero)
+    out, e1 := wrap(&mut s.writing, 22, &answer)
+    if e1 != noerr { return [], e1 }
+    writing, e2 := updated(&s.writing)
+    if e2 != noerr { return [], e2 }
+    s.writing = writing
+    return out, noerr
+}
+
+# One connection out of the reading side of one copy and the writing side of another.
+func rejoined(reads: Server, writes: &Server) Server {
+    out := reads
+    out.writing = writes.writing.clone()
+    return out
+}
+
+# Encrypts first and then data[from..to] for the client.
+func write(
+    s:     &mut Server,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int
+) (list<byte>, err) {
+    if !is_open(s.stage.clone()) && !is_closed(s.stage.clone()) {
+        return [], error("tls: the handshake is not done")
+    }
+    out: list<byte>
+    problem := seal(&mut out, &mut s.writing, 23, first, data, from.clone(), to.clone())
+    return out, problem
+}
+
+# Tells the client that nothing more will come.
+func close_notify(s: &mut Server) (list<byte>, err) {
+    if !is_open(s.stage.clone()) && !is_closed(s.stage.clone()) {
+        return [], error("tls: the handshake is not done")
+    }
+    body: list<byte> = [0x01, 0x00]
+    return wrap(&mut s.writing, 21, &body)
+}

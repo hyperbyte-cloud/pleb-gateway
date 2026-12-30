@@ -1,0 +1,289 @@
+import std/crypto/p256
+import std/encoding/json
+import std/os
+import std/str
+
+import base/toml
+import rules/route
+import settings/config
+import settings/rule_reader
+import settings/service_reader
+import settings/values
+import tls/keys
+import tls/x509
+
+# Reads the settings file: TOML, or JSON of the same shape. See example.toml.
+
+func read_listener(value: json, where: str) (config::Listener, err) {
+    none := config::Listener{name: "", address: "", host: "", port: 0, tls: false, http2: false,
+            introduced: false}
+    e1 := values::check_known(value.clone(), ["name", "address", "protocol", "http2",
+            "proxy_protocol"],
+            where.clone())
+    if e1 != noerr { return none, e1 }
+    name, e2 := values::text(value.clone(), "name", "", where.clone())
+    if e2 != noerr { return none, e2 }
+    addr, e3 := values::text(value.clone(), "address", "", where.clone())
+    if e3 != noerr { return none, e3 }
+    host, port, e4 := values::address(addr.clone(), where.clone() + "address")
+    if e4 != noerr { return none, e4 }
+    http2, e6 := values::flag_or(value.clone(), "http2", true, where.clone())
+    if e6 != noerr { return none, e6 }
+    introduced, e7 := values::flag(value.clone(), "proxy_protocol", where.clone())
+    if e7 != noerr { return none, e7 }
+    protocol, e5 := values::text(value, "protocol", "http", where.clone())
+    if e5 != noerr { return none, e5 }
+    if protocol != "http" && protocol != "https" {
+        return none, values::wrong(where + "protocol", "want http or https")
+    }
+    return config::Listener{name: name, address: addr, host: host, port: port, tls: protocol ==
+            "https",
+            http2: http2, introduced: introduced},
+            noerr
+}
+
+# known has pairs that were read before, by keys::mark(), and saves reading and checking them again.
+func read_certificate(
+    value: json,
+    table: p256::Tables,
+    known: &map<str, keys::KeyPair>,
+    where: str
+) (keys::KeyPair, err) {
+    none := keys::no_pair()
+    e1   := values::check_known(value.clone(), ["hosts", "cert", "key", "listeners"], where.clone())
+    if e1 != noerr { return none, e1 }
+    cert, e2 := values::text(value.clone(), "cert", "", where.clone())
+    if e2 != noerr { return none, e2 }
+    key, e3 := values::text(value.clone(), "key", "", where.clone())
+    if e3 != noerr { return none, e3 }
+    list, e4 := values::items(value, "hosts", where.clone())
+    if e4 != noerr { return none, e4 }
+    hosts: list<str>
+    for item in list {
+        host := json::as_str(item)
+        if host.is_some { hosts.push(host.value) } else {
+            return none, values::wrong(where + "hosts", "want a list of strings")
+        }
+    }
+    cert_pem, e5 := os::read_file(cert.clone())
+    if e5 != noerr { return none, values::wrong(where + "cert", "cannot read " + cert) }
+    key_pem, e6 := os::read_file(key.clone())
+    if e6 != noerr { return none, values::wrong(where + "key", "cannot read " + key) }
+    before := known.get(keys::mark(&cert_pem, &key_pem))
+    if before.is_some {
+        same := before.value
+        same.hosts = hosts
+        return same, noerr
+    }
+    pair, e7 := keys::load(cert_pem, key_pem, hosts, table)
+    if e7 != noerr { return none, values::wrong(str::trim_suffix(where, "."), e7.to_str()) }
+    return pair, noerr
+}
+
+# Reads how many connections there may be, and how long to wait for what.
+func read_limits(c: &mut config::Config, doc: json) err {
+    limits := values::table_in(doc.clone(), "limits")
+    e2     := values::check_known(limits.clone(), ["connections"], "limits.")
+    if e2 != noerr { return e2 }
+    connections, e3 := values::number(limits, "connections", 10000, 1, 30000, "from 1 to 30000",
+            "limits.")
+    if e3 != noerr { return e3 }
+    c.connections = connections
+    times := values::table_in(doc, "timeouts")
+    e4    := values::check_known(times.clone(), ["head_ms", "idle_ms", "connect_ms", "progress_ms",
+            "tunnel_idle_ms", "drain_ms"], "timeouts.")
+    if e4 != noerr { return e4 }
+    head, e5 := values::milliseconds(times.clone(), "head_ms", 10000, "timeouts.")
+    if e5 != noerr { return e5 }
+    idle, e6 := values::milliseconds(times.clone(), "idle_ms", 15000, "timeouts.")
+    if e6 != noerr { return e6 }
+    connect, e7 := values::milliseconds(times.clone(), "connect_ms", 5000, "timeouts.")
+    if e7 != noerr { return e7 }
+    progress, e8 := values::milliseconds(times.clone(), "progress_ms", 60000, "timeouts.")
+    if e8 != noerr { return e8 }
+    drain, e17 := values::milliseconds(times.clone(), "drain_ms", 0, "timeouts.")
+    if e17 != noerr { return e17 }
+    tunnel, e16 := values::milliseconds(times, "tunnel_idle_ms", 3600000, "timeouts.")
+    if e16 != noerr { return e16 }
+    c.waits = config::Waits{connect: connect, head: head, idle: idle, progress: progress,
+            tunnel: tunnel,
+            drain: drain}
+    return noerr
+}
+
+# Reads what is about running it: the address for metrics, the log, and the proxies in front.
+func read_surroundings(c: &mut config::Config, doc: json) err {
+    admin := values::table_in(doc.clone(), "admin")
+    e12   := values::check_known(admin.clone(), ["address"], "admin.")
+    if e12 != noerr { return e12 }
+    where, e13 := values::text(admin, "address", "", "admin.")
+    if e13 != noerr { return e13 }
+    if where != "" {
+        host, port, e := values::address(where.clone(), "admin.address")
+        if e != noerr { return e }
+    }
+    c.admin = where
+    logging := values::table_in(doc.clone(), "log")
+    e14     := values::check_known(logging.clone(), ["access"], "log.")
+    if e14 != noerr { return e14 }
+    access, e15 := values::text(logging, "access", "json", "log.")
+    if e15 != noerr { return e15 }
+    if access != "json" && access != "off" { return values::wrong("log.access", "want json or off") }
+    c.access_log = access == "json"
+
+    clients := values::table_in(doc, "clients")
+    e18     := values::check_known(clients.clone(), ["proxies"], "clients.")
+    if e18 != noerr { return e18 }
+    proxies, e19 := values::networks(clients, "proxies", "clients.")
+    if e19 != noerr { return e19 }
+    c.proxies = proxies
+    return noerr
+}
+
+# Reads the listeners. doors gets their places by name.
+func read_listeners(c: &mut config::Config, doc: json, doors: &mut map<str, int>) err {
+    listeners, e9 := values::items(doc, "listeners", "")
+    if e9 != noerr { return e9 }
+    if listeners.len() == 0 { return values::wrong("listeners", "want at least one") }
+    places := map<str, int>{}
+    for i := 0; i < listeners.len(); i = i + 1 {
+        where := "listeners[" + i.to_str() + "]."
+        l, e := read_listener(listeners[i.clone()].clone(), where.clone())
+        if e != noerr { return e }
+        p1, f := values::new_name(doors, l.name.clone(), where.clone() + "name")
+        if f != noerr { return f }
+        # Otherwise anybody could claim to be anybody.
+        if l.introduced && c.proxies.len() == 0 {
+            return values::wrong(where + "proxy_protocol",
+                    "needs clients.proxies, the addresses that it may come from")
+        }
+        if l.tls && c.secure < 0 { c.secure = i.clone() }
+        if !l.tls && c.plain < 0 { c.plain = i.clone() }
+        p2, g := values::new_name(&mut places, l.address.clone(), where + "address")
+        if g != noerr { return g }
+        c.listeners.push(l)
+    }
+    return noerr
+}
+
+# Reads the certificates, with those in old at hand.
+func read_certificates(
+    c:     &mut config::Config,
+    doc:   json,
+    doors: &map<str, int>,
+    old:   &list<keys::KeyPair>
+) err {
+    certs, e10 := values::items(doc.clone(), "certificates", "")
+    if e10 != noerr { return e10 }
+    table := p256::Tables{native: [], plain: []}
+    if certs.len() > 0 { table = if old.len() > 0 { old[0].table.clone() } else { p256::tables() } }
+    known := map<str, keys::KeyPair>{}
+    for pair in old.clone() { known.put(pair.mark.clone(), pair) }
+    for i := 0; i < certs.len(); i = i + 1 {
+        pair, e := read_certificate(certs[i.clone()].clone(), table.clone(), &known,
+                "certificates[" +
+                i.to_str() + "].")
+        if e != noerr { return e }
+        c.certs.push(pair)
+        named, f := values::texts(certs[i.clone()].clone(), "listeners", [], "certificates[" +
+                i.to_str() +
+                "].")
+        if f != noerr { return f }
+        at: list<int>
+        for name in named {
+            door := values::index_of(doors, name.clone())
+            if door < 0 {
+                return values::wrong("certificates[" + i.to_str() + "].listeners",
+                        "there is no listener \"" + name + "\"")
+            }
+            at.push(door)
+        }
+        c.certs_at.push(at)
+    }
+    # An empty list says that there are none for now, and refuses every handshake.
+    if c.secure >= 0 && c.certs.len() == 0 && !json::obj_get(doc, "certificates").is_some {
+        return values::wrong("certificates", "https needs at least one")
+    }
+    return noerr
+}
+
+# Reads everything in doc into c.
+func read(c: &mut config::Config, doc: json, old: &list<keys::KeyPair>) err {
+    e1 := values::check_known(doc.clone(), ["listeners", "certificates", "services", "routes",
+            "limits",
+            "timeouts", "admin", "log", "clients"], "")
+    if e1 != noerr { return e1 }
+    e2 := read_limits(c, doc.clone())
+    if e2 != noerr { return e2 }
+    e3 := read_surroundings(c, doc.clone())
+    if e3 != noerr { return e3 }
+
+    doors := map<str, int>{}
+    e9    := read_listeners(c, doc.clone(), &mut doors)
+    if e9 != noerr { return e9 }
+    e10 := read_certificates(c, doc.clone(), &doors, old)
+    if e10 != noerr { return e10 }
+
+    services := map<str, int>{}
+    trusts   := map<str, x509::Trust>{}
+    group, is_table := values::entries(values::table_in(doc.clone(), "services"))
+    if !is_table { return values::wrong("services", "want a table") }
+    for item in group {
+        name := item.0.clone()
+        s, e := service_reader::read_service(name.clone(), item.1.clone(), &mut trusts,
+                "services." + name.clone() +
+                ".")
+        if e != noerr { return e }
+        place, f := values::new_name(&mut services, name, "services")
+        if f != noerr { return f }
+        c.services.push(s)
+    }
+    routes, e11 := values::items(doc.clone(), "routes", "")
+    if e11 != noerr { return e11 }
+    if routes.len() == 0 && !json::obj_get(doc.clone(), "routes").is_some {
+        return values::wrong("routes", "want at least one")
+    }
+    names := map<str, int>{}
+    for i := 0; i < routes.len(); i = i + 1 {
+        e := rule_reader::read_route(c, routes[i.clone()].clone(), &mut names, &services, &doors,
+                "routes[" +
+                i.to_str() + "].")
+        if e != noerr { return e }
+    }
+    route::table_done(&mut c.table)
+    return noerr
+}
+
+# Reads a configuration, as TOML or as JSON.
+func parse(source: str, is_toml: bool) (config::Config, err) { return parse_after(source, is_toml, []) }
+
+# The same, after a configuration that had these certificates.
+func parse_after(source: str, is_toml: bool, old: list<keys::KeyPair>) (config::Config, err) {
+    doc := json.jnull
+    if is_toml {
+        got, problem := toml::parse(source)
+        if problem != noerr { return config::empty(), error("config: %s", problem.to_str()) }
+        doc = got
+    } else {
+        got, problem := json::parse(source)
+        if problem != noerr { return config::empty(), error("config: not valid JSON: %s", problem.to_str()) }
+        doc = got
+    }
+    c := config::empty()
+    e := read(&mut c, doc, &old)
+    if e != noerr { return config::empty(), e }
+    return c, noerr
+}
+
+# Reads a file after a configuration that had these certificates. Its name says what is in it.
+func load(path: str, old: list<keys::KeyPair>) (config::Config, err) {
+    is_toml := str::ends_with(path.clone(), ".toml")
+    if !is_toml && !str::ends_with(path.clone(), ".json") {
+        return config::empty(), error("config: %s: want a .toml or .json file", path)
+    }
+    source, problem := os::read_file(path.clone())
+    if problem != noerr {
+        return config::empty(), error("config: cannot read %s: %s", path, problem.to_str())
+    }
+    return parse_after(source, is_toml, old)
+}

@@ -1,0 +1,244 @@
+import std/bytes
+import std/encoding/json
+import std/os
+import std/str
+import std/strconv
+import std/time
+
+import http/http1
+import tls/tlsclient
+import tls/x509
+
+# Asking the Kubernetes API, from inside a pod: one request for each connection.
+
+struct Api {
+    host:    str,
+    port:    int,
+    trusted: list<x509::Trust>,
+    # The file with our token, which Kubernetes replaces every hour or so.
+    token: str,
+}
+
+# An answer whose body is still to come.
+struct Reply {
+    conn:   tlsclient::Conn,
+    status: int,
+    # What is left of the body: its framing, how many bytes, and what has come of it.
+    framing:   int,
+    left:      int,
+    chunks:    http1::Chunks,
+    waiting:   list<byte>,
+    done_with: bool,
+}
+
+# One kind of object: the address of its list, and which of them we want.
+struct Kind {
+    name:  str,
+    path:  str,
+    query: str,
+    # Not every cluster knows these.
+    rare: bool,
+}
+
+func folder() str { return "/var/run/secrets/kubernetes.io/serviceaccount" }
+
+# Reads what every pod with a service account has. The address can be given instead, for tests.
+func from_service_account(at: str, from: str) (Api, err) {
+    none  := Api{host: "", port: 0, trusted: [], token: ""}
+    place := if from == "" { folder() } else { from }
+    host  := os::getenv_or("KUBERNETES_SERVICE_HOST", "")
+    text  := os::getenv_or("KUBERNETES_SERVICE_PORT", "443")
+    if at != "" {
+        colon := str::last_index_of(at.clone(), ":")
+        if colon < 1 { return none, error("kube: want the API as an address and a port") }
+        host = at.slice(0, colon.clone())
+        text = at.slice(colon + 1, at.len())
+    }
+    if host == "" {
+        return none,
+                error("kube: no KUBERNETES_SERVICE_HOST: this has to run in a pod with a service account")
+    }
+    port, e1 := strconv::atoi(text)
+    if e1 != noerr { return none, error("kube: bad port of the API") }
+    pem, e2 := os::read_file(place.clone() + "/ca.crt")
+    if e2 != noerr { return none, error("kube: cannot read %s/ca.crt: %s", place, e2.to_str()) }
+    trusted, e3 := x509::trust(pem)
+    if e3 != noerr { return none, e3 }
+    return Api{host: host, port: port, trusted: [trusted], token: place + "/token"}, noerr
+}
+
+# Sends a request and reads the answer's head. body is JSON, or empty.
+func send_request(api: &Api, method: str, target: str, kind: str, body: str) (Reply, err) {
+    token, e1 := os::read_file(api.token.clone())
+    empty := Reply{conn: tlsclient::nowhere(), status: 0, framing: 0, left: 0,
+            chunks: http1::chunks_new(), waiting: [], done_with: true}
+    if e1 != noerr { return empty, error("kube: cannot read %s: %s", api.token.clone(), e1.to_str()) }
+    conn, e2 := tlsclient::connect(api.host.clone(), api.port.clone(), api.host.clone(),
+            &api.trusted[0], false, 10000)
+    if e2 != noerr { return empty, error("kube: cannot connect to the API: %s", e2.to_str()) }
+    nl := http1::crlf()
+    host := if str::contains(api.host.clone(), ":") { "[" + api.host.clone() + "]" } else { api.host.clone() }
+    text := method + " " + target + " HTTP/1.1" + nl + "Host: " + host + ":" + api.port.to_str() +
+            nl +
+            "Authorization: Bearer " + str::trim(token) + nl + "Accept: application/json" + nl +
+            "User-Agent: pleb-gateway" + nl + "Connection: close" + nl
+    if body != "" {
+        text = text + "Content-Type: " + kind + nl + "Content-Length: " +
+                body.bytes().len().to_str() + nl
+    }
+    data := (text + nl + body).bytes()
+    e3   := tlsclient::write(&mut conn, &data)
+    if e3 != noerr { return empty, close_failed(conn, e3) }
+    words := http1::words()
+    buf: list<byte>
+    for {
+        end := http1::head_end(&buf, 0, &words)
+        if end > 0 {
+            h := http1::parse_response(&buf, end.clone(), false, &words)
+            if h.bad != 0 { return empty, close_failed(conn, error("kube: malformed answer from the API")) }
+            if h.status < 200 {
+                buf = buf.slice(end, buf.len())
+                continue
+            }
+            return Reply{conn: conn, status: h.status, framing: h.framing.clone(), left: h.size,
+                    chunks: http1::chunks_new(), waiting: buf.slice(end, buf.len()),
+                    done_with: h.framing == http1::no_body()},
+                    noerr
+        }
+        if buf.len() > 65536 {
+            return empty, close_failed(conn, error("kube: malformed answer from the API"))
+        }
+        more, e4 := tlsclient::read(&mut conn, 30000)
+        if e4 != noerr { return empty, close_failed(conn, e4) }
+        if more.len() == 0 { return empty, close_failed(conn, error("kube: no answer from the API")) }
+        http1::append_all(&mut buf, &more)
+    }
+}
+
+# Closes a connection because of a problem, and returns that.
+func close_failed(conn: tlsclient::Conn, why: err) err {
+    problem := tlsclient::close(&mut conn)
+    if problem != noerr { return why }
+    return why
+}
+
+# Returns the next piece of the body, or nothing at its end. Fails after wait milliseconds without any.
+func read_more(r: &mut Reply, wait: int) (list<byte>, err) {
+    for !r.done_with {
+        if r.waiting.len() == 0 {
+            data, e1 := tlsclient::read(&mut r.conn, wait.clone())
+            if e1 != noerr { return [], e1 }
+            if data.len() == 0 {
+                r.done_with = true
+                if r.framing == http1::until_close() { return [], noerr }
+                return [], error("kube: the answer from the API was cut short")
+            }
+            r.waiting = data
+        }
+        data := r.waiting.clone()
+        r.waiting = []
+        if r.framing == http1::by_chunks() {
+            out, used, last, e2 := http1::chunk_feed(&mut r.chunks, &data)
+            if e2 != noerr { return [], e2 }
+            if last { r.done_with = true }
+            if out.len() > 0 { return out, noerr }
+            continue
+        }
+        if r.framing == http1::by_length() {
+            r.left = r.left - data.len()
+            if r.left <= 0 { r.done_with = true }
+        }
+        return data, noerr
+    }
+    return [], noerr
+}
+
+func close(r: &mut Reply) err { return tlsclient::close(&mut r.conn) }
+
+# Sends a request and returns the status and the whole answer.
+func call(api: &Api, method: str, target: str, kind: str, body: str) (int, str, err) {
+    r, e1 := send_request(api, method, target, kind, body)
+    if e1 != noerr { return 0, "", e1 }
+    all: list<byte>
+    for {
+        data, e2 := read_more(&mut r, 30000)
+        if e2 != noerr { return 0, "", close_failed(r.conn, e2) }
+        if data.len() == 0 { break }
+        http1::append_all(&mut all, &data)
+    }
+    e3 := close(&mut r)
+    if e3 != noerr { return 0, "", e3 }
+    text, e4 := bytes::to_str(all)
+    if e4 != noerr { return 0, "", error("kube: malformed answer from the API") }
+    return r.status, text, noerr
+}
+
+# The value at a path of names in an object, or null.
+func value_at(value: json, path: list<str>) json {
+    now := value
+    for name in path {
+        found := json::obj_get(now, name)
+        if found.is_some { now = found.value } else { return json.jnull }
+    }
+    return now
+}
+
+func text_at(value: json, path: list<str>) str {
+    found := json::as_str(value_at(value, path))
+    if found.is_some { return found.value }
+    return ""
+}
+
+func number_at(value: json, path: list<str>) int {
+    found := json::as_int(value_at(value, path))
+    if found.is_some { return found.value }
+    return 0
+}
+
+func list_at(value: json, path: list<str>) list<json> {
+    found := json::as_arr(value_at(value, path))
+    if found.is_some { return found.value }
+    return []
+}
+
+# Says what the API answered in place of what we asked for.
+func refusal(what: str, status: int, body: str) str {
+    why := body.clone()
+    parsed, e := json::parse(body.clone())
+    if e == noerr { why = text_at(parsed, ["message"]) }
+    if why.len() > 300 { why = why.slice(0, 300) }
+    return what + ": the API says " + status.to_str() + ": " + why
+}
+
+func refused(what: str, status: int, body: str) err { return error("kube: %s", refusal(what, status, body)) }
+
+# Returns all objects of a kind, and the version that they are of.
+func list_all(api: &Api, k: &Kind) (list<json>, str, err) {
+    out: list<json>
+    next := ""
+    for {
+        target := k.path.clone() + "?limit=500" + k.query.clone() + (if next != "" { "&continue=" + next.clone() } else { "" })
+        status, body, e1 := call(api, "GET", target, "", "")
+        if e1 != noerr { return [], "", e1 }
+        if status != 200 { return [], "", refused("listing " + k.name.clone(), status, body) }
+        page, e2 := json::parse(body)
+        if e2 != noerr { return [], "", error("kube: malformed list of %s", k.name.clone()) }
+        for item in list_at(page.clone(), ["items"]) { out.push(item) }
+        next = text_at(page.clone(), ["metadata", "continue"])
+        if next == "" { return out, text_at(page, ["metadata", "resourceVersion"]), noerr }
+    }
+}
+
+# Starts to watch a kind from a version on. Kubernetes ends each watch after two minutes.
+func watch(api: &Api, k: &Kind, version: str) (Reply, err) {
+    target := k.path.clone() +
+            "?watch=1&allowWatchBookmarks=true&timeoutSeconds=120&resourceVersion=" + version +
+            k.query.clone()
+    r, e1 := send_request(api, "GET", target, "", "")
+    if e1 != noerr { return r, e1 }
+    if r.status == 200 { return r, noerr }
+    status := r.status.clone()
+    e2     := close(&mut r)
+    if e2 != noerr { return r, e2 }
+    return r, error("kube: watching %s: the API says %s", k.name.clone(), status.to_str())
+}

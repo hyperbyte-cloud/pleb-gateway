@@ -1,0 +1,690 @@
+import std/bytes
+import std/math/bits
+import std/str
+import std/strconv
+
+# HTTP/1.0 and 1.1 messages (RFC 9112), read and written as bytes.
+#
+# A head is read in one pass that checks every byte and notes what each line is. The head for the other side is
+# then put together from ranges of the old one, so nothing is copied that need not be, and bytes that are not
+# text pass through unchanged.
+
+# What a header line is to us. All but other are read, dropped or replaced.
+const other      = 0
+const dropped    = 1
+const host       = 2
+const connection = 3
+const length     = 4
+const coding     = 5
+const expect     = 6
+const forwarded  = 7
+const upgrade    = 8
+
+# A head that has been read. Positions are in the buffer that it was read from.
+struct Head {
+    # 0, or the status to answer with because of what is wrong with it.
+    bad: int,
+    # Where the header lines begin, and where the empty line after them does.
+    first: int,
+    stop:  int,
+    # Start, end without CRLF, and kind of each line that is not of the kind other.
+    special: list<int>,
+    # of a request
+    method_end: int,
+    target:     int,
+    target_end: int,
+    host:       int,
+    host_end:   int,
+    is_head:    bool,
+    repeatable: bool,
+    expects:    bool,
+    # of a response
+    status: int,
+    # of both
+    minor:      int,
+    framing:    int,
+    size:       int,
+    keep_alive: bool,
+    # Connection names headers besides its usual words.
+    named: bool,
+    # A request that asks for a WebSocket, or an answer that agrees to one.
+    websocket: bool,
+}
+
+# Where a chunked body stands. stage is 0 in a size line, 1 in data, 2 in the line end after it, and 3 in
+# the trailers.
+struct Chunks {
+    stage:    int,
+    left:     int,
+    line:     list<byte>,
+    trailers: int,
+}
+
+# What a rule changes in the headers of a message: lines that go, by name in lower case, and lines to put in.
+struct Changes {
+    drop: list<list<byte>>,
+    more: list<byte>,
+}
+
+# Words that heads are compared with, in lower case, or made of. Made once.
+struct Words {
+    # Which bytes may be in a token, and which in a header's value or a target.
+    token:   list<byte>,
+    text:    list<byte>,
+    visible: list<byte>,
+    # The headers that we know, by the length of their names.
+    names:             list<list<(list<byte>, int)>>,
+    end_of_head:       list<byte>,
+    close:             list<byte>,
+    keep_alive:        list<byte>,
+    chunked:           list<byte>,
+    upgrade:           list<byte>,
+    websocket:         list<byte>,
+    switching:         list<byte>,
+    go_on:             list<byte>,
+    http:              list<byte>,
+    version:           list<byte>,
+    host:              list<byte>,
+    content_length:    list<byte>,
+    transfer_encoding: list<byte>,
+    connection_close:  list<byte>,
+    connection_keep:   list<byte>,
+    # Around a client's address, for the backend.
+    client:     list<byte>,
+    behind:     list<byte>,
+    over_http:  list<byte>,
+    over_https: list<byte>,
+}
+
+# How a body's end is found: there is none, after a length, chunked, or at the connection's end.
+func no_body() int { return 0 }
+func by_length() int { return 1 }
+func by_chunks() int { return 2 }
+func until_close() int { return 3 }
+
+func crlf() str { return str::cr() + str::newline() }
+
+# Tells whether a byte may be in a method or a header name (RFC 9110 section 5.6.2).
+func token_byte(b: int) bool {
+    if b >= 97 && b <= 122 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 48 && b <= 57 { return true }
+    return b == 33 || (b >= 35 && b <= 39) || b == 42 || b == 43 || b == 45 || b == 46 || b == 94 ||
+            b == 95 || b == 96 || b == 124 || b == 126
+}
+
+func words() Words {
+    token: list<byte>
+    text: list<byte>
+    visible: list<byte>
+    names: list<list<(list<byte>, int)>>
+    for i := 0; i < 256; i = i + 1 {
+        token.push(if token_byte(i.clone()) { 0x01 } else { 0x00 })
+        text.push(if i == 9 || (i >= 32 && i != 127) { 0x01 } else { 0x00 })
+        visible.push(if i > 32 && i != 127 { 0x01 } else { 0x00 })
+    }
+    for i := 0; i < 18; i = i + 1 { names.push([]) }
+    for item in [("host", host), ("connection", connection), ("content-length", length),
+            ("transfer-encoding", coding), ("expect", expect), ("x-forwarded-for", forwarded),
+            ("x-forwarded-proto", forwarded), ("x-forwarded-host", forwarded), ("te", dropped),
+            ("trailer", dropped), ("upgrade", upgrade), ("keep-alive", dropped),
+            ("proxy-connection", dropped), ("x-real-ip", forwarded), ("forwarded", forwarded),
+            # Programs that get headers as variables can't tell these from the real ones.
+            ("x_forwarded_for", forwarded), ("x_forwarded-for", forwarded), ("x-forwarded_for",
+            forwarded),
+            ("x_forwarded_proto", forwarded), ("x_forwarded-proto", forwarded),
+            ("x-forwarded_proto", forwarded),
+            ("x_forwarded_host", forwarded), ("x_forwarded-host", forwarded), ("x-forwarded_host",
+            forwarded),
+            ("x_real_ip", forwarded), ("x_real-ip", forwarded), ("x-real_ip", forwarded)] {
+        name := item.0.bytes()
+        names[name.len()].push((name, item.1))
+    }
+    return Words{token: token, text: text, visible: visible, names: names, end_of_head: (crlf() +
+            crlf()).bytes(),
+            close: "close".bytes(), keep_alive: "keep-alive".bytes(), chunked: "chunked".bytes(),
+            upgrade: "upgrade".bytes(), websocket: "websocket".bytes(),
+            switching: ("Connection: Upgrade" + crlf() + "Upgrade: websocket" + crlf()).bytes(),
+            go_on: "100-continue".bytes(), http: "http://".bytes(), version: "http/1.".bytes(),
+            host: "Host: ".bytes(), content_length: "Content-Length: ".bytes(),
+            transfer_encoding: ("Transfer-Encoding: chunked" + crlf()).bytes(),
+            connection_close: ("Connection: close" + crlf() + crlf()).bytes(),
+            connection_keep: ("Connection: keep-alive" + crlf() + crlf()).bytes(),
+            client: "X-Real-IP: ".bytes(),
+            behind: (crlf() + "X-Forwarded-For: ").bytes(),
+            over_http: (crlf() + "X-Forwarded-Proto: http" + crlf() + "X-Forwarded-Host: ").bytes(),
+            over_https: (crlf() + "X-Forwarded-Proto: https" + crlf() +
+            "X-Forwarded-Host: ").bytes()}
+}
+
+# Returns where the first head in data ends, or -1. The caller has looked at data[0..from] before.
+func head_end(data: &list<byte>, from: int, w: &Words) int {
+    at := bytes::index_from(data, &w.end_of_head, if from > 3 { from - 3 } else { 0 })
+    return if at < 0 { -1 } else { at + 4 }
+}
+
+# Tells whether data[from..to] is word, which is in lower case, in any case.
+func is_word(data: &list<byte>, from: int, to: int, word: &list<byte>) bool {
+    return to - from == word.len() && bytes::word_at(data, from.clone(), word)
+}
+
+# Returns the kind of the header with the name data[from..to].
+func kind_of(data: &list<byte>, from: int, to: int, w: &Words) int {
+    n := to - from
+    if n >= w.names.len() { return other }
+    for i := 0; i < w.names[n].len(); i = i + 1 {
+        if bytes::word_at(data, from.clone(), &w.names[n][i].0) { return w.names[n][i].1.clone() }
+    }
+    return other
+}
+
+# Tells whether a header, by name in lower case, is one that we read, drop or write.
+func is_ours(name: &list<byte>, w: &Words) bool { return kind_of(name, 0, name.len(), w) != other }
+
+func blank(b: byte) bool { return b == 0x20 || b == 0x09 }
+
+# Reads data[from..to] as a plain decimal number, or returns -1.
+func decimal(data: &list<byte>, from: int, to: int) int {
+    if to <= from || to - from > 18 { return -1 }
+    v := 0
+    for i := from; i < to; i = i + 1 {
+        b := bits::byte_to_int(data[i].clone())
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + b - 48
+    }
+    return v
+}
+
+func no_changes() Changes { return Changes{drop: [], more: []} }
+
+func no_head(bad: int) Head {
+    return Head{bad: bad, first: 0, stop: 0, special: [], method_end: 0, target: 0, target_end: 0,
+            host: 0, host_end: -1,
+            is_head: false, repeatable: false, expects: false, status: 0, minor: 1,
+            framing: no_body(),
+            size: 0, keep_alive: false, named: false, websocket: false}
+}
+
+# Reads the header lines from pos to the empty line at end - 2. h has the version. bad is the status for
+# malformed ones.
+func read_lines(h: &mut Head, data: &list<byte>, pos: int, end: int, bad: int, w: &Words) {
+    special: list<int>
+    h.first = pos.clone()
+    lengths := 0
+    codings := 0
+    hosts   := 0
+    closes  := false
+    keeps   := false
+    # How many Upgrade headers there are, whether all say websocket, and whether Connection names them.
+    upgrades := 0
+    sockets  := true
+    switches := false
+    stop     := end - 2
+    for pos < stop {
+        start := pos.clone()
+        pos = bytes::skip(data, pos.clone(), &w.token)
+        # This refuses folded lines and spaces in front of the colon too.
+        if pos == start || data[pos] != 0x3a {
+            h.bad = bad
+            return
+        }
+        colon := pos.clone()
+        pos = bytes::skip(data, pos.clone() + 1, &w.text)
+        if data[pos] != 0x0d || data[pos + 1] != 0x0a {
+            h.bad = bad
+            return
+        }
+        kind := kind_of(data, start.clone(), colon.clone(), w)
+        if kind != other {
+            special.push(start.clone())
+            special.push(pos.clone())
+            special.push(kind.clone())
+            from := colon + 1
+            to   := pos.clone()
+            for from < to && blank(data[from].clone()) { from = from + 1 }
+            for to > from && blank(data[to - 1].clone()) { to = to - 1 }
+            if kind == length {
+                size := decimal(data, from.clone(), to.clone())
+                lengths = lengths + 1
+                if size < 0 || (lengths > 1 && size != h.size) {
+                    h.bad = bad
+                    return
+                }
+                h.size = size
+            } else if kind == coding {
+                codings = codings + 1
+                if codings > 1 || !is_word(data, from.clone(), to.clone(), &w.chunked) {
+                    h.bad = if bad == 400 && codings == 1 { 501 } else { bad }
+                    return
+                }
+            } else if kind == host {
+                hosts = hosts + 1
+                h.host = from
+                h.host_end = to
+            } else if kind == expect {
+                h.expects = is_word(data, from.clone(), to.clone(), &w.go_on)
+            } else if kind == upgrade {
+                upgrades = upgrades + 1
+                if !is_word(data, from.clone(), to.clone(), &w.websocket) { sockets = false }
+            } else if kind == connection {
+                # A list of words with commas between them.
+                for from <= to {
+                    word := from.clone()
+                    for from.clone() < to && data[from] != 0x2c { from = from + 1 }
+                    last := from.clone()
+                    for word < last && blank(data[word].clone()) { word = word + 1 }
+                    for last > word && blank(data[last - 1].clone()) { last = last - 1 }
+                    if is_word(data, word.clone(), last.clone(), &w.close) { closes = true } else if is_word(data, word.clone(), last.clone(),
+                            &w.keep_alive) { keeps = true } else if is_word(data, word.clone(), last.clone(), &w.upgrade) { switches = true } else if last > word { h.named = true }
+                    from = from.clone() + 1
+                }
+            }
+        }
+        pos = pos.clone() + 2
+    }
+    h.special = special
+    h.stop = stop
+    h.websocket = upgrades == 1 && sockets && switches && h.minor == 1
+    h.keep_alive = !closes && (h.minor == 1 || keeps)
+    if codings > 0 { h.framing = by_chunks() } else if lengths > 0 { h.framing = by_length() }
+    # A request must have one length, and one Host. A response that has both lengths is chunked.
+    if bad == 400 && (lengths > 1 || (codings > 0 && (lengths > 0 || h.minor == 0)) || hosts > 1 ||
+            (hosts == 0 && h.minor == 1)) { h.bad = 400 }
+}
+
+# Reads the version at data[pos..], which is HTTP/1.0 or HTTP/1.1, and returns the last digit, or -1.
+func version(data: &list<byte>, pos: int, w: &Words) int {
+    if pos + 8 > data.len() || !is_word(data, pos.clone(), pos + 7, &w.version) { return -1 }
+    # Its letters are capitals.
+    if data[pos] != 0x48 || data[pos + 1] != 0x54 || data[pos + 2] != 0x54 || data[pos + 3] !=
+            0x50 {
+        return -1
+    }
+    if data[pos + 7] == 0x31 { return 1 }
+    return if data[pos + 7] == 0x30 { 0 } else { -1 }
+}
+
+# Reads a request's head, which is data[0..end].
+func parse_request(data: &list<byte>, end: int, w: &Words) Head {
+    pos := bytes::skip(data, 0, &w.token)
+    if pos == 0 || data[pos] != 0x20 { return no_head(400) }
+    h := no_head(0)
+    h.method_end = pos.clone()
+    pos = pos.clone() + 1
+    h.target = pos.clone()
+    pos = bytes::skip(data, pos.clone(), &w.visible)
+    h.target_end = pos.clone()
+    if data[pos.clone()] != 0x20 { return no_head(400) }
+    h.minor = version(data, pos + 1, w)
+    if h.minor < 0 || data[pos + 9] != 0x0d || data[pos + 10] != 0x0a { return no_head(400) }
+    first := data[0].clone()
+    n     := h.method_end.clone()
+    # GET, HEAD and OPTIONS may be sent twice.
+    if n == 3 && first == 0x47 && data[1] == 0x45 && data[2] == 0x54 { h.repeatable = true }
+    if n == 4 && first == 0x48 && data[1] == 0x45 && data[2] == 0x41 && data[3] == 0x44 {
+        h.repeatable = true
+        h.is_head = true
+    }
+    if n == 7 && first == 0x4f && data[1] == 0x50 && data[2] == 0x54 { h.repeatable = true }
+    # CONNECT asks for a tunnel, not for a page.
+    if n == 7 && first == 0x43 && data[1] == 0x4f && data[2] == 0x4e && data[3] == 0x4e {
+        return no_head(400)
+    }
+    read_lines(&mut h, data, pos + 11, end.clone(), 400, w)
+    if h.bad != 0 { return no_head(h.bad.clone()) }
+    if h.framing == by_length() && h.size == 0 { h.framing = no_body() }
+    if n != 3 || !h.repeatable || h.framing != no_body() { h.websocket = false }
+    if data[h.target.clone()] != 0x2f {
+        if h.target + 7 < h.target_end {
+            if is_word(data, h.target.clone(), h.target + 7, &w.http) {
+                # The absolute form: its host replaces Host.
+                from  := h.target + 7
+                slash := from.clone()
+                for slash < h.target_end && data[slash] != 0x2f { slash = slash + 1 }
+                if slash.clone() == from || slash == h.target_end { return no_head(400) }
+                h.host = from
+                h.host_end = slash.clone()
+                h.target = slash.clone()
+                return h
+            }
+        }
+        # OPTIONS * is the only other.
+        if data[h.target.clone()] != 0x2a || h.target_end != h.target + 1 || n != 7 { return no_head(400) }
+    }
+    return h
+}
+
+# Reads the head of a response, which is data[0..end], to a request whose method was HEAD if is_head.
+func parse_response(data: &list<byte>, end: int, is_head: bool, w: &Words) Head {
+    h := no_head(0)
+    h.minor = version(data, 0, w)
+    if h.minor < 0 || end < 17 || data[8] != 0x20 { return no_head(502) }
+    h.status = decimal(data, 9, 12)
+    if h.status < 100 || (data[12] != 0x20 && data[12] != 0x0d) { return no_head(502) }
+    pos := 12
+    pos = bytes::skip(data, pos.clone(), &w.text)
+    if data[pos] != 0x0d || data[pos + 1] != 0x0a { return no_head(502) }
+    h.target_end = pos.clone()
+    h.framing = until_close()
+    read_lines(&mut h, data, pos.clone() + 2, end.clone(), 502, w)
+    if h.bad != 0 { return no_head(502) }
+    if is_head || h.status < 200 || h.status == 204 || h.status == 304 { h.framing = no_body() }
+    return h
+}
+
+# Tells whether a Connection header names the header data[from..to].
+func names_it(h: &Head, data: &list<byte>, from: int, to: int) bool {
+    name := data.slice(from.clone(), to.clone())
+    for i := 0; i < name.len(); i = i + 1 {
+        b := bits::byte_to_int(name[i.clone()].clone())
+        if b >= 65 && b <= 90 { name[i] = bits::low_byte(b + 32) }
+    }
+    for i := 0; i < h.special.len(); i = i + 3 {
+        if h.special[i + 2] != connection { continue }
+        # After "connection:".
+        word := h.special[i] + 11
+        stop := h.special[i + 1].clone()
+        for word < stop {
+            last := word.clone()
+            for last < stop && data[last] != 0x2c { last = last + 1 }
+            next := last + 1
+            for word.clone() < last && blank(data[word].clone()) { word = word + 1 }
+            for last > word && blank(data[last - 1].clone()) { last = last - 1 }
+            if is_word(data, word.clone(), last.clone(), &name) { return true }
+            word = next
+        }
+    }
+    return false
+}
+
+# Tells whether the header with the name data[from..to] is in a list of names.
+func is_listed(names: &list<list<byte>>, data: &list<byte>, from: int, to: int) bool {
+    for i := 0; i < names.len(); i = i + 1 {
+        if is_word(data, from.clone(), to.clone(), &names[i]) { return true }
+    }
+    return false
+}
+
+# Reads the header line that starts at pos, in a head that was found to be good. Returns where its colon is and
+# where it ends.
+func line_at(data: &list<byte>, pos: int, w: &Words) (int, int) {
+    colon := bytes::skip(data, pos, &w.token)
+    return colon.clone(), bytes::skip(data, colon + 1, &w.text)
+}
+
+# Appends the lines of a head that are for the other side as they are: those of the kinds other and also, without
+# the ones that drop names.
+func pass_lines(
+    out:  &mut list<byte>,
+    h:    &Head,
+    data: &list<byte>,
+    also: int,
+    drop: &list<list<byte>>,
+    w:    &Words
+) {
+    if h.named || drop.len() > 0 {
+        # Somebody named headers, so each has to be looked at.
+        pos := h.first.clone()
+        for pos < h.stop {
+            colon, end := line_at(data, pos.clone(), w)
+            kind := kind_of(data, pos.clone(), colon.clone(), w)
+            if (kind == other || kind == also) && !names_it(h, data, pos.clone(), colon.clone()) &&
+                    !is_listed(drop, data, pos.clone(), colon) {
+                bytes::append(out, data, pos, end.clone() + 2)
+            }
+            pos = end + 2
+        }
+        return
+    }
+    # What is between the lines that don't pass goes in one piece.
+    from := h.first.clone()
+    for i := 0; i < h.special.len(); i = i + 3 {
+        if h.special[i + 2] == also { continue }
+        if h.special[i] > from { bytes::append(out, data, from.clone(), h.special[i].clone()) }
+        from = h.special[i + 1] + 2
+    }
+    if h.stop > from { bytes::append(out, data, from.clone(), h.stop.clone()) }
+}
+
+func append_all(out: &mut list<byte>, data: &list<byte>) { bytes::append(out, data, 0, data.len()) }
+
+# Appends the header that frames a body. A body that ends with the connection has none.
+func frame(out: &mut list<byte>, framing: int, size: int, w: &Words) {
+    if framing == by_length() {
+        append_all(out, &w.content_length)
+        digits := (size.to_str() + crlf()).bytes()
+        append_all(out, &digits)
+    }
+    if framing == by_chunks() { append_all(out, &w.transfer_encoding) }
+}
+
+# Writes a request's head for the backend. target and host replace those of the request if they are not empty.
+# about is what we say of the client: see about_client.
+func request_head(
+    h:       &Head,
+    data:    &list<byte>,
+    target:  &list<byte>,
+    host:    &list<byte>,
+    changes: &Changes,
+    about:   &list<byte>,
+    w:       &Words
+) list<byte> {
+    out: list<byte>
+    bytes::append(&mut out, data, 0, h.method_end + 1)
+    if target.len() > 0 { append_all(&mut out, target) } else {
+        bytes::append(&mut out, data, h.target.clone(), h.target_end.clone())
+    }
+    space: list<byte> = [0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31, 0x2e, 0x31, 0x0d, 0x0a]
+    append_all(&mut out, &space)
+    append_all(&mut out, &w.host)
+    if host.len() > 0 {
+        append_all(&mut out, host)
+    } else if h.host_end > h.host {
+        bytes::append(&mut out, data, h.host.clone(), h.host_end.clone())
+    }
+    bytes::append(&mut out, &space, 9, 11)
+    # Without a body, "Content-Length: 0" may still say so.
+    pass_lines(&mut out, h, data, if h.framing == no_body() { length } else { other }, &changes.drop, w)
+    append_all(&mut out, &changes.more)
+    frame(&mut out, h.framing.clone(), h.size.clone(), w)
+    if h.websocket { append_all(&mut out, &w.switching) }
+    append_all(&mut out, about)
+    if h.host_end > h.host { bytes::append(&mut out, data, h.host.clone(), h.host_end.clone()) }
+    bytes::append(&mut out, &w.end_of_head, 0, 4)
+    return out
+}
+
+# Writes what a login service gets to see of a request: its lines, and in others where it was to go.
+func question_head(
+    h:      &Head,
+    data:   &list<byte>,
+    path:   &list<byte>,
+    others: &list<byte>,
+    about:  &list<byte>,
+    w:      &Words
+) list<byte> {
+    out := "GET ".bytes()
+    append_all(&mut out, path)
+    rest := (" HTTP/1.1" + crlf()).bytes()
+    append_all(&mut out, &rest)
+    append_all(&mut out, &w.host)
+    if h.host_end > h.host { bytes::append(&mut out, data, h.host.clone(), h.host_end.clone()) }
+    bytes::append(&mut out, &w.end_of_head, 0, 2)
+    ours: list<list<byte>>
+    for name in ["x-original-url", "x-original-method", "x-forwarded-method", "x-forwarded-uri",
+            "x-auth-request-redirect"] { ours.push(name.bytes()) }
+    pass_lines(&mut out, h, data, other, &ours, w)
+    append_all(&mut out, others)
+    append_all(&mut out, about)
+    if h.host_end > h.host { bytes::append(&mut out, data, h.host.clone(), h.host_end.clone()) }
+    append_all(&mut out, &w.end_of_head)
+    return out
+}
+
+# Returns the headers that tell the backend about the client, up to where the host goes.
+func about_client(ip: &list<byte>, tls: bool, w: &Words) list<byte> {
+    out: list<byte>
+    append_all(&mut out, &w.client)
+    append_all(&mut out, ip)
+    append_all(&mut out, &w.behind)
+    append_all(&mut out, ip)
+    if tls { append_all(&mut out, &w.over_https) } else { append_all(&mut out, &w.over_http) }
+    return out
+}
+
+# Writes a response's head for the client, with the body framed as framing says.
+func response_head(
+    h:          &Head,
+    data:       &list<byte>,
+    keep_alive: bool,
+    framing:    int,
+    changes:    &Changes,
+    w:          &Words
+) list<byte> {
+    out: list<byte>
+    # The version is ours.
+    bytes::append(&mut out, data, 0, 7)
+    out.push(0x31)
+    bytes::append(&mut out, data, 8, h.target_end + 2)
+    # The answer to HEAD, and a 304, may say how long the body would have been. A length stays as it was.
+    says := framing == by_length() || (framing == no_body() && h.status >= 200 && h.status != 204)
+    pass_lines(&mut out, h, data, if says { length } else { other }, &changes.drop, w)
+    append_all(&mut out, &changes.more)
+    if framing == by_chunks() { append_all(&mut out, &w.transfer_encoding) }
+    if h.status == 101 {
+        append_all(&mut out, &w.switching)
+        out.push(0x0d)
+        out.push(0x0a)
+        return out
+    }
+    if keep_alive {
+        append_all(&mut out, &w.connection_keep)
+    } else {
+        append_all(&mut out, &w.connection_close)
+    }
+    return out
+}
+
+func chunks_new() Chunks { return Chunks{stage: 0, left: 0, line: [], trailers: 0} }
+
+# Reads the size at the start of a chunk's first line, or returns -1.
+func chunk_size(line: &list<byte>) int {
+    end := 0
+    for end < line.len() && line[end.clone()] != 0x3b { end = end + 1 }
+    if end == 0 || end > 15 { return -1 }
+    v := 0
+    for raw in line.slice(0, end) {
+        d := strconv::digit_value(bits::byte_to_int(raw))
+        if d < 0 || d > 15 { return -1 }
+        v = v * 16 + d
+    }
+    return v
+}
+
+# Takes the next part of a chunked body. Returns the payload in it, how much of data belongs to the body,
+# and whether the body is complete. Trailers are dropped.
+func chunk_feed(c: &mut Chunks, data: &list<byte>) (list<byte>, int, bool, err) {
+    out: list<byte>
+    pos := 0
+    for pos < data.len() {
+        if c.stage == 1 {
+            rest := data.len() - pos
+            take := if c.left < rest { c.left.clone() } else { rest }
+            bytes::append(&mut out, data, pos.clone(), pos.clone() + take.clone())
+            pos = pos + take.clone()
+            c.left = c.left - take
+            if c.left == 0 { c.stage = 2 }
+            continue
+        }
+        # Everything else is a line that ends in CRLF.
+        b := data[pos.clone()].clone()
+        pos = pos + 1
+        c.line.push(b.clone())
+        n := c.line.len()
+        if c.stage == 2 && n == 1 && b != 0x0d {
+            return [], pos, false, error("http: chunk longer than its size")
+        }
+        if n > 4096 { return [], pos, false, error("http: chunk line too long") }
+        if b != 0x0a {
+            if n > 1 && c.line[n - 2] == 0x0d { return [], pos, false, error("http: bare CR in chunks") }
+            continue
+        }
+        if n < 2 || c.line[n.clone() - 2] != 0x0d {
+            return [], pos, false, error("http: bare LF in chunks")
+        }
+        line := c.line.slice(0, n - 2)
+        c.line = []
+        if c.stage == 0 {
+            size := chunk_size(&line)
+            if size < 0 { return [], pos, false, error("http: bad chunk size") }
+            c.stage = if size == 0 { 3 } else { 1 }
+            c.left = size
+        } else if c.stage == 2 {
+            if line.len() != 0 { return [], pos, false, error("http: chunk longer than its size") }
+            c.stage = 0
+        } else {
+            if line.len() == 0 { return out, pos, true, noerr }
+            c.trailers = c.trailers + line.len()
+            if c.trailers > 16384 { return [], pos, false, error("http: trailers too long") }
+        }
+    }
+    return out, pos, false, noerr
+}
+
+# Wraps data as one chunk. An empty one would end the body, so there is none for it.
+func chunk(data: &list<byte>) list<byte> {
+    if data.len() == 0 { return [] }
+    digits := "0123456789abcdef"
+    size   := data.len()
+    hex    := ""
+    for size > 0 {
+        d := size % 16
+        hex = digits.slice(d.clone(), d + 1) + hex
+        size = size / 16
+    }
+    out := (hex + crlf()).bytes()
+    append_all(&mut out, data)
+    out.push(0x0d)
+    out.push(0x0a)
+    return out
+}
+
+func last_chunk() list<byte> { return ("0" + crlf() + crlf()).bytes() }
+
+# Whether data[from..to] is word, in capitals or not. word has none.
+func is_named(data: &list<byte>, from: int, to: int, word: str) bool {
+    want := word.bytes()
+    return to - from == want.len() && bytes::word_at(data, from, &want)
+}
+
+# Finds the value of a header. Returns where it begins and ends, or -1.
+func header_value(data: &list<byte>, h: &Head, name: str, w: &Words) (int, int) {
+    pos := h.first.clone()
+    for pos < h.stop {
+        colon, end := line_at(data, pos.clone(), w)
+        if is_named(data, pos, colon.clone(), name.clone()) {
+            from := colon + 1
+            for from < end && blank(data[from.clone()].clone()) { from = from + 1 }
+            for end > from && blank(data[end - 1].clone()) { end = end - 1 }
+            return from, end
+        }
+        pos = end + 2
+    }
+    return -1, -1
+}
+
+func starts_with(data: &list<byte>, word: &list<byte>) bool {
+    if data.len() < word.len() { return false }
+    for i := 0; i < word.len(); i = i + 1 {
+        if data[i.clone()] != word[i.clone()] { return false }
+    }
+    return true
+}
+
+func add_header(out: &mut list<byte>, name: str, value: &list<byte>) {
+    start := (name + ": ").bytes()
+    end   := crlf().bytes()
+    append_all(out, &start)
+    append_all(out, value)
+    append_all(out, &end)
+}

@@ -1,0 +1,212 @@
+import std/math/bits
+import std/strconv
+
+# IP addresses and networks: reading, comparing and writing them. An address is 16 bytes, with ::ffff: in front of an
+# IPv4 one, so that both kinds compare alike.
+
+struct Net {
+    start: list<byte>,
+    # How many bits of it count.
+    size: int,
+}
+
+func digit(b: byte) int { return strconv::digit_value(bits::byte_to_int(b)) }
+
+# Reads four numbers with dots, or returns nothing.
+func parse_ipv4(text: &list<byte>, from: int, to: int) list<byte> {
+    out: list<byte>
+    v      := 0
+    digits := 0
+    for i := from.clone(); i <= to; i = i + 1 {
+        if i == to || text[i.clone()] == 0x2e {
+            if digits == 0 || v > 255 { return [] }
+            out.push(bits::low_byte(v))
+            v = 0
+            digits = 0
+            continue
+        }
+        d := digit(text[i.clone()].clone())
+        # A leading zero could mean an octal number to somebody else.
+        if d < 0 || d > 9 || digits == 3 || (digits > 0 && v == 0) { return [] }
+        v = v * 10 + d
+        digits = digits + 1
+    }
+    return if out.len() == 4 { out } else { [] }
+}
+
+# Reads an address, or returns nothing.
+func parse_address(text: &list<byte>) list<byte> {
+    colons := 0
+    for b in text.clone() {
+        if b == 0x3a { colons = colons + 1 }
+    }
+    if colons == 0 {
+        four := parse_ipv4(text, 0, text.len())
+        if four.len() == 0 { return [] }
+        out: list<byte> = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff]
+        return out + four
+    }
+    if text.len() > 45 { return [] }
+    before: list<byte>
+    after: list<byte>
+    gap := false
+    pos := 0
+    if text.len() >= 2 && text[0] == 0x3a {
+        if text[1] != 0x3a { return [] }
+        gap = true
+        pos = 2
+    }
+    for pos < text.len() {
+        end := pos.clone()
+        dot := false
+        for end < text.len() && text[end.clone()] != 0x3a {
+            if text[end.clone()] == 0x2e { dot = true }
+            end = end + 1
+        }
+        group: list<byte>
+        if dot {
+            # An IPv4 address can only be the end.
+            if end != text.len() { return [] }
+            group = parse_ipv4(text, pos.clone(), end.clone())
+            if group.len() == 0 { return [] }
+        } else {
+            if end == pos || end - pos > 4 { return [] }
+            v := 0
+            for i := pos.clone(); i < end; i = i + 1 {
+                d := digit(text[i].clone())
+                if d < 0 || d > 15 { return [] }
+                v = v * 16 + d
+            }
+            group = [bits::low_byte(v.clone() / 256), bits::low_byte(v % 256)]
+        }
+        if gap { after = after + group } else { before = before + group }
+        if end == text.len() { break }
+        pos = end + 1
+        # A colon at the end has to be one of two.
+        if pos == text.len() { return [] }
+        if text[pos.clone()] == 0x3a {
+            if gap { return [] }
+            gap = true
+            pos = pos + 1
+        }
+    }
+    size := before.len() + after.len()
+    if gap {
+        if size > 14 { return [] }
+        for i := size; i < 16; i = i + 1 { before.push(0x00) }
+        return before + after
+    }
+    return if size == 16 { before } else { [] }
+}
+
+# Reads an address, or a network such as 10.0.0.0/8. Returns whether it is one.
+func parse_network(text: &list<byte>) (Net, bool) {
+    none  := Net{start: [], size: 0}
+    slash := 0
+    for slash < text.len() && text[slash.clone()] != 0x2f { slash = slash + 1 }
+    name  := text.slice(0, slash.clone())
+    start := parse_address(&name)
+    if start.len() == 0 { return none, false }
+    if slash == text.len() { return Net{start: start, size: 128}, true }
+    if slash + 1 == text.len() || text.len() - slash > 4 { return none, false }
+    n := 0
+    for b in text.slice(slash + 1, text.len()) {
+        d := digit(b)
+        if d < 0 || d > 9 { return none, false }
+        n = n * 10 + d
+    }
+    four := true
+    for b in name {
+        if b == 0x3a { four = false }
+    }
+    if n > (if four { 32 } else { 128 }) { return none, false }
+    return Net{start: start, size: if four { n + 96 } else { n }}, true
+}
+
+func is_inside(net: &Net, ip: &list<byte>) bool {
+    whole := net.size.clone() / 8
+    for i := 0; i < whole; i = i + 1 {
+        if net.start[i.clone()] != ip[i.clone()] { return false }
+    }
+    rest := net.size.clone() % 8
+    if rest == 0 { return true }
+    differ := bits::bit_xor(bits::byte_to_int(net.start[whole.clone()].clone()),
+            bits::byte_to_int(ip[whole.clone()].clone()))
+    return bits::shr(differ, 8 - rest) == 0
+}
+
+# Whether an address is in one of the networks. What is no address is in none.
+func contains(nets: &list<Net>, ip: &list<byte>) bool {
+    if ip.len() != 16 { return false }
+    for i := 0; i < nets.len(); i = i + 1 {
+        if is_inside(&nets[i.clone()], ip) { return true }
+    }
+    return false
+}
+
+# Writes an address the usual way (RFC 5952).
+func to_text(ip: &list<byte>) list<byte> {
+    mapped: list<byte> = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff]
+    out := ""
+    if ip.slice(0, 12) == mapped {
+        for i := 12; i < 16; i = i + 1 {
+            out = out + (if i > 12 { "." } else { "" }) + bits::byte_to_int(ip[i.clone()].clone()).to_str()
+        }
+        return out.bytes()
+    }
+    groups: list<int>
+    for i := 0; i < 16; i = i + 2 {
+        groups.push(bits::byte_to_int(ip[i.clone()].clone()) * 256 + bits::byte_to_int(ip[i +
+                1].clone()))
+    }
+    # The longest run of zeros, if there is more than one.
+    best := 0
+    size := 1
+    run  := 0
+    for i := 0; i < 8; i = i + 1 {
+        run = if groups[i.clone()] == 0 { run + 1 } else { 0 }
+        if run > size {
+            size = run.clone()
+            best = i - run + 1
+        }
+    }
+    if size == 1 { best = 8 }
+    digits := "0123456789abcdef"
+    for i := 0; i < 8; i = i + 1 {
+        if i == best {
+            out = out + (if i == 0 { "::" } else { ":" })
+            i = i + size - 1
+            continue
+        }
+        v    := groups[i.clone()].clone()
+        text := ""
+        for v > 0 || text == "" {
+            d := v.clone() % 16
+            text = digits.slice(d.clone(), d + 1) + text
+            v = v / 16
+        }
+        out = out + text + (if i < 7 { ":" } else { "" })
+    }
+    return out.bytes()
+}
+
+# Takes spaces off the ends, and a port, which some proxies add. Returns where the address begins and ends.
+func trimmed(data: &list<byte>, from: int, to: int) (int, int) {
+    for from < to && (data[from.clone()] == 0x20 || data[from.clone()] == 0x09) { from = from + 1 }
+    for to > from && (data[to - 1] == 0x20 || data[to - 1] == 0x09) { to = to - 1 }
+    if from < to && data[from.clone()] == 0x5b {
+        for i := from.clone(); i < to; i = i + 1 {
+            if data[i.clone()] == 0x5d { return from + 1, i }
+        }
+        return from, to
+    }
+    colon  := -1
+    colons := 0
+    for i := from.clone(); i < to; i = i + 1 {
+        if data[i.clone()] == 0x3a {
+            colons = colons + 1
+            colon = i.clone()
+        }
+    }
+    return from, if colons == 1 { colon } else { to }
+}

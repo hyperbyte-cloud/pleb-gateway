@@ -1,0 +1,112 @@
+import std/math/bits
+
+import base/addresses
+import http/http1
+
+# What proxies in front of us say about the client: in X-Forwarded-For, or with the PROXY protocol.
+
+# What a proxy said of how the client came to it.
+func said_nothing() int { return 0 }
+func said_http() int { return 1 }
+func said_https() int { return 2 }
+
+# Finds out who sent a request that came from a proxy which we trust: the last in X-Forwarded-For that is no such
+# proxy. Returns the address, or nothing if the proxy named none, and what X-Forwarded-Proto says.
+func client_behind_proxies(
+    proxies: &list<addresses::Net>,
+    data:    &list<byte>,
+    h:       &http1::Head,
+    w:       &http1::Words
+) (list<byte>, int) {
+    names: list<(int, int)>
+    said := said_nothing()
+    pos  := h.first.clone()
+    for pos < h.stop {
+        colon, end := http1::line_at(data, pos.clone(), w)
+        if http1::is_named(data, pos.clone(), colon.clone(), "x-forwarded-for") {
+            names.push((colon + 1, end.clone()))
+        } else if http1::is_named(data, pos.clone(), colon.clone(), "x-forwarded-proto") {
+            from := colon + 1
+            for i := from.clone(); i < end; i = i + 1 {
+                if data[i.clone()] == 0x2c { from = i + 1 }
+            }
+            a, b := addresses::trimmed(data, from, end.clone())
+            if http1::is_named(data, a.clone(), b.clone(), "https") {
+                said = said_https()
+            } else if http1::is_named(data, a, b, "http") {
+                said = said_http()
+            }
+        }
+        pos = end + 2
+    }
+    found: list<byte>
+    for n := names.len() - 1; n >= 0; n = n - 1 {
+        from, to := names[n.clone()].clone()
+        for to > from {
+            start := to.clone()
+            for start > from && data[start - 1] != 0x2c { start = start - 1 }
+            a, b := addresses::trimmed(data, start.clone(), to)
+            text := data.slice(a, b)
+            ip   := addresses::parse_address(&text)
+            if ip.len() == 0 { return found, said }
+            found = addresses::to_text(&ip)
+            if !addresses::contains(proxies, &ip) { return found, said }
+            to = start - 1
+        }
+    }
+    return found, said
+}
+
+# Reads what the PROXY protocol, version 1 or 2, puts in front of a connection. Returns how long that is, 0 if there is
+# more to come, or -1 if it is something else. Then the client's address, or nothing if the proxy speaks for itself.
+func read_proxy_protocol(data: &list<byte>) (int, list<byte>) {
+    two: list<byte> = [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a]
+    one := "PROXY ".bytes()
+    for i := 0; i < data.len() && i < 12; i = i + 1 {
+        if data[i.clone()] == two[i.clone()] { continue }
+        for k := 0; k < data.len() && k < 6; k = k + 1 {
+            if data[k.clone()] != one[k.clone()] { return -1, [] }
+        }
+        return read_version_1(data)
+    }
+    if data.len() < 16 { return 0, [] }
+    size := 16 + bits::byte_to_int(data[14].clone()) * 256 + bits::byte_to_int(data[15].clone())
+    kind := bits::byte_to_int(data[12].clone())
+    if (kind != 0x20 && kind != 0x21) || size > 4096 { return -1, [] }
+    if data.len() < size { return 0, [] }
+    # A health check of the proxy itself.
+    if kind == 0x20 { return size, [] }
+    if data[13] == 0x11 {
+        if size < 28 { return -1, [] }
+        ip: list<byte> = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff]
+        ip = ip + data.slice(16, 20)
+        return size, addresses::to_text(&ip)
+    }
+    if data[13] == 0x21 {
+        if size < 52 { return -1, [] }
+        ip := data.slice(16, 32)
+        return size, addresses::to_text(&ip)
+    }
+    return size, []
+}
+
+# Version 1 is a line: PROXY TCP4 192.0.2.1 192.0.2.2 5000 443
+func read_version_1(data: &list<byte>) (int, list<byte>) {
+    end := 0
+    for end + 1 < data.len() && !(data[end.clone()] == 0x0d && data[end + 1] == 0x0a) { end = end + 1 }
+    if end + 1 >= data.len() { return if data.len() > 107 { -1 } else { 0 }, [] }
+    parts: list<list<byte>>
+    part: list<byte>
+    for b in data.slice(0, end.clone()) {
+        if b == 0x20 {
+            parts.push(part)
+            part = []
+        } else { part.push(b) }
+    }
+    parts.push(part)
+    if parts[1] == "UNKNOWN".bytes() { return end + 2, [] }
+    if parts.len() != 6 || (parts[1] != "TCP4".bytes() && parts[1] != "TCP6".bytes()) { return -1, [] }
+    ip := addresses::parse_address(&parts[2])
+    if ip.len() == 0 { return -1, [] }
+    return end + 2, addresses::to_text(&ip)
+}

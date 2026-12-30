@@ -1,0 +1,110 @@
+import std/encoding/json
+import std/str
+import std/testing
+
+import base/toml
+
+# Tests for toml.pleb.
+
+# The example of the design, with some of its layout made harder.
+func example() str {
+    return str::join(str::newline(), ["# A gateway", "[[listeners]]", "name = \"web\"   # plain",
+            "address = \"[::]:8080\"", "", "[[listeners]]", "name = 'secure'",
+            "address = \"[::]:8443\"",
+            "[services.api]",
+            "endpoints = [{ address = \"10.0.0.1:9000\" }, # first",
+            "  { address = \"10.0.0.2:9000\", weight = 2 },", "]",
+            "health = { path = \"/healthz\", interval_ms = 5_000 }", "[services.\"api-next\"]",
+            "endpoints = []",
+            "[[routes]]", "name = \"api\"", "[[routes.rules]]",
+            "matches = [{ path = \"/v1\", headers = { x-beta = \"1\" } }]",
+            "retry = { attempts = 2, on = [502, 503, 504] }",
+            "[[routes.rules]]", "timeouts.request_ms = 30000", "[[routes]]", "name = \"b\"",
+            "[[routes.rules]]",
+            "redirect = { scheme = \"https\", status = 301 }", "[log]", "access = true"])
+}
+
+func same(t: &mut testing::T, label: str, source: str, want: str) {
+    got, e1 := toml::parse(source)
+    testing::assert_true(t, label.clone() + ": " + e1.to_str(), e1 == noerr)
+    wanted, e2 := json::parse(str::replace_all(want, "'", "\""))
+    testing::assert_true(t, label.clone() + " (json)", e2 == noerr)
+    a, e3 := json::stringify(got)
+    testing::assert_true(t, label.clone() + " (got)", e3 == noerr)
+    b, e4 := json::stringify(wanted)
+    testing::assert_true(t, label.clone() + " (want)", e4 == noerr)
+    testing::assert_eq_str(t, label, a, b)
+}
+
+func test_reads_the_design_example() err {
+    t := testing::new("toml example")
+    same(&mut t, "example", example(), str::join("",
+            ["{'listeners': [{'name': 'web', 'address': '[::]:8080'},",
+            "{'name': 'secure', 'address': '[::]:8443'}],",
+            "'services': {'api': {'endpoints': [{'address': '10.0.0.1:9000'}, {'address': '10.0.0.2:9000', 'weight': 2}],",
+            "'health': {'path': '/healthz', 'interval_ms': 5000}}, 'api-next': {'endpoints': []}},",
+            "'routes': [{'name': 'api', 'rules': [{'matches': [{'path': '/v1', 'headers': {'x-beta': '1'}}],",
+            "'retry': {'attempts': 2, 'on': [502, 503, 504]}}, {'timeouts': {'request_ms': 30000}}]},",
+            "{'name': 'b', 'rules': [{'redirect': {'scheme': 'https', 'status': 301}}]}],",
+            "'log': {'access': true}}"]))
+    return testing::finish(&t)
+}
+
+func test_values() err {
+    t := testing::new("toml values")
+    for item in [("empty", "", "{}"), ("numbers", "a = -1_000", "{'a': -1000}"),
+            ("booleans", "a = [true, false]", "{'a': [true, false]}"),
+            ("no newline needed", "a = 'x'", "{'a': 'x'}"),
+            ("literal", "a = 'c:\\d'", "{'a': 'c:\\\\d'}"),
+            ("escapes", "a = \"\\\"\\\\\\n\\t\\u00e9\"", "{'a': '\\u0022\\\\\\n\\t\\u00e9'}"),
+            ("hash in a string", "a = \"#\" # b", "{'a': '#'}"),
+            ("dotted", "a.b.c = 1", "{'a': {'b': {'c': 1}}}"),
+            ("spaces around dots", "a . \"b c\" = 1", "{'a': {'b c': 1}}"),
+            ("nested lists", "a = [[1], [], [2, 3,]]", "{'a': [[1], [], [2, 3]]}"),
+            ("empty table", "a = {}", "{'a': {}}"),
+            ("table after its child", "[a.b]" + str::newline() + "c = 1" + str::newline() + "[a]" +
+            str::newline() + "d = 2",
+            "{'a': {'b': {'c': 1}, 'd': 2}}"),
+            ("windows line ends", "a = 1" + str::cr() + str::newline() + "b = 2",
+            "{'a': 1, 'b': 2}"),
+            ("not only ascii", "a = \"é\"", "{'a': '\\u00e9'}")] {
+        same(&mut t, item.0.clone(), item.1.clone(), item.2.clone())
+    }
+    return testing::finish(&t)
+}
+
+func test_says_where_it_went_wrong() err {
+    t := testing::new("toml errors")
+    for item in [("a = 1|a = 2", 2), ("[a]|[a]", 2), ("a = 1.5", 1), ("a = 2026-01-01", 1),
+            ("|a = \"\"\"x\"\"\"", 2),
+            ("a = \"x", 1), ("a = \"x|\"", 1), ("a = [1, 2", 1), ("a = {b = 1", 1),
+            ("a = {b = 1, b = 2}", 1), ("= 1", 1), ("a 1", 1), ("a =", 1), ("[a", 1), ("[]", 1),
+            ("a = \"\\q\"", 1),
+            ("a = \"\\ud800\"", 1), ("a = 1|[a]", 2), ("a = 1|[a.b]", 2), ("a = {b = 1}|a.c = 2",
+            2),
+            ("a = [{b = 1}]|[[a]]", 2), ("[a]|[[a]]", 2), ("[[a]]|[a]", 2), ("a = 1 b = 2", 1),
+            ("a = [1 2]", 1),
+            ("a = 012", 1), ("a = 1__0", 1), ("a = _1", 1), ("a = 99999999999999999999", 1),
+            ("a = yes", 1), ("a = [1,|2,|x]", 3), ("a = {b = 1,}", 1)] {
+        got, e := toml::parse(str::replace_all(item.0.clone(), "|", str::newline()))
+        testing::assert_true(&mut t, item.0.clone(), e != noerr && str::starts_with(e.to_str(),
+                "toml: line " +
+                item.1.to_str() + ": "))
+    }
+    deep, e := toml::parse("a = " + str::repeat("[", 1000))
+    testing::assert_true(&mut t, "too deep", e != noerr)
+    return testing::finish(&t)
+}
+
+# A file that is copied while it is read may end anywhere.
+func test_every_cut_is_an_answer() err {
+    t     := testing::new("toml cut off")
+    whole := example()
+    bad   := 0
+    for i := 0; i < whole.len(); i = i + 1 {
+        got, e := toml::parse(whole.slice(0, i.clone()))
+        if e != noerr { bad = bad + 1 }
+    }
+    testing::assert_true(&mut t, "many cuts are errors", bad > whole.len() / 2)
+    return testing::finish(&t)
+}

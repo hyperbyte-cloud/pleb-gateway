@@ -1,0 +1,250 @@
+import std/bytes
+import std/encoding/binary
+import std/math/bits
+
+import base/ascii
+
+# TLS 1.3 handshake messages (RFC 8446 section 4): reading a ClientHello and building the server's side.
+
+# What the server needs from a ClientHello.
+struct Hello {
+    session_id:   list<byte>,
+    server_name:  str,
+    has_shares:   bool,
+    x25519_share: list<byte>,
+    p256_share:   list<byte>,
+    tls13:        bool,
+    # What it offers of the ciphers and groups that we have.
+    aes:          bool,
+    chacha:       bool,
+    x25519:       bool,
+    p256:         bool,
+    ecdsa:        bool,
+    rsa:          bool,
+    offers_alpn:  bool,
+    offers_http1: bool,
+    offers_http2: bool,
+}
+
+func aes_128_gcm() int { return 0x1301 }
+func chacha20_poly1305() int { return 0x1303 }
+func group_x25519() int { return 0x001d }
+func group_p256() int { return 0x0017 }
+func ecdsa_p256_sha256() int { return 0x0403 }
+func rsa_pss_sha256() int { return 0x0804 }
+func ecdsa_p384_sha384() int { return 0x0503 }
+
+# Reads a big-endian number of n bytes at pos, or returns -1 if it does not end by end.
+func number(data: &list<byte>, pos: int, n: int, end: int) int {
+    if pos < 0 || pos + n > end || end > data.len() { return -1 }
+    v := 0
+    for i := 0; i < n; i = i + 1 {
+        v = v * 256 + bits::byte_to_int(data[pos.clone() + i.clone()].clone())
+    }
+    return v
+}
+
+# Reads a vector with an n-byte length at pos and returns where its contents start and end. The end is
+# -1 if they do not end by end.
+func vector(data: &list<byte>, pos: int, n: int, end: int) (int, int) {
+    size := number(data, pos.clone(), n.clone(), end.clone())
+    from := pos + n
+    if size < 0 || from + size > end { return from, -1 }
+    return from.clone(), from + size
+}
+
+# Tells whether data[from..to] is a list of 16-bit numbers that holds want, or -1 if it is no such list.
+func holds(data: &list<byte>, from: int, to: int, want: int) int {
+    if to <= from || (to - from) % 2 != 0 { return -1 }
+    found := 0
+    for i := from; i < to; i = i + 2 {
+        if number(data, i.clone(), 2, to.clone()) == want { found = 1 }
+    }
+    return found
+}
+
+func too_short() err { return error("tls: malformed ClientHello") }
+
+# Reads one extension, at data[from..to], into h.
+func read_extension(h: &mut Hello, kind: int, data: &list<byte>, from: int, to: int) err {
+    if kind == 0 {
+        # server_name: a list of (type, name), of which only type 0, a host name, exists.
+        a, b := vector(data, from, 2, to.clone())
+        if b != to { return too_short() }
+        c, d := vector(data, a.clone() + 1, 2, b)
+        if d < 0 || number(data, a, 1, to) != 0 || d == c { return too_short() }
+        name, problem := bytes::to_str(data.slice(c, d))
+        if problem != noerr { return too_short() }
+        h.server_name = ascii::lower(name)
+    } else if kind == 10 || kind == 13 {
+        # supported_groups and signature_algorithms.
+        a, b := vector(data, from, 2, to.clone())
+        if b != to { return too_short() }
+        if kind == 10 {
+            found := holds(data, a.clone(), b.clone(), group_x25519())
+            if found < 0 { return too_short() }
+            h.x25519 = found == 1
+            h.p256 = holds(data, a, b, group_p256()) == 1
+        } else {
+            found := holds(data, a.clone(), b.clone(), ecdsa_p256_sha256())
+            if found < 0 { return too_short() }
+            h.ecdsa = found == 1
+            h.rsa = holds(data, a, b, rsa_pss_sha256()) == 1
+        }
+    } else if kind == 16 {
+        # application_layer_protocol_negotiation.
+        a, b := vector(data, from, 2, to.clone())
+        if b != to || a == b { return too_short() }
+        h.offers_alpn = true
+        for a < b {
+            c, d := vector(data, a, 1, b.clone())
+            if d <= c { return too_short() }
+            name := data.slice(c, d.clone())
+            http := "http/1.1".bytes()
+            if bytes::equal(&name, &http) { h.offers_http1 = true }
+            two: list<byte> = [0x68, 0x32]
+            if bytes::equal(&name, &two) { h.offers_http2 = true }
+            a = d
+        }
+    } else if kind == 43 {
+        # supported_versions.
+        a, b := vector(data, from, 1, to.clone())
+        found := if b == to { holds(data, a, b, 0x0304) } else { -1 }
+        if found < 0 { return too_short() }
+        h.tls13 = found == 1
+    } else if kind == 51 {
+        # key_share.
+        a, b := vector(data, from, 2, to.clone())
+        if b != to { return too_short() }
+        h.has_shares = true
+        for a < b {
+            group := number(data, a.clone(), 2, b.clone())
+            c, d := vector(data, a + 2, 2, b.clone())
+            if group < 0 || d <= c { return too_short() }
+            if group == group_x25519() { h.x25519_share = data.slice(c.clone(), d.clone()) }
+            if group == group_p256() { h.p256_share = data.slice(c, d.clone()) }
+            a = d
+        }
+    }
+    return noerr
+}
+
+# Reads a whole ClientHello message, its four-byte header included.
+func parse_client_hello(msg: &list<byte>) (Hello, err) {
+    h := Hello{session_id: [], server_name: "", has_shares: false, x25519_share: [], p256_share: [],
+            tls13: false,
+            aes: false, chacha: false, x25519: false, p256: false, ecdsa: false, rsa: false,
+            offers_alpn: false,
+            offers_http1: false, offers_http2: false}
+    end := msg.len()
+    # Header, legacy_version and random, then legacy_session_id.
+    a, b := vector(msg, 38, 1, end.clone())
+    if b < 0 || b - a > 32 { return h, too_short() }
+    h.session_id = msg.slice(a, b.clone())
+    c, d := vector(msg, b, 2, end.clone())
+    found := if d >= 0 { holds(msg, c.clone(), d.clone(), aes_128_gcm()) } else { -1 }
+    if found < 0 { return h, too_short() }
+    h.aes = found == 1
+    h.chacha = holds(msg, c, d.clone(), chacha20_poly1305()) == 1
+    # legacy_compression_methods.
+    e, f := vector(msg, d, 1, end.clone())
+    if f <= e { return h, too_short() }
+    # A hello without extensions is one from before TLS 1.3.
+    if f == end { return h, noerr }
+    pos, last := vector(msg, f, 2, end.clone())
+    if last != end { return h, too_short() }
+    seen: list<int>
+    for pos < end {
+        kind := number(msg, pos.clone(), 2, end.clone())
+        from, to := vector(msg, pos + 2, 2, end.clone())
+        if kind < 0 || to < 0 { return h, too_short() }
+        for old in seen.clone() {
+            if old == kind { return h, too_short() }
+        }
+        seen.push(kind.clone())
+        problem := read_extension(&mut h, kind, msg, from, to.clone())
+        if problem != noerr { return h, problem }
+        pos = to
+    }
+    return h, noerr
+}
+
+func u16(v: int) list<byte> { return binary::put_u16_be(v) }
+
+func u24(v: int) list<byte> {
+    head: list<byte> = [bits::low_byte(bits::shr(v.clone(), 16))]
+    return head + binary::put_u16_be(bits::bit_and(v, 65535))
+}
+
+# Puts a handshake message's type and length in front of its body.
+func message(kind: int, body: list<byte>) list<byte> {
+    head: list<byte> = [bits::low_byte(kind)]
+    return head + u24(body.len()) + body
+}
+
+func extension(kind: int, body: list<byte>) list<byte> {
+    return u16(kind) + u16(body.len()) + body
+}
+
+func hello_message(
+    random:     list<byte>,
+    session_id: &list<byte>,
+    suite:      int,
+    share:      list<byte>
+) list<byte> {
+    size: list<byte> = [bits::low_byte(session_id.len())]
+    compression: list<byte> = [0x00]
+    extensions := extension(43, u16(0x0304)) + extension(51, share)
+    return message(2, u16(0x0303) + random + size + session_id.clone() + u16(suite) +
+            compression + u16(extensions.len()) + extensions)
+}
+
+func server_hello(
+    random:     list<byte>,
+    session_id: &list<byte>,
+    suite:      int,
+    group:      int,
+    public:     list<byte>
+) list<byte> {
+    return hello_message(random, session_id, suite, u16(group) + u16(public.len()) + public)
+}
+
+# A ServerHello with a fixed random asks for another ClientHello, with a key share of this group.
+func hello_retry_request(session_id: &list<byte>, suite: int, group: int) list<byte> {
+    random: list<byte> = [0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02,
+            0x1e,
+            0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09,
+            0xe2,
+            0xc8, 0xa8, 0x33, 0x9c]
+    return hello_message(random, session_id, suite, u16(group))
+}
+
+# protocol is what was chosen, or empty.
+func encrypted_extensions(protocol: str) list<byte> {
+    extensions: list<byte>
+    if protocol != "" {
+        size: list<byte> = [bits::low_byte(protocol.len())]
+        names := size + protocol.bytes()
+        extensions = extension(16, u16(names.len()) + names)
+    }
+    return message(8, u16(extensions.len()) + extensions)
+}
+
+func certificate(chain: &list<list<byte>>) list<byte> {
+    entries: list<byte>
+    for cert in chain.clone() { entries = entries + u24(cert.len()) + cert + u16(0) }
+    context: list<byte> = [0x00]
+    return message(11, context + u24(entries.len()) + entries)
+}
+
+# Returns what the server signs, for a transcript hash.
+func signed_content(hash: &list<byte>) list<byte> {
+    out: list<byte>
+    for out.len() < 64 { out.push(0x20) }
+    end: list<byte> = [0x00]
+    return out + "TLS 1.3, server CertificateVerify".bytes() + end + hash.clone()
+}
+
+func certificate_verify(kind: int, signature: list<byte>) list<byte> {
+    return message(15, u16(kind) + u16(signature.len()) + signature)
+}

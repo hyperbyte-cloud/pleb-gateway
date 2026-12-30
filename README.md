@@ -95,7 +95,7 @@ A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc`
 
 ### Gateway API
 
-If the cluster has the [Gateway API](https://gateway-api.sigs.k8s.io), from version 1.0 on, `Gateway`, `HTTPRoute`, `GRPCRoute` (from 1.1 on) and `ReferenceGrant` objects are served too, next to Ingresses. It passes the [conformance tests](compliance/gateway-api-v1.7.0.yaml) of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.
+If the cluster has the [Gateway API](https://gateway-api.sigs.k8s.io), from version 1.0 on, `Gateway`, `HTTPRoute`, `GRPCRoute` (from 1.1 on) and `ReferenceGrant` objects are served too, next to Ingresses. It passes the [conformance tests](tests/compliance/gateway-api-v1.7.0.yaml) of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.
 
 The chart makes a GatewayClass called `pleb` if the cluster has the Gateway API when you install it. If you add that later, run `helm upgrade`. Without Helm, make it yourself:
 
@@ -438,9 +438,9 @@ Measured on 29 December 2026 with pleb-gateway 0.4.0 on an AMD EPYC 7413, in con
 - **Unit tests** use published vectors from RFCs 7541, 8439 and 8448.
 - **End-to-end tests**, more than 100, connect with OpenSSL, curl and Python, reload a hundred times under load, and throw thousands of damaged requests, handshakes and settings at it.
 - **HTTP/2** passes all tests of h2spec that apply to it over HTTPS, and works with the gRPC library for Go in both directions.
-- **Cluster tests** (`kube_test.py`) run it against a real Kubernetes API server, with broken objects, expired tokens, an API that goes away, and 1,000 Ingresses. For each release, `cluster_test.py` installs it in a whole cluster on x86-64 and ARM64, and replaces the pods of an app and of the gateway under load without losing a request.
+- **Cluster tests** (`tests/kube_test.py`) run it against a real Kubernetes API server, with broken objects, expired tokens, an API that goes away, and 1,000 Ingresses. For each release, `tests/cluster_test.py` installs it in a whole cluster on x86-64 and ARM64, and replaces the pods of an app and of the gateway under load without losing a request.
 - **A soak test** runs it under load with failing backends.
-- `route.pleb` and `health.pleb` have laws that Pleb's compiler proves, such as that an endpoint with weight 0 is never chosen.
+- `src/rules/route.pleb` and `src/backends/health.pleb` have laws that Pleb's compiler proves, such as that an endpoint with weight 0 is never chosen.
 
 ### Compliance
 
@@ -451,31 +451,14 @@ Measured on 29 December 2026 with pleb-gateway 0.4.0 on an AMD EPYC 7413, in con
 
 pleb-gateway lacks AES-256-GCM. nginx passes on headers that `Connection` names, in both directions, and takes a 103 for the final answer.
 
-## Files
+## Source
 
-| File | What it does |
+| Folder | What is in it |
 |---|---|
-| `main.pleb`, `proxy.pleb` | Start, reload and stop; one connection from start to end |
-| `toml.pleb`, `config.pleb` | Reading the configuration |
-| `route.pleb`, `change.pleb` | Which rule a request falls under; rewrites and redirects |
-| `upstream.pleb`, `health.pleb` | Connections to endpoints; which of them to use |
-| `metrics.pleb`, `log.pleb`, `admin.pleb` | Counting, the access log, and the admin address |
-| `http1.pleb` | HTTP/1 messages |
-| `h2.pleb`, `hpack.pleb` | HTTP/2 connections with their streams; packing headers |
-| `streams.pleb`, `h2client.pleb` | Clients that speak HTTP/2; backends that do |
-| [interop](interop) | A gRPC client and server for the tests |
-| `kube.pleb`, `ingress.pleb`, `gwapi.pleb`, `kubeapi.pleb` | Watching a cluster; turning Ingresses and the Gateway API into settings; asking its API |
-| `tlsclient.pleb`, `x509.pleb` | The TLS client, and checking certificates |
-| `wire.pleb` | A connection to a backend, encrypted or not |
-| `gate.pleb`, `passwords.pleb` | Passwords and limits; bcrypt and `$apr1$` |
-| `share.pleb`, `squeeze.pleb` | CORS and sticky cookies; compression |
-| `nets.pleb` | Addresses and networks, and who the client is behind proxies |
-| `dns.pleb`, `names.pleb` | Looking up names, and keeping endpoints up to date with them |
+| [src](src) | The gateway. [ARCHITECTURE.md](ARCHITECTURE.md) has its folders and the way of a request through them |
+| [tests](tests) | Tests of the whole program, and the [RFC tests](tests/compliance) for any proxy |
+| [bench](bench) | The comparison with nginx and Traefik |
 | [deploy](deploy) | The Helm chart and the image |
-| `tls13.pleb`, `tlsmsg.pleb` | The TLS 1.3 server, which takes and returns bytes and never touches a socket |
-| `aead.pleb`, `keys.pleb` | ChaCha20-Poly1305; certificates and keys. The rest of the cryptography is in `std/crypto` |
-| [bench](bench), [compliance](compliance) | The comparison with nginx and Traefik, and the RFC tests |
-| `ascii.pleb` | A text search that doesn't crash on non-ASCII text, and a faster way to lower case |
 | [site](site) | The website. `python3 site/build.py` makes its docs from `docs.md` |
 
 ## Licence

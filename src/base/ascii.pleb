@@ -1,0 +1,47 @@
+import std/bytes
+import std/math/bits
+
+# Finding one ASCII character in text, and putting ASCII letters in lower case.
+#
+# std/str has index_of, but in v1.0.0-rc.1 that slices the text at every byte, and a slice inside a
+# character of more than one byte stops the whole process. Any client could cause that.
+
+# Returns the byte position of the first mark, a single ASCII character, or -1.
+func find(text: str, mark: str) int {
+    data := text.bytes()
+    want := mark.bytes()
+    for i := 0; i < data.len(); i = i + 1 {
+        if data[i.clone()] == want[0] { return i }
+    }
+    return -1
+}
+
+# Returns the byte position of the last mark, a single ASCII character, or -1.
+func find_last(text: str, mark: str) int {
+    data := text.bytes()
+    want := mark.bytes()
+    for i := data.len() - 1; i >= 0; i = i - 1 {
+        if data[i.clone()] == want[0] { return i }
+    }
+    return -1
+}
+
+# Puts A to Z in lower case and leaves all else alone. Header names and most other text need no change, and
+# then this is much cheaper than the standard library's to_lower.
+func lower(text: str) str {
+    out: list<byte>
+    changed := false
+    for raw in text.bytes() {
+        b := bits::byte_to_int(raw.clone())
+        if b >= 65 && b <= 90 {
+            changed = true
+            out.push(bits::low_byte(b + 32))
+        } else {
+            out.push(raw)
+        }
+    }
+    if !changed { return text }
+    lowered, problem := bytes::to_str(out)
+    if problem != noerr { return text }
+    return lowered
+}

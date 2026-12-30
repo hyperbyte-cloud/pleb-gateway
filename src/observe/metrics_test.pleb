@@ -1,0 +1,91 @@
+import std/str
+import std/testing
+
+import backends/health
+import observe/metrics
+
+# Tests for metrics.pleb.
+
+func names() metrics::Names {
+    n := metrics::names_new()
+    a := metrics::listener_number(&mut n, "web")
+    b := metrics::route_number(&mut n, "a \"b\" \\" + str::newline())
+    c := metrics::endpoint_number(&mut n, "s", "10.0.0.1:80", health::new())
+    return n
+}
+
+func test_numbers_stay() err {
+    t := testing::new("metrics numbers")
+    n := names()
+    testing::assert_eq_int(&mut t, "new", metrics::route_number(&mut n, "other"), 1)
+    testing::assert_eq_int(&mut t, "again", metrics::route_number(&mut n, "other"), 1)
+    testing::assert_eq_int(&mut t, "same name, other kind", metrics::listener_number(&mut n,
+            "other"), 1)
+    testing::assert_eq_int(&mut t, "endpoint again", metrics::endpoint_number(&mut n, "s",
+            "10.0.0.1:80",
+            health::new()), 0)
+    testing::assert_eq_int(&mut t, "endpoint of another service", metrics::endpoint_number(&mut n,
+            "t",
+            "10.0.0.1:80", health::new()), 1)
+    return testing::finish(&t)
+}
+
+func test_buckets() err {
+    t    := testing::new("metrics buckets")
+    ends := metrics::bounds()
+    for i := 0; i < ends.len(); i = i + 1 {
+        testing::assert_eq_int(&mut t, "at the end", metrics::bucket(ends[i.clone()].clone()),
+                i.clone())
+        testing::assert_eq_int(&mut t, "after it", metrics::bucket(ends[i.clone()] + 1), i.clone() +
+                1)
+    }
+    return testing::finish(&t)
+}
+
+func test_text() err {
+    t         := testing::new("metrics text")
+    n         := names()
+    a         := metrics::book_new()
+    b         := metrics::book_new()
+    t900      := [900]
+    t1200     := [1200]
+    t20000000 := [20000000]
+    t5        := [5]
+    metrics::grow(&mut a, &n)
+    metrics::grow(&mut b, &n)
+    metrics::add_requests(&mut a, metrics::request_key(0, 0, 200), n.route_slots[0].clone(), &t900)
+    metrics::add_requests(&mut b, metrics::request_key(0, 0, 200), n.route_slots[0].clone(), &t1200)
+    metrics::add_requests(&mut b, metrics::request_key(0, 0, 503), n.route_slots[0].clone(),
+            &t20000000)
+    metrics::add_requests(&mut b, metrics::request_key(0, -1, 404), -1, &t5)
+    metrics::add_attempts(&mut a, n.endpoint_slots[0].clone(), 1, true)
+    metrics::add_retry(&mut a, n.endpoint_slots[0].clone())
+    metrics::add_attempts(&mut b, n.endpoint_slots[0].clone(), 1, false)
+    metrics::add_plain(&mut a, metrics::connections(), 3)
+    metrics::add_plain(&mut b, metrics::connections(), -1)
+    all := metrics::book_new()
+    metrics::merge(&mut all, &a)
+    metrics::merge(&mut all, &b)
+    text  := metrics::text(&all, &n)
+    route := "route=\"a \\\"b\\\" \\\\\\n\""
+    for line in ["pleb_gateway_requests_total{listener=\"web\"," + route.clone() +
+            ",status=\"200\"} 2",
+            "pleb_gateway_requests_total{listener=\"web\"," + route.clone() + ",status=\"503\"} 1",
+            "pleb_gateway_requests_total{listener=\"web\",route=\"\",status=\"404\"} 1",
+            "pleb_gateway_request_duration_seconds_bucket{" + route.clone() + ",le=\"0.001\"} 1",
+            "pleb_gateway_request_duration_seconds_bucket{" + route.clone() + ",le=\"0.0025\"} 2",
+            "pleb_gateway_request_duration_seconds_bucket{" + route.clone() + ",le=\"10\"} 2",
+            "pleb_gateway_request_duration_seconds_bucket{" + route.clone() + ",le=\"+Inf\"} 3",
+            "pleb_gateway_request_duration_seconds_sum{" + route.clone() + "} 20.002100",
+            "pleb_gateway_request_duration_seconds_count{" + route + "} 3",
+            "pleb_gateway_attempts_total{service=\"s\",endpoint=\"10.0.0.1:80\"} 2",
+            "pleb_gateway_attempt_failures_total{service=\"s\",endpoint=\"10.0.0.1:80\"} 1",
+            "pleb_gateway_retries_total{service=\"s\",endpoint=\"10.0.0.1:80\"} 1",
+            "pleb_gateway_endpoint_up{service=\"s\",endpoint=\"10.0.0.1:80\"} 1",
+            "pleb_gateway_connections 2"] {
+        testing::assert_true(&mut t, line.clone(), str::contains(text.clone(), str::newline() +
+                line +
+                str::newline()))
+    }
+    return testing::finish(&t)
+}

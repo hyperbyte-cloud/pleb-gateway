@@ -1,0 +1,71 @@
+import std/bytes
+import std/encoding/json
+import std/math/bits
+import std/str
+import std/testing
+
+import http/http1
+import observe/log
+
+# Tests for log.pleb.
+
+func add(b: &mut log::Page, path: list<byte>, now: int) {
+    p    := log::parts()
+    w    := http1::words()
+    nl   := http1::crlf()
+    data := "GET ".bytes() + path.clone() + (" HTTP/1.1" + nl + "Host: h:80" + nl + nl).bytes()
+    h    := http1::parse_request(&data, data.len(), &w)
+    # A path with other bytes is no request, so say where it is.
+    h.method_end = 3
+    h.target = 4
+    if h.bad != 0 { h.host_end = 0 }
+    request := log::request_part(&data, &h, path.len() + 4, &p)
+    client  := "10.0.0.9".bytes()
+    web     := log::quoted("web", &p)
+    route   := log::quoted("a \"b\"", &p)
+    to      := log::quoted("10.0.0.1:80", &p)
+    none: list<byte>
+    start := log::start_part(&client, &web, &route, &p)
+    end   := log::end_part(&to, 12, &none, &p)
+    log::line(b, &start, &request, 200, 1, 1234567, 1234567, &end, now, &p)
+}
+
+func test_a_line() err {
+    t := testing::new("log line")
+    b := log::page_new()
+    b.offset = 1800000000000000
+    add(&mut b, "/x".bytes(), 5042000)
+    text, e1 := bytes::to_str(b.lines.clone())
+    testing::assert_true(&mut t, "text", e1 == noerr)
+    testing::assert_eq_str(&mut t, "line", text,
+            "{\"time\":\"2027-01-15T08:00:05.042Z\",\"client\":\"10.0.0.9\",\"listener\":\"web\",\"route\":\"a \\\"b\\\"\",\"method\":\"GET\",\"host\":\"h:80\",\"path\":\"/x\",\"status\":200,\"received\":1,\"sent\":1234567,\"duration_ms\":1234.567,\"endpoint\":\"10.0.0.1:80\",\"attempts\":12,\"problem\":\"\"}" +
+            str::newline())
+    return testing::finish(&t)
+}
+
+func test_any_bytes_make_json() err {
+    t := testing::new("log bytes")
+    path: list<byte>
+    for i := 0; i < 256; i = i + 1 { path.push(bits::low_byte(i.clone())) }
+    b := log::page_new()
+    add(&mut b, path.clone(), 0)
+    add(&mut b, path, 1)
+    testing::assert_eq_int(&mut t, "count", b.count.clone(), 2)
+    text, e1 := bytes::to_str(b.lines.clone())
+    testing::assert_true(&mut t, "text", e1 == noerr)
+    lines := str::split(text, str::newline())
+    testing::assert_eq_int(&mut t, "two lines", lines.len(), 3)
+    got, e2 := json::parse(lines[0].clone())
+    testing::assert_true(&mut t, "json", e2 == noerr)
+    back := json::obj_get(got, "path")
+    if back.is_some {
+        same := json::as_str(back.value)
+        if same.is_some {
+            testing::assert_eq_int(&mut t, "all characters, half of them two bytes long",
+                    same.value.len(), 384)
+        } else {
+            testing::assert_true(&mut t, "a string", false)
+        }
+    } else { testing::assert_true(&mut t, "a path", false) }
+    return testing::finish(&t)
+}

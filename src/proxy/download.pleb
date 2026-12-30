@@ -1,0 +1,320 @@
+import std/bytes
+import std/task
+
+import backends/wire
+import http/h2
+import http/http1
+import proxy/client
+import proxy/problems
+import proxy/state
+import rules/compression
+
+# The answer of the backend on its way to the client, as it is or compressed.
+
+# Waits for the backend. For a client's stream it looks now and then whether the client is still there, and doesn't lose
+# patience as long as the request is still on its way.
+func wait_for_backend(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    wait:    int,
+    until:   int
+) (list<byte>, int) {
+    if c.stream.len() == 0 { return wire::receive(backend, client::time_left(wait, until)) }
+    waited := 0
+    for {
+        slice := if wait - waited < 1000 { wait - waited } else { 1000 }
+        if slice <= 0 { return [], client::late() }
+        data, got := wire::receive(backend, client::time_left(slice.clone(), until.clone()))
+        if got != client::late() { return data, got }
+        if h2::gone(&c.stream[0]) >= 0 { return [], client::broken() }
+        if client::is_past(until.clone()) { return [], client::late() }
+        waited = waited + slice
+        if c.busy.len() > 0 {
+            if c.busy[0].len() == 0 { waited = 0 }
+        }
+    }
+}
+
+# Reads the backend's answer up to the end of its head at least, leaving out interim ones. Returns the head,
+# the bytes, where the head ends in them, and 0, the status to answer with instead, or -1 if the backend hung
+# up without a word.
+func read_answer(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    is_head: bool,
+    socket:  bool,
+    words:   &http1::Words,
+    wait:    int,
+    until:   int
+) (http1::Head, list<byte>, int, int) {
+    none := http1::no_head(502)
+    buf: list<byte>
+    seen   := 0
+    silent := true
+    for {
+        end := http1::head_end(&buf, seen.clone(), words)
+        if end < 0 {
+            if buf.len() > client::max_head() { return none, [], 0, 502 }
+            seen = buf.len()
+            data, got := if c.stream.len() == 0 { wire::receive(backend, client::time_left(wait.clone(), until.clone())) } else { wait_for_backend(c, backend, wait.clone(), until.clone()) }
+            if got == client::late() { return none, [], 0, 504 }
+            if got != client::ready() { return none, [], 0, if silent { -1 } else { 502 } }
+            silent = false
+            if buf.len() == 0 { buf = data } else { http1::append_all(&mut buf, &data) }
+            continue
+        }
+        r := http1::parse_response(&buf, end.clone(), is_head.clone(), words)
+        if r.bad != 0 { return none, [], 0, 502 }
+        # Nobody may switch to something else unasked.
+        if r.status == 101 && !(socket && r.websocket) { return none, [], 0, 502 }
+        if r.status == 101 { return r, buf, end, 0 }
+        if r.status >= 200 { return r, buf, end, 0 }
+        buf = buf.slice(end.clone(), buf.len())
+        seen = 0
+    }
+}
+
+# Passes the answer's body on, after out, which is what to send first. data[from..] is what has been read of it.
+# Returns whether all of it came and went, and whether the backend sent nothing beyond it.
+func send_body(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    chunked: bool,
+    out:     list<byte>,
+    data:    list<byte>,
+    from:    int,
+    wait:    int,
+    until:   int
+) (bool, bool) {
+    left := h.size.clone()
+    b_in: list<http1::Chunks>
+    clean := true
+    for {
+        finished := h.framing == http1::no_body() || (h.framing == http1::by_length() && left == 0)
+        have     := data.len() - from
+        if finished && have > 0 { clean = false }
+        if !finished && have > 0 {
+            if h.framing == http1::by_length() {
+                take := if left < have { left.clone() } else { have.clone() }
+                if take.clone() < have { clean = false }
+                if c.stream.len() > 0 && take == left { c.final = true }
+                if take > 4096 {
+                    problem := client::send_both(c, &out, &data, from.clone(), from + take,
+                            client::time_left(wait.clone(), until.clone()))
+                    if problem != noerr { return false, false }
+                    out = []
+                } else if out.len() == 0 && from == 0 && take == have { out = data } else {
+                    bytes::append(&mut out, &data, from.clone(), from + take)
+                }
+                left = left.clone() - take
+                finished = left == 0
+            } else if h.framing == http1::by_chunks() {
+                rest := if from == 0 { data } else { data.slice(from.clone(), data.len()) }
+                if b_in.len() == 0 { b_in.push(http1::chunks_new()) }
+                part, used, last, problem := http1::chunk_feed(&mut b_in[0], &rest)
+                if problem != noerr { return false, false }
+                if last && used < rest.len() { clean = false }
+                if chunked { part = http1::chunk(&part) }
+                http1::append_all(&mut out, &part)
+                finished = last
+            } else {
+                rest := data.slice(from.clone(), data.len())
+                if chunked { rest = http1::chunk(&rest) }
+                http1::append_all(&mut out, &rest)
+            }
+        }
+        if finished && c.stream.len() > 0 { c.final = true }
+        if finished && chunked {
+            end := http1::last_chunk()
+            http1::append_all(&mut out, &end)
+        }
+        if out.len() > 0 {
+            problem := client::send(c, out.clone(), client::time_left(wait.clone(), until.clone()))
+            if problem != noerr { return false, false }
+            out = []
+        }
+        if finished {
+            # The end may still have to be said, and does no harm if it was.
+            if c.stream.len() > 0 {
+                ended_now := h2::send_end(&c.stream[0])
+            }
+            return true, clean
+        }
+        more, got := if c.stream.len() == 0 { wire::receive(backend, client::time_left(wait.clone(), until.clone())) } else { wait_for_backend(c, backend, wait.clone(), until.clone()) }
+        data = more
+        from = 0
+        if got != client::ready() {
+            # Only a body without a length may end with the connection.
+            if got != client::ended() || h.framing != http1::until_close() { return false, false }
+            if chunked {
+                problem := client::send(c, http1::last_chunk(), client::time_left(wait.clone(),
+                        until.clone()))
+                if problem != noerr { return false, false }
+            }
+            if c.stream.len() > 0 { return client::end_stream_like(c, backend), false }
+            return true, false
+        }
+    }
+}
+
+# An answer that ends with its head has to say so there: gRPC tells errors that way.
+func mark_if_bodiless(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    answer:  &http1::Head,
+    alone:   bool
+) {
+    empty := answer.framing == http1::no_body() || (answer.framing == http1::by_length() &&
+            answer.size == 0)
+    c.final = alone && (empty || wire::is_over(backend))
+}
+
+# The same, but compressed on the way. What comes is sent on as soon as it is there.
+func send_compressed(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    changes: &http1::Changes,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    end:     int,
+    keep:    bool,
+    wait:    int,
+    until:   int,
+    shared:  &state::Shared
+) (bool, bool) {
+    client::note_status(c, answer.status.clone())
+    more := changes.clone()
+    line := ("Content-Encoding: gzip" + http1::crlf()).bytes()
+    http1::append_all(&mut more.more, &line)
+    # It is not the same any more, byte for byte.
+    from, to := http1::header_value(data, answer, "etag", &shared.words)
+    if from >= 0 {
+        more.drop.push("etag".bytes())
+        tag := data.slice(from.clone(), to)
+        if tag.len() > 0 {
+            if tag[0] != 0x57 { tag = "W/".bytes() + tag }
+        }
+        http1::add_header(&mut more.more, "ETag", &tag)
+    }
+    more.drop.push("accept-ranges".bytes())
+    chunked := c.stream.len() == 0
+    out := http1::response_head(answer, data, keep.clone(), if chunked { http1::by_chunks() } else { http1::until_close() }, &more,
+            &shared.words)
+    p    := compression::new()
+    left := answer.size.clone()
+    came := data.slice(end, data.len())
+    b_in: list<http1::Chunks>
+    none: list<byte>
+    clean := true
+    for {
+        part: list<byte>
+        over := false
+        if came.len() > 0 {
+            if answer.framing == http1::by_length() {
+                take := if left < came.len() { left.clone() } else { came.len() }
+                if take < came.len() { clean = false }
+                part = came.slice(0, take.clone())
+                left = left - take
+                over = left == 0
+            } else if answer.framing == http1::by_chunks() {
+                if b_in.len() == 0 { b_in.push(http1::chunks_new()) }
+                got, used, last, problem := http1::chunk_feed(&mut b_in[0], &came)
+                if problem != noerr {
+                    c.problem = problems::cut_off()
+                    client::abort_answer(c)
+                    return false, false
+                }
+                if last && used < came.len() { clean = false }
+                part = got
+                over = last
+            } else { part = came.clone() }
+        }
+        if part.len() > 0 || over {
+            piece := compression::compress(&mut p, &part, over.clone())
+            if chunked { piece = http1::chunk(&piece) }
+            http1::append_all(&mut out, &piece)
+        }
+        if over && chunked {
+            stop := http1::last_chunk()
+            http1::append_all(&mut out, &stop)
+        }
+        if over && !chunked { c.final = true }
+        if out.len() > 0 {
+            e1 := client::send(c, out.clone(), client::time_left(wait.clone(), until.clone()))
+            if e1 != noerr {
+                c.problem = problems::cut_off()
+                client::abort_answer(c)
+                return false, false
+            }
+            out = []
+        }
+        if over {
+            if !chunked { said := h2::send_end(&c.stream[0]) }
+            return keep, clean
+        }
+        # This takes a while for a large piece, and others are waiting.
+        if part.len() > 8192 { task::yield_now() }
+        next, got := if chunked { wire::receive(backend, client::time_left(wait.clone(), until.clone())) } else { wait_for_backend(c, backend, wait.clone(), until.clone()) }
+        came = next
+        if got == client::ready() { continue }
+        # Only a body without a length may end with the connection.
+        if got != client::ended() || answer.framing != http1::until_close() {
+            c.problem = problems::cut_off()
+            client::abort_answer(c)
+            return false, false
+        }
+        piece := compression::compress(&mut p, &none, true)
+        if chunked {
+            piece = http1::chunk(&piece)
+            stop := http1::last_chunk()
+            http1::append_all(&mut piece, &stop)
+        } else { c.final = true }
+        e2 := client::send(c, piece, client::time_left(wait.clone(), until.clone()))
+        if e2 != noerr { return false, false }
+        if !chunked { said := h2::send_end(&c.stream[0]) }
+        return keep, false
+    }
+}
+
+# Gives a client an answer that has begun to come. Returns whether the client's connection can go on, and whether the
+# backend's can.
+func send_answer(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    h:       &http1::Head,
+    changes: &http1::Changes,
+    answer:  &http1::Head,
+    data:    &list<byte>,
+    end:     int,
+    keep:    bool,
+    wait:    int,
+    until:   int,
+    shared:  &state::Shared
+) (bool, bool) {
+    if c.packs && (h.minor == 1 || c.stream.len() > 0) && compression::is_compressible(answer, data,
+            &shared.words) {
+        return send_compressed(c, backend, changes, answer, data, end, keep, wait, until, shared)
+    }
+    # A body of unknown length goes in chunks, or to HTTP/1.0 until the close.
+    chunked := answer.framing >= http1::by_chunks() && h.minor == 1 && c.stream.len() == 0
+    if answer.framing >= http1::by_chunks() && !chunked { keep = false }
+    framing := answer.framing.clone()
+    if framing >= http1::by_chunks() {
+        framing = if chunked { http1::by_chunks() } else { http1::until_close() }
+    }
+    client::note_status(c, answer.status.clone())
+    if c.stream.len() > 0 { mark_if_bodiless(c, backend, answer, data.len() == end) }
+    out := http1::response_head(answer, data, keep.clone(), framing.clone(), changes,
+            &shared.words)
+    whole, clean := send_body(c, backend, answer, chunked.clone(), out, data.clone(), end,
+            wait.clone(),
+            until.clone())
+    if !whole {
+        c.problem = problems::cut_off()
+        # Cut it off, without the close_notify that would make a short body look whole.
+        client::abort_answer(c)
+        return false, false
+    }
+    return keep, clean
+}

@@ -34,14 +34,15 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
           chmod +x .compiler/pleb
-          /usr/bin/python3 testdata.py
-          PLEB="$PWD/.compiler/pleb" ./test.sh ./*_test.pleb
+          /usr/bin/python3 tests/testdata.py
+          PLEB="$PWD/.compiler/pleb" ./test.sh units
       - name: Build for x86-64 and ARM64
         run: |
           mkdir -p built/amd64 built/arm64
-          for program in main tls_echo tls_get; do
-            .compiler/pleb build $program.pleb -O2 --no-cache -o built/amd64/$program
-            .compiler/pleb linux-aarch64 $program.pleb built/arm64/$program -O2
+          for path in main tools/tls_echo tools/tls_get; do
+            program=${path##*/}
+            .compiler/pleb build src/$path.pleb -O2 --no-cache -o built/amd64/$program
+            .compiler/pleb linux-aarch64 src/$path.pleb built/arm64/$program -O2
           done
       - uses: actions/upload-artifact@v4
         with: {name: built, path: built}
@@ -63,14 +64,14 @@ jobs:
       - name: Build the other sides for HTTP/2 and gRPC
         run: |
           mkdir -p bin
-          (cd interop && CGO_ENABLED=0 go build -o ../bin/interop .)
+          (cd tests/interop && CGO_ENABLED=0 go build -o ../../bin/interop .)
           # This commit is h2spec 2.6.0.
           GOBIN="$PWD/bin" go install github.com/summerwind/h2spec/cmd/h2spec@70ac2294010887f48b18e2d64f5cccd48421fad1
       - name: End-to-end tests
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
-          /usr/bin/python3 testdata.py
-          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 e2e.py
+          /usr/bin/python3 tests/testdata.py
+          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 tests/e2e.py
 
   cluster:
     needs: build
@@ -95,7 +96,7 @@ jobs:
       - name: Install and use it in a cluster
         run: |
           docker build -q -f deploy/Dockerfile --build-arg TARGETARCH=${{ matrix.arch }} -t $IMAGE:test built
-          python3 cluster_test.py $IMAGE:test
+          python3 tests/cluster_test.py $IMAGE:test
 
   # What the Kubernetes Gateway API has to do, by its own tests.
   conformance:
@@ -113,7 +114,7 @@ jobs:
       - name: Run the tests
         run: |
           docker build -q -f deploy/Dockerfile --build-arg TARGETARCH=amd64 -t $IMAGE:test built
-          ./conformance.sh $IMAGE:test conformance.yaml ${{ inputs.test }}
+          tests/conformance.sh $IMAGE:test conformance.yaml ${{ inputs.test }}
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: conformance, path: conformance.yaml, if-no-files-found: ignore}
@@ -135,9 +136,9 @@ jobs:
         with: {name: built, path: built}
       - run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq python3-cryptography
-          mkdir -p bin && (cd interop && CGO_ENABLED=0 go build -o ../bin/interop .)
-          /usr/bin/python3 testdata.py
-          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 soak.py ${{ inputs.soak }}
+          mkdir -p bin && (cd tests/interop && CGO_ENABLED=0 go build -o ../../bin/interop .)
+          /usr/bin/python3 tests/testdata.py
+          BUILT="$PWD/built/${{ matrix.arch }}" /usr/bin/python3 tests/soak.py ${{ inputs.soak }}
 
   publish:
     needs: [test, cluster, conformance]

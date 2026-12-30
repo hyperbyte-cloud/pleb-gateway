@@ -88,7 +88,7 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/compress` | Whether to compress text, see [Compression](#sites) | `"false"` |
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
 ### Gateway API
-If the cluster has the [Gateway API](https://gateway-api.sigs.k8s.io), from version 1.0 on, `Gateway`, `HTTPRoute`, `GRPCRoute` (from 1.1 on) and `ReferenceGrant` objects are served too, next to Ingresses. It passes the [conformance tests](https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/compliance/gateway-api-v1.7.0.yaml) of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.
+If the cluster has the [Gateway API](https://gateway-api.sigs.k8s.io), from version 1.0 on, `Gateway`, `HTTPRoute`, `GRPCRoute` (from 1.1 on) and `ReferenceGrant` objects are served too, next to Ingresses. It passes the [conformance tests](https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/tests/compliance/gateway-api-v1.7.0.yaml) of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.
 The chart makes a GatewayClass called `pleb` if the cluster has the Gateway API when you install it. If you add that later, run `helm upgrade`. Without Helm, make it yourself:
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1
@@ -388,7 +388,7 @@ All of it was measured on 29 December 2026 with pleb-gateway 0.4.0 on an AMD EPY
 |---|---|---|
 | pleb-gateway | 40 of 40 | 6 of 7 |
 | nginx 1.27.5 | 37 of 40 | 4 of 7 |
-These are our own tests of RFC 9110, 9112 and 8446, in `compliance`. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.
+These are our own tests of RFC 9110, 9112 and 8446, in `tests/compliance`. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.
 ## Limits
 - **The cryptography has had no independent review.** It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.
 - HTTP/2 has no server push and no `Upgrade: h2c`, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.

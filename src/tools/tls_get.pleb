@@ -1,0 +1,41 @@
+import std/bytes
+import std/io
+import std/os
+import std/strconv
+
+import tls/tlsclient
+import tls/x509
+
+# For tests of tlsclient.pleb: tls_get PORT NAME AUTHORITIES. Connects to this machine, checks that it is NAME, asks for
+# / and prints what comes.
+
+func main() err {
+    argv, e1 := os::args()
+    if e1 != noerr { return e1 }
+    if argv.len() != 3 { return error("usage: tls_get PORT NAME AUTHORITIES") }
+    port, e2 := strconv::atoi(argv[0].clone())
+    if e2 != noerr { return e2 }
+    pem, e3 := os::read_file(argv[2].clone())
+    if e3 != noerr { return e3 }
+    trusted, e4 := x509::trust(pem)
+    if e4 != noerr { return e4 }
+    c, e5 := tlsclient::connect("127.0.0.1", port, argv[1].clone(), &trusted, false, 3000)
+    if e5 != noerr { return e5 }
+    ask := "GET / HTTP/1.0".bytes()
+    end: list<byte> = [0x0d, 0x0a, 0x0d, 0x0a]
+    ask = ask + end
+    e6 := tlsclient::write(&mut c, &ask)
+    if e6 != noerr { return e6 }
+    all: list<byte>
+    for {
+        data, e7 := tlsclient::read(&mut c, 3000)
+        if e7 != noerr { return e7 }
+        if data.len() == 0 { break }
+        bytes::append(&mut all, &data, 0, data.len())
+    }
+    text, e8 := bytes::to_str(all)
+    if e8 != noerr { return e8 }
+    e9 := io::print(text)
+    if e9 != noerr { return e9 }
+    return tlsclient::close(&mut c)
+}

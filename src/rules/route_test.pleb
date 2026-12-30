@@ -1,0 +1,170 @@
+import std/str
+import std/testing
+
+import http/http1
+import rules/route
+
+# Tests for route.pleb.
+
+func fits(path: str) route::Match {
+    return route::Match{path: path.bytes(), exact: false, method: [], headers: [], query: []}
+}
+
+func add(t: &mut route::Table, host: str, m: route::Match, rule: int) {
+    route::table_add(t, host, false, route::Entry{fits: m, rule: rule, listeners: []})
+}
+
+# Finds the rule for a request that is given as "METHOD target host", with more header lines after a "|".
+func ask(t: &route::Table, listener: int, text: str) int {
+    w     := http1::words()
+    parts := str::split(text, "|")
+    words := str::split(parts[0].clone(), " ")
+    nl    := http1::crlf()
+    raw   := words[0].clone() + " " + words[1].clone() + " HTTP/1.1" + nl + "Host: " +
+            words[2].clone() + nl
+    for i := 1; i < parts.len(); i = i + 1 { raw = raw + parts[i.clone()].clone() + nl }
+    data := (raw + nl).bytes()
+    h    := http1::parse_request(&data, data.len(), &w)
+    if h.bad != 0 { return 0 - h.bad }
+    end := h.target.clone()
+    for end < h.target_end && data[end.clone()] != 0x3f { end = end + 1 }
+    rule, size := route::find(t, listener, &data, &h, end, &w)
+    return rule
+}
+
+func test_host_and_path() err {
+    t     := testing::new("route find")
+    table := route::table_new()
+    for item in [("*", ""), ("*.example.com", ""), ("a.example.com", ""),
+            ("a.example.com", "/api"), ("a.example.com", "/api/v2"), ("b.test", "/only"),
+            ("*.deep.example.com", "/d")] {
+        rule := table.groups.len() * 10 + item.1.len()
+        add(&mut table, item.0.clone(), fits(item.1.clone()), rule)
+    }
+    route::table_done(&mut table)
+    for item in [("GET / a.example.com", 20), ("GET /x A.Example.COM:8443", 20),
+            ("GET /api z.example.com", 10),
+            ("GET / y.z.example.com", 10), ("GET / example.com", 0), ("GET / other.test", 0),
+            ("GET / [::1]:80", 0),
+            ("GET /api a.example.com", 34), ("GET /api/x?q=/ a.example.com", 34),
+            ("GET /apix a.example.com", 20),
+            ("GET /api/v2 a.example.com", 37), ("GET /api/v2/x a.example.com", 37),
+            ("GET /api/v2x a.example.com", 34), ("GET /only/x b.test", 35), ("GET /other b.test",
+            0),
+            ("GET / a.example.com.", 20), ("GET /d x.deep.example.com", 42),
+            ("GET /e x.deep.example.com", 10)] {
+        testing::assert_eq_int(&mut t, item.0.clone(), ask(&table, 0, item.0.clone()),
+                item.1.clone())
+    }
+    few := route::table_new()
+    add(&mut few, "b.test", fits("/only"), 7)
+    route::table_done(&mut few)
+    testing::assert_eq_int(&mut t, "no such path", ask(&few, 0, "GET / b.test"), -1)
+    testing::assert_eq_int(&mut t, "no such host", ask(&few, 0, "GET /only c.test"), -1)
+    testing::assert_eq_int(&mut t, "it", ask(&few, 0, "GET /only b.test"), 7)
+    return testing::finish(&t)
+}
+
+func pair(name: str, value: str) (list<byte>, list<byte>) { return name.bytes(), value.bytes() }
+
+func test_the_best_fit_wins() err {
+    t     := testing::new("route order of entries")
+    table := route::table_new()
+    # In the wrong order, so that the table has to sort them.
+    add(&mut table, "*", fits("/a"), 0)
+    q1 := fits("/a")
+    n, v := pair("k", "a%20b")
+    q1.query = [(n, v)]
+    add(&mut table, "*", q1, 1)
+    h1 := fits("/a")
+    n2, v2 := pair("x-one", "Yes")
+    h1.headers = [(n2.clone(), v2.clone())]
+    add(&mut table, "*", h1.clone(), 2)
+    h2 := h1.clone()
+    n3, v3 := pair("x-two", "2")
+    h2.headers = [(n2, v2), (n3, v3)]
+    add(&mut table, "*", h2, 3)
+    m := fits("/a")
+    m.method = "POST".bytes()
+    add(&mut table, "*", m, 4)
+    longer := fits("/a/b")
+    add(&mut table, "*", longer, 5)
+    exact := fits("/a")
+    exact.exact = true
+    exact.method = "PUT".bytes()
+    add(&mut table, "*", exact, 6)
+    add(&mut table, "*", fits("/a"), 7)
+    route::table_done(&mut table)
+    for item in [("GET /a h", 0), ("GET /a?k=a%20b h", 1), ("GET /a?j=1&k=a%20b h", 1),
+            ("GET /a?k=a+b h", 0),
+            ("GET /a?k=x&k=a%20b h", 0), ("GET /a?k h", 0), ("GET /a h|X-ONE:  Yes ", 2),
+            ("GET /a h|X-One: yes", 0),
+            ("GET /a?k=a%20b h|x-one: Yes", 2), ("GET /a h|x-two: 2|x-one: Yes", 3),
+            ("GET /a h|x-two: 2", 0),
+            ("POST /a h|x-one: Yes", 4), ("post /a h", 0), ("POST /a/b h", 5), ("PUT /a h", 6),
+            ("PUT /a/c h", 0), ("GET /b h", -1)] {
+        testing::assert_eq_int(&mut t, item.0.clone(), ask(&table, 0, item.0.clone()),
+                item.1.clone())
+    }
+    return testing::finish(&t)
+}
+
+func test_listeners() err {
+    t     := testing::new("route listeners")
+    table := route::table_new()
+    route::table_add(&mut table, "a.test", false, route::Entry{fits: fits(""), rule: 1, listeners: [
+            false, true]})
+    add(&mut table, "*", fits(""), 2)
+    route::table_done(&mut table)
+    testing::assert_eq_int(&mut t, "not on this one", ask(&table, 0, "GET / a.test"), 2)
+    testing::assert_eq_int(&mut t, "on this one", ask(&table, 1, "GET / a.test"), 1)
+    return testing::finish(&t)
+}
+
+func test_weights() err {
+    t    := testing::new("route order")
+    both := [1, 3, 0]
+    first: list<int>
+    for roll := 0; roll < 8; roll = roll + 1 {
+        order := route::order(&both, roll.clone())
+        testing::assert_eq_int(&mut t, "the other one is a fallback, the one with weight 0 is not",
+                order.len(), 2)
+        first.push(order[0].clone())
+    }
+    want := [0, 1, 1, 1, 0, 1, 1, 1]
+    for i := 0; i < 8; i = i + 1 {
+        testing::assert_eq_int(&mut t, "roll " + i.to_str(), first[i.clone()].clone(),
+                want[i.clone()].clone())
+    }
+    none := [0]
+    testing::assert_eq_int(&mut t, "all at weight 0", route::order(&none, 5).len(), 0)
+    return testing::finish(&t)
+}
+
+func test_paths() err {
+    t := testing::new("route paths")
+    for item in [("/", "/", "/"), ("/a/b", "/a/b", "/a/b"), ("/a/", "/a/", "/a/"), ("/a/../b", "/b",
+            "/b"), ("/../../b", "/b", "/b"),
+            ("/a/b/..", "/a/", "/a/"), ("/a/.", "/a/", "/a/"), ("/./a", "/a", "/a"),
+            ("/a/./b/../c/", "/a/c/", "/a/c/"), ("/..", "/", "/"),
+            ("//a", "//a", "/a"), ("/a//b", "/a//b", "/a/b"), ("/a//../b", "/a/b", "/b"), ("//",
+            "//", "/"), ("/%61%7e%2D", "/a~-", "/a~-"),
+            ("/x/%2e%2E/a", "/a", "/a"), ("/x/..%2fa", "/x/..%2fa", "/a"), ("/a%2Fb", "/a%2Fb",
+            "/a/b"), ("/x%5c..%5Ca", "/x%5c..%5Ca", "/a"),
+            ("/a;b/c;d", "/a;b/c;d", "/a/c"), ("/x/..;/a", "/x/..;/a", "/a"), ("/x/.%3b/a",
+            "/x/.%3b/a", "/x/a"), ("/.well-known/x", "/.well-known/x", "/.well-known/x"), ("/...",
+            "/...", "/..."),
+            ("/a%2", "/a%2", "/a%2"), ("/a%", "/a%", "/a%"), ("/%zz", "/%zz", "/%zz"),
+            ("/%3fa%23%25", "/%3fa%23%25", "/%3fa%23%25"), ("/%C3%A4", "/%C3%A4", "/%C3%A4"),
+            ("/%20", "/%20", "/%20"),
+            ("/%2561", "/%2561", "/%2561"), ("/x/%2e%2e%2fa", "/x/..%2fa", "/a")] {
+        path  := item.0.bytes()
+        plain := item.1.bytes()
+        loose := item.2.bytes()
+        testing::assert_true(&mut t, item.0.clone() + " is " + item.1, route::plain_path(&path) ==
+                plain)
+        testing::assert_true(&mut t, item.0 + " can be " + item.2, route::loose_path(&path) ==
+                loose)
+    }
+    return testing::finish(&t)
+}

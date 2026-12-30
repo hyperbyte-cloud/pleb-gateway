@@ -1,0 +1,307 @@
+import std/io
+import std/sync
+import std/time
+
+import backends/h2client
+import backends/health
+import backends/wire
+import http/h2
+import http/hpack
+import rules/route
+import settings/config
+
+# Connections to the endpoints of the services: making them, and keeping them for the next request.
+
+# A connection to a backend that is done with one request and can take another.
+struct Kept {
+    conn:  wire::Wire,
+    since: int,
+}
+
+# The connections kept for one backend, for the tasks of one thread. These take turns, so nobody comes in between
+# a look at len() and what follows from it.
+struct Pool {
+    ready: channel<Kept>,
+    # What has gone wrong with connecting lately, if anything.
+    refused: channel<Refused>,
+    # Whether the checks say that the endpoint is down. All threads share this: see health.pleb.
+    down: channel<bool>,
+    # The connections with HTTP/2. Whoever makes a new one keeps the others waiting, as one is mostly enough for all.
+    lines: channel<list<list<h2::Line>>>,
+}
+
+# How many connections in a row have failed, and until when to leave the endpoint alone for that.
+struct Refused {
+    times: int,
+    until: int,
+}
+
+func now_ms() int { return time::monotonic_ms() }
+
+func most_kept() int { return 1024 }
+
+# The name of an endpoint, by which a reload finds it again.
+func key(service: str, e: &config::Endpoint) str {
+    return service + " " + config::address_text(e.host.clone(), e.port.clone())
+}
+
+# Names an endpoint and how we speak to it. If that changes, old connections are of no use.
+func connection_kind(s: &config::Service, i: int) str {
+    return key(s.name.clone(), &s.endpoints[i.clone()]) + (if s.endpoints[i].http2 { " 2" } else { " 1" }) + (if s.tls.len() > 0 { " " + s.tls[0].mark.clone() } else { "" })
+}
+
+func lines_new() channel<list<list<h2::Line>>> {
+    out := sync::channel<list<list<h2::Line>>>(1)
+    none: list<list<h2::Line>>
+    e := out.send(none)
+    if e != noerr { return out }
+    return out
+}
+
+# Finds room for a request on a connection with HTTP/2, or makes a new one.
+func join_h2(
+    pool:    &Pool,
+    e:       &config::Endpoint,
+    backing: &list<config::Backing>,
+    fixed:   &list<hpack::Fixed>,
+    limit:   int
+) (wire::Wire, bool, err) {
+    lines, e1 := pool.lines.recv()
+    if e1 != noerr { return wire::nobody(), false, e1 }
+    good: list<list<h2::Line>>
+    out: list<wire::Wire>
+    for line in lines {
+        if h2::is_closing(&line[0]) { continue }
+        if out.len() == 0 { out = h2client::open_stream(&line) }
+        good.push(line)
+    }
+    was := out.len() > 0
+    why := ""
+    if !was {
+        line, e2 := h2client::dial(e, backing, fixed, limit)
+        if e2 != noerr { why = e2.to_str() } else {
+            out = h2client::open_stream(&line)
+            good.push(line)
+        }
+    }
+    e3 := pool.lines.send(good)
+    if e3 != noerr { return wire::nobody(), false, e3 }
+    if out.len() == 0 {
+        return wire::nobody(), false, error("%s", if why == "" { "the backend takes no requests" } else { why })
+    }
+    return out[0].clone(), was, noerr
+}
+
+# Makes the pools for new services, and takes over those of endpoints that the old services have too. Returns the
+# old ones that are left as well.
+func pools_next(
+    services:     &list<config::Service>,
+    old_services: &list<config::Service>,
+    old_pools:    &list<list<Pool>>,
+    marks:        &map<str, channel<bool>>
+) (list<list<Pool>>, list<Pool>) {
+    known := map<str, Pool>{}
+    for i := 0; i < old_services.len(); i = i + 1 {
+        for k := 0; k < old_services[i.clone()].endpoints.len(); k = k + 1 {
+            known.put(connection_kind(&old_services[i.clone()], k.clone()),
+                    old_pools[i.clone()][k.clone()].clone())
+        }
+    }
+    out: list<list<Pool>>
+    for i := 0; i < services.len(); i = i + 1 {
+        row: list<Pool>
+        for k := 0; k < services[i.clone()].endpoints.len(); k = k + 1 {
+            name := key(services[i.clone()].name.clone(), &services[i.clone()].endpoints[k.clone()])
+            full := connection_kind(&services[i.clone()], k.clone())
+            found := known.get(full.clone())
+            if found.is_some {
+                pool := found.value
+                known.delete(full)
+                row.push(Pool{ready: pool.ready, refused: pool.refused, down: down_mark(marks,
+                        name),
+                        lines: pool.lines})
+            } else {
+                row.push(Pool{ready: sync::channel<Kept>(most_kept()),
+                        refused: sync::channel<Refused>(1), down: down_mark(marks, name),
+                        lines: lines_new()})
+            }
+        }
+        out.push(row)
+    }
+    rest: list<Pool>
+    for name, pool in known { rest.push(pool) }
+    return out, rest
+}
+
+# Returns the mark of an endpoint from health.pleb. One that is not checked is never down.
+func down_mark(marks: &map<str, channel<bool>>, name: str) channel<bool> {
+    found := marks.get(name)
+    if found.is_some { return found.value }
+    return health::new()
+}
+
+# Closes a pool that is no longer used, and the connections in it.
+func close_pool(pool: &Pool) {
+    lines, e3 := pool.lines.recv()
+    if e3 == noerr {
+        for line in lines { h2::say_goodbye(&line[0], 0, h2::code_none()) }
+        none: list<list<h2::Line>>
+        e4 := pool.lines.send(none)
+        if e4 != noerr { return }
+    }
+    e1 := pool.ready.close()
+    if e1 != noerr { return }
+    for {
+        kept, have := next_kept(pool)
+        if !have { return }
+        conn := kept.conn
+        e2   := wire::close(&mut conn)
+        if e2 != noerr { continue }
+    }
+}
+
+# Returns the next kept connection, whatever its state, or false if there is none.
+func next_kept(pool: &Pool) (Kept, bool) {
+    if pool.ready.len() > 0 {
+        kept, problem := pool.ready.recv()
+        if problem == noerr { return kept, true }
+    }
+    return Kept{conn: wire::nobody(), since: 0}, false
+}
+
+# Takes a kept connection out of the pool. Unless it is all right to find out later (sure), makes certain that the
+# backend has not closed it.
+func take_kept(pool: &Pool, sure: bool, now: int) (wire::Wire, bool) {
+    for {
+        kept, have := next_kept(pool)
+        if !have { return kept.conn, false }
+        if now - kept.since < 30000 {
+            if sure { return kept.conn, true }
+            conn := kept.conn.clone()
+            if wire::usable(&mut conn) { return conn, true }
+        }
+        dead := kept.conn
+        e2   := wire::close(&mut dead)
+        if e2 != noerr { continue }
+    }
+}
+
+# Keeps a connection for other clients, or closes it if there are plenty.
+func put_back(pool: &Pool, conn: wire::Wire, now: int) err {
+    if conn.two.len() > 0 { return wire::close(&mut conn) }
+    if pool.ready.len() < most_kept() {
+        problem := pool.ready.send(Kept{conn: conn.clone(), since: now})
+        # It fails if a reload has just closed the pool.
+        if problem == noerr { return noerr }
+    }
+    return wire::close(&mut conn)
+}
+
+# Connects to an endpoint within limit milliseconds, over a connection kept in its pool if used allows it.
+# Returns the connection, whether there is one, and whether it was used before. sure says that the request can be
+# sent twice without harm.
+func connect(
+    pool:     &Pool,
+    endpoint: &config::Endpoint,
+    backing:  &list<config::Backing>,
+    fixed:    &list<hpack::Fixed>,
+    limit:    int,
+    used:     bool,
+    sure:     bool,
+    now:      int
+) (wire::Wire, bool, bool) {
+    if used && !endpoint.http2 {
+        kept, have := take_kept(pool, sure, now)
+        if have { return kept, true, true }
+    }
+    # Over HTTP/2 a request joins others.
+    if endpoint.http2 {
+        w, was, e5 := join_h2(pool, endpoint, backing, fixed, limit)
+        if e5 != noerr {
+            note_failure(pool, endpoint, e5.to_str(), true)
+            return w, false, false
+        }
+        forget_failures(pool)
+        return w, true, was
+    }
+    conn, problem := wire::dial(endpoint.host.clone(), endpoint.port.clone(),
+            config::endpoint_name(endpoint),
+            backing, false, limit)
+    if problem != noerr {
+        note_failure(pool, endpoint, problem.to_str(), backing.len() > 0)
+        return conn, false, false
+    }
+    forget_failures(pool)
+    return conn, true, false
+}
+
+# Notes that connecting failed. Whoever has set up TLS or HTTP/2 wants to know what is wrong with it.
+func note_failure(pool: &Pool, endpoint: &config::Endpoint, why: str, say: bool) {
+    times := 1
+    if pool.refused.len() > 0 {
+        old, e1 := pool.refused.recv()
+        if e1 == noerr { times = old.times + 1 }
+    }
+    if times == 1 && say {
+        e4 := io::eprint("cannot use " + config::address_text(endpoint.host.clone(),
+                endpoint.port.clone()) + ": " + why)
+        if e4 != noerr { return }
+    }
+    if pool.refused.len() > 0 { return }
+    e2 := pool.refused.send(Refused{times: times.clone(), until: if times >= 3 { now_ms() + 10000 } else { 0 }})
+    if e2 != noerr { return }
+}
+
+func forget_failures(pool: &Pool) {
+    if pool.refused.len() == 0 { return }
+    old, e3 := pool.refused.recv()
+    if e3 != noerr { return }
+}
+
+# Tells whether to leave an endpoint alone because of failed connections.
+func is_shunned(pool: &Pool) bool {
+    if pool.refused.len() == 0 { return false }
+    r, e1 := pool.refused.recv()
+    if e1 != noerr { return false }
+    e2 := pool.refused.send(r.clone())
+    if e2 != noerr { return false }
+    return now_ms() < r.until
+}
+
+# Tells whether a service has just one endpoint and that can be used.
+func is_simple(endpoints: &list<config::Endpoint>, pools: &list<Pool>) bool {
+    if endpoints.len() != 1 { return false }
+    return endpoints[0].weight > 0 && !health::is_down(&pools[0].down)
+}
+
+# Returns the endpoints to try for a request, in order. Those that are down are left out, and those that refuse
+# connections too, unless there are no others.
+func endpoints_to_try(endpoints: &list<config::Endpoint>, pools: &list<Pool>, roll: int) list<int> {
+    up: list<int>
+    calm: list<int>
+    some := false
+    for i := 0; i < endpoints.len(); i = i + 1 {
+        weight := if health::is_down(&pools[i.clone()].down) { 0 } else { endpoints[i.clone()].weight.clone() }
+        up.push(weight.clone())
+        if weight > 0 {
+            if is_shunned(&pools[i.clone()]) { weight = 0 } else { some = true }
+        }
+        calm.push(weight)
+    }
+    return if some { route::order(&calm, roll) } else { route::order(&up, roll) }
+}
+
+# Moves the endpoints that a request has been to already to the end.
+func untried_first(order: list<int>, tried: &list<int>) list<int> {
+    if tried.len() == 0 { return order }
+    new: list<int>
+    old: list<int>
+    for e in order {
+        seen := false
+        for t in tried.clone() {
+            if t == e { seen = true }
+        }
+        if seen { old.push(e) } else { new.push(e) }
+    }
+    return new + old
+}

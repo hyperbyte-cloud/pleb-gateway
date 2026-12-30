@@ -1,0 +1,85 @@
+import std/crypto/x25519
+import std/encoding/hex
+import std/str
+import std/testing
+
+import tls/tls13
+
+# RFC 8448 section 3 key schedule vectors, and bad input, for tls13.pleb. e2e.py has the real clients.
+
+func unhex(text: str) list<byte> {
+    data, problem := hex::decode(text)
+    if problem != noerr { return [] }
+    return data
+}
+
+func test_rfc8448_key_schedule() err {
+    t      := testing::new("tls13 key schedule")
+    server := unhex("b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e")
+    client := unhex("99381de560e4bd43d23d8e435a7dbafeb3c06e51c13cae4d5413691e529aaf2c")
+    hello  := unhex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+    flight := unhex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+    shared, problem := x25519::scalar_mult(&server, &client)
+    testing::assert_true(&mut t, "key exchange", problem == noerr)
+    hs := tls13::handshake_secret(&shared)
+    testing::assert_eq_str(&mut t, "handshake", hex::encode(&hs),
+            "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+    c_hs := tls13::expand(&hs, "c hs traffic", &hello, 32)
+    testing::assert_eq_str(&mut t, "c hs traffic", hex::encode(&c_hs),
+            "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    s_hs := tls13::expand(&hs, "s hs traffic", &hello, 32)
+    testing::assert_eq_str(&mut t, "s hs traffic", hex::encode(&s_hs),
+            "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    empty: list<byte>
+    iv := tls13::expand(&s_hs, "iv", &empty, 12)
+    testing::assert_eq_str(&mut t, "iv", hex::encode(&iv), "5d313eb2671276ee13000b30")
+    fin := tls13::finished(&c_hs, &flight)
+    testing::assert_eq_str(&mut t, "finished", hex::encode(&fin),
+            "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+    ms := tls13::master_secret(&hs)
+    testing::assert_eq_str(&mut t, "master", hex::encode(&ms),
+            "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+    s_ap := tls13::expand(&ms, "s ap traffic", &flight, 32)
+    testing::assert_eq_str(&mut t, "s ap traffic", hex::encode(&s_ap),
+            "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+    return testing::finish(&t)
+}
+
+# Feeds data to a fresh server and checks that it answers with exactly this alert record.
+func alerts(t: &mut testing::T, label: str, data: &mut list<byte>, alert: str) {
+    s := tls13::new([])
+    out, plain, problem := tls13::feed(&mut s, data)
+    testing::assert_true(t, label.clone() + " fails", problem != noerr && plain.len() == 0)
+    testing::assert_eq_str(t, label.clone(), hex::encode(&out), "150303000202" + alert)
+    # Nothing works after that.
+    out2, plain2, problem2 := tls13::feed(&mut s, data)
+    testing::assert_true(t, label + " stays failed", problem2 != noerr && out2.len() == 0 &&
+            plain2.len() == 0)
+}
+
+func test_bad_input_gets_an_alert() err {
+    t    := testing::new("tls13 bad input")
+    http := ("GET / HTTP/1.1" + str::cr() + str::newline()).bytes()
+    alerts(&mut t, "plain http", &mut http, "0a")
+    noise := unhex("ffffffffffffffffffffffff")
+    alerts(&mut t, "noise", &mut noise, "0a")
+    big := unhex("1603014001")
+    alerts(&mut t, "record over 16384", &mut big, "16")
+    early := unhex("1703030001aa")
+    alerts(&mut t, "data before the handshake", &mut early, "0a")
+    huge := unhex("160301000401ffffff")
+    alerts(&mut t, "hello of 16 MB", &mut huge, "32")
+    cut := unhex("160301000801000004030300ff")
+    alerts(&mut t, "hello that ends early", &mut cut, "32")
+    empty := unhex("1603010000")
+    alerts(&mut t, "empty handshake record", &mut empty, "0a")
+    s    := tls13::new([])
+    part := unhex("160301")
+    out, plain, problem := tls13::feed(&mut s, &mut part)
+    testing::assert_true(&mut t, "part of a record waits", problem == noerr && out.len() == 0 &&
+            plain.len() == 0)
+    hi := "hi".bytes()
+    w, we := tls13::write(&mut s, &hi, &hi, 0, 2)
+    testing::assert_true(&mut t, "no writing before the handshake", we != noerr && w.len() == 0)
+    return testing::finish(&t)
+}

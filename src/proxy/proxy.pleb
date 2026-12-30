@@ -1,0 +1,321 @@
+import std/bytes
+import std/net
+import std/time
+
+import backends/upstream
+import http/forwarded
+import http/http1
+import observe/log
+import observe/metrics
+import proxy/access
+import proxy/client
+import proxy/delivery
+import proxy/identity
+import proxy/problems
+import proxy/record
+import proxy/refusal
+import proxy/state
+import rules/change
+import rules/compression
+import rules/cors
+import rules/route
+import settings/config
+import tls/tls13
+
+# One client connection from start to end: reads requests, finds the rule for each, and has it answered. It runs in a
+# task, so waiting costs no thread.
+
+# Waits for the next request and reads its head into c.buf. Returns where the head ends, -1 if there is none
+# and the connection is done, or -2 if the client has just been told what is wrong.
+func next_head(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    waits:  &config::Waits,
+    first:  bool
+) int {
+    wait := waits.progress.clone()
+    if first {
+        # Whoever connects has mostly sent something by the time that we get here.
+        got := client::read_more(c, 0, wait.clone())
+        if got != client::ready() && got != client::late() { return -1 }
+    }
+    limit  := if first { waits.head.clone() } else { waits.idle.clone() }
+    waited := 0
+    for c.buf.len() == 0 {
+        # Nobody who waits here may hold up the end of the program for long.
+        calm := if limit - waited < 1000 { limit - waited } else { 1000 }
+        if calm <= 0 || !shared.going.open() { return -1 }
+        if c.unbooked.len() > 0 && calm > 200 { calm = 200 }
+        got := client::read_more(c, calm.clone(), wait.clone())
+        if got == client::ready() { break }
+        if got != client::late() { return -1 }
+        record::flush_counts(c, shared, false)
+        waited = waited + calm
+    }
+    c.start = time::monotonic_us()
+    seen     := 0
+    deadline := 0
+    for {
+        # Empty lines in front of a request are to be ignored (RFC 9112 section 2.2).
+        for seen == 0 && c.buf.len() >= 2 && c.buf[0] == 0x0d && c.buf[1] == 0x0a {
+            c.buf = c.buf.slice(2, c.buf.len())
+        }
+        end := http1::head_end(&c.buf, seen.clone(), &shared.words)
+        if end > client::max_head() || (end < 0 && c.buf.len() > client::max_head()) {
+            c.problem = problems::long_head()
+            gone := refusal::refuse(c, 431, false, false, wait.clone())
+            return -2
+        }
+        if end >= 0 { return end }
+        seen = c.buf.len()
+        # Most heads come in one piece, and need no clock.
+        if deadline == 0 { deadline = upstream::now_ms() + waits.head - (if first { waited } else { 0 }) }
+        left := deadline - upstream::now_ms()
+        got := if left > 0 { client::read_more(c, left.clone(), wait.clone()) } else { client::late() }
+        if got == client::late() && c.buf.len() > 0 {
+            c.problem = problems::late_head()
+            gone := refusal::refuse(c, 408, false, false, wait.clone())
+            return -2
+        }
+        if got != client::ready() { return -1 }
+    }
+}
+
+# Puts another path into a head.
+func replace_path(data: &list<byte>, h: &http1::Head, path_end: int, path: &list<byte>) list<byte> {
+    out := data.slice(0, h.target.clone())
+    http1::append_all(&mut out, path)
+    bytes::append(&mut out, data, path_end, data.len())
+    return out
+}
+
+# Whether a backend could take the path for one that has another rule, and one of the two doesn't let everybody in.
+func is_path_ambiguous(
+    c:        &mut client::Client,
+    h:        &http1::Head,
+    v:        &state::Version,
+    door:     int,
+    path_end: int,
+    rule:     int,
+    shared:   &state::Shared
+) bool {
+    path := c.buf.slice(h.target.clone(), path_end.clone())
+    if path.len() == 0 { return false }
+    if path[0] != 0x2f { return false }
+    loose := route::loose_path(&path)
+    if loose == path { return false }
+    data := replace_path(&c.buf, h, path_end, &loose)
+    end  := http1::head_end(&data, 0, &shared.words)
+    if end < 0 { return true }
+    seen := http1::parse_request(&data, end, &shared.words)
+    if seen.bad != 0 { return true }
+    other, size := route::find(&v.settings.table, door, &data, &seen, seen.target + loose.len(),
+            &shared.words)
+    if other == rule { return false }
+    if other >= 0 {
+        if v.settings.rules[other].guarded { return true }
+    }
+    if rule < 0 { return false }
+    return v.settings.rules[rule].guarded.clone()
+}
+
+# Answers the request whose head is c.buf[0..end]. Returns whether another may follow.
+func answer_request(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    v:      &state::Version,
+    end:    int
+) bool {
+    wait := v.settings.waits.progress.clone()
+    h    := http1::parse_request(&c.buf, end.clone(), &shared.words)
+    if h.bad != 0 {
+        # Nobody knows whose it is.
+        if c.renamed {
+            peer := c.peer.clone()
+            identity::set_client(c, peer, forwarded::said_nothing(), shared)
+        }
+        client::forget_destination(c)
+        c.problem = problems::malformed()
+        return refusal::refuse(c, h.bad.clone(), false, false, wait.clone())
+    }
+    # An unread body would be taken for the next request.
+    keep     := h.keep_alive && h.framing == http1::no_body() && shared.going.open() && !c.leaving
+    path_end := h.target.clone()
+    # Whether the path could be written in another way too.
+    odd   := false
+    slash := false
+    for path_end < h.target_end && c.buf[path_end] != 0x3f {
+        b := c.buf[path_end.clone()].clone()
+        if (slash && (b == 0x2f || b == 0x2e)) || b == 0x25 || b == 0x3b || b == 0x5c { odd = true }
+        slash = b == 0x2f
+        path_end = path_end + 1
+    }
+    if odd && c.buf[h.target.clone()] == 0x2f {
+        path  := c.buf.slice(h.target.clone(), path_end.clone())
+        clean := route::plain_path(&path)
+        if clean != path {
+            c.buf = replace_path(&c.buf, &h, path_end.clone(), &clean)
+            end = end + clean.len() - path.len()
+            path_end = h.target + clean.len()
+            h = http1::parse_request(&c.buf, end.clone(), &shared.words)
+        }
+    }
+    door := v.doors[c.door.clone()].clone()
+    if v.settings.proxies.len() > 0 || c.renamed {
+        identity::identify(c, &h, v, shared)
+        if c.said != forwarded::said_nothing() && client::is_secure(c) != c.tls {
+            other := if client::is_secure(c) { v.settings.secure.clone() } else { v.settings.plain.clone() }
+            if other >= 0 { door = other }
+        }
+    }
+    r, matched := route::find(&v.settings.table, door.clone(), &c.buf, &h, path_end.clone(),
+            &shared.words)
+    if odd && is_path_ambiguous(c, &h, v, door, path_end.clone(), r.clone(), shared) {
+        client::forget_destination(c)
+        c.problem = problems::two_ways()
+        c.buf = c.buf.slice(end.clone(), c.buf.len())
+        return refusal::refuse(c, 400, h.is_head.clone(), keep.clone(), wait.clone())
+    }
+    if c.rule != r { c.rule = r.clone() }
+    if c.logged {
+        c.words = log::request_part(&c.buf, &h, path_end.clone(), &shared.parts)
+    }
+    if r < 0 {
+        client::forget_destination(c)
+        c.problem = problems::no_rule()
+        c.buf = c.buf.slice(end.clone(), c.buf.len())
+        return refusal::refuse(c, 404, h.is_head.clone(), keep.clone(), wait.clone())
+    }
+    if v.settings.rules[r].cors.len() > 0 {
+        lines, asks, more := cors::answer_headers(&v.settings.rules[r].cors[0], &c.buf, &h,
+                &shared.words)
+        c.tells = lines
+        # Browsers ask without a password or cookies, so nobody else can answer that.
+        if asks {
+            said := access::check_address_and_rate(c, shared, &v.settings.rules[r], &h, end.clone(),
+                    keep.clone(),
+                    wait.clone())
+            if said != access::allowed() { return said == access::rejected() }
+            client::note_endpoint(c, 0, -1)
+            c.buf = c.buf.slice(end.clone(), c.buf.len())
+            return refusal::answer_empty(c, more, keep.clone(), wait.clone())
+        }
+    }
+    if v.settings.rules[r].compress {
+        vary := ("Vary: Accept-Encoding" + http1::crlf()).bytes()
+        http1::append_all(&mut c.tells, &vary)
+        c.packs = compression::is_accepted(&c.buf, &h, &shared.words)
+    }
+    if v.settings.rules[r].guarded {
+        said := access::check_access(c, shared, v, &v.settings.rules[r], &h, end.clone(),
+                keep.clone())
+        if said != access::allowed() { return said == access::rejected() }
+    }
+    if v.settings.rules[r].body_limit > 0 && h.framing == http1::by_length() && h.size >
+            v.settings.rules[r].body_limit {
+        client::note_endpoint(c, 0, -1)
+        c.problem = problems::too_large()
+        return refusal::refuse(c, 413, h.is_head.clone(), false, wait.clone())
+    }
+    if v.settings.rules[r].redirect.status > 0 {
+        return redirect(c, &v.settings.rules[r].redirect, &h, end, path_end, matched, keep, wait)
+    }
+    return delivery::send_by_rule(c, shared, v, &v.settings.rules[r], &h, end, path_end, matched,
+            keep)
+}
+
+func redirect(
+    c:        &mut client::Client,
+    to:       &change::Redirect,
+    h:        &http1::Head,
+    end:      int,
+    path_end: int,
+    matched:  int,
+    keep:     bool,
+    wait:     int
+) bool {
+    client::note_endpoint(c, 0, -1)
+    # Without a Host, as in HTTP/1.0, there may be nowhere to redirect to.
+    if h.host_end <= h.host && to.host.len() == 0 {
+        return refusal::refuse(c, 400, h.is_head.clone(), false, wait)
+    }
+    where := change::location(to, client::is_secure(c), matched, &c.buf, h, path_end)
+    line  := "Location: ".bytes()
+    http1::append_all(&mut line, &where)
+    line.push(0x0d)
+    line.push(0x0a)
+    c.buf = c.buf.slice(end, c.buf.len())
+    return refusal::refuse_with(c, to.status.clone(), line, h.is_head.clone(), keep, wait)
+}
+
+# Serves a connection that came in at a door until either side is done with it. v is the version that holds.
+func serve(
+    conn:   net::TcpConn,
+    door:   int,
+    shared: &state::Shared,
+    v:      list<state::Version>
+) (list<client::Client>, err) {
+    place := v[0].doors[door.clone()].clone()
+    if place < 0 { return [], net::tcp_close(&mut conn) }
+    tls   := v[0].settings.listeners[place].tls.clone()
+    host  := conn.peer_host.bytes()
+    about := http1::about_client(&host, tls.clone(), &shared.words)
+    c     := client::Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
+            link: v[0].fresh[place.clone()].clone(), buf: [], about: about, unread: false, dice: 0,
+            ip: host.clone(),
+            peer: host, peer_bits: [], renamed: false, said: 0, early: [], extra: [], tells: [],
+            packs: false,
+            heard: false,
+            unbooked: [], key: 0, slot: 0, end_slot: 0, since: 0,
+            start: 0, status: 0, rule: -1, service: -1, endpoint: -1,
+            failed: false, problem: 0, opened: 0, logged: false, received: 0, sent: 0, attempts: 0,
+            words: [],
+            page: log::page_new(), log_start: [], log_key: -1, stream: [], headed: false,
+            final: false, busy: []}
+    two := v[0].settings.listeners[place].http2.clone()
+    if two && c.tls { c.link.http2 = true }
+    record::count_event(shared, metrics::connections(), 1)
+    if v[0].settings.listeners[place].introduced && !identity::read_introduction(&mut c, &v[0],
+            shared) {
+        record::flush_counts(&mut c, shared, true)
+        return [], net::tcp_close(&mut c.conn)
+    }
+    first := true
+    for {
+        client::reset_request(&mut c, v[0].settings.access_log.clone())
+        end := next_head(&mut c, shared, &v[0].settings.waits, first.clone())
+        # A connection that nothing came over was no attempt at a handshake.
+        if first && c.tls {
+            if tls13::established(&c.link) || tls13::peer_closed(&c.link) {
+                record::count_event(shared, metrics::shaken(), 1)
+            } else if c.heard {
+                record::count_event(shared, metrics::not_shaken(), 1)
+            }
+        }
+        if end < 0 {
+            if end == -2 {
+                client::forget_destination(&mut c)
+                record::record_request(&mut c, shared, &v[0], time::monotonic_us())
+            }
+            break
+        }
+        # This is how HTTP/2 begins. Somebody else sees to that.
+        if first && two && (end == 18 || c.link.chosen) {
+            if c.link.chosen || c.buf.slice(0, 18) == shared.preface { return [c], noerr }
+        }
+        # A request keeps the version that holds when its head is there.
+        if !v[0].valid.open() {
+            next, e2 := state::current_version(shared)
+            if e2 != noerr { break }
+            c.leaving = next[0].doors[door.clone()] < 0 || next[0].last
+            if next[0].doors[door.clone()] >= 0 { v = next }
+        }
+        more := answer_request(&mut c, shared, &v[0], end)
+        record::record_request(&mut c, shared, &v[0], time::monotonic_us())
+        if !more { break }
+        first = false
+    }
+    client::close(&mut c)
+    record::flush_counts(&mut c, shared, true)
+    return [], net::tcp_close(&mut c.conn)
+}

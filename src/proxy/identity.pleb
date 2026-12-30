@@ -1,0 +1,59 @@
+import backends/upstream
+import base/addresses
+import base/sock
+import http/forwarded
+import http/http1
+import proxy/client
+import proxy/state
+
+# Who the client is: what a trusted proxy in front says about it, in headers or with the PROXY protocol.
+
+# Takes a new name for the client, as a proxy has it.
+func set_client(c: &mut client::Client, ip: list<byte>, said: int, shared: &state::Shared) {
+    if c.ip == ip && c.said == said { return }
+    c.ip = ip
+    c.said = said
+    secure := client::is_secure(c)
+    c.about = http1::about_client(&c.ip, secure, &shared.words)
+    c.log_start = []
+}
+
+# Finds out who sent the request at hand: whoever is at the other end, or if that is a proxy of ours whom it names.
+func identify(c: &mut client::Client, h: &http1::Head, v: &state::Version, shared: &state::Shared) {
+    if c.peer_bits.len() == 0 { c.peer_bits = addresses::parse_address(&c.peer) }
+    ip   := c.peer.clone()
+    said := forwarded::said_nothing()
+    if addresses::contains(&v.settings.proxies, &c.peer_bits) {
+        named, how := forwarded::client_behind_proxies(&v.settings.proxies, &c.buf, h,
+                &shared.words)
+        if named.len() > 0 { ip = named }
+        said = how
+    }
+    set_client(c, ip, said, shared)
+    c.renamed = c.ip != c.peer || c.said != forwarded::said_nothing()
+}
+
+# Reads what the PROXY protocol says of a new connection. It has to come from a proxy of ours, and in time.
+func read_introduction(c: &mut client::Client, v: &state::Version, shared: &state::Shared) bool {
+    peer := addresses::parse_address(&c.peer)
+    if !addresses::contains(&v.settings.proxies, &peer) { return false }
+    until := upstream::now_ms() + v.settings.waits.head
+    data: list<byte>
+    for {
+        size, ip := forwarded::read_proxy_protocol(&data)
+        if size < 0 { return false }
+        if size > 0 {
+            c.early = data.slice(size, data.len())
+            if ip.len() > 0 {
+                c.peer = ip.clone()
+                set_client(c, ip, forwarded::said_nothing(), shared)
+            }
+            return true
+        }
+        left := until - upstream::now_ms()
+        if left <= 0 { return false }
+        more, got := sock::receive(&c.conn, left)
+        if got != client::ready() { return false }
+        http1::append_all(&mut data, &more)
+    }
+}

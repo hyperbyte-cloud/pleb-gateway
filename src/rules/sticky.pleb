@@ -1,0 +1,46 @@
+import std/crypto/sha256
+import std/encoding/hex
+
+import http/http1
+
+# Cookies that keep a client with one endpoint.
+
+struct Sticky {
+    cookie: list<byte>,
+    # What goes behind the value.
+    rest: list<byte>,
+}
+
+# Finds the value of a cookie, or nothing.
+func cookie_value(
+    data: &list<byte>,
+    h:    &http1::Head,
+    name: &list<byte>,
+    w:    &http1::Words
+) list<byte> {
+    pos := h.first.clone()
+    for pos < h.stop {
+        colon, end := http1::line_at(data, pos.clone(), w)
+        if http1::is_named(data, pos, colon.clone(), "cookie") {
+            from := colon + 1
+            for i := from.clone(); i <= end; i = i + 1 {
+                if i < end {
+                    if data[i.clone()] != 0x3b { continue }
+                }
+                for from < i && http1::blank(data[from.clone()].clone()) { from = from + 1 }
+                part := data.slice(from, i.clone())
+                from = i + 1
+                if part.len() <= name.len() || !http1::starts_with(&part, name) { continue }
+                if part[name.len()] == 0x3d { return part.slice(name.len() + 1, part.len()) }
+            }
+        }
+        pos = end + 2
+    }
+    return []
+}
+
+# What a cookie calls an endpoint, which is written as an address with a port. It doesn't show the address.
+func endpoint_mark(endpoint: str) list<byte> {
+    sum := sha256::sum_str("pleb-gateway " + endpoint)
+    return hex::encode(&sum).slice(0, 16).bytes()
+}

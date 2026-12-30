@@ -1,0 +1,328 @@
+import std/crypto/rand
+import std/math/bits
+import std/net
+
+import backends/upstream
+import backends/wire
+import base/sock
+import http/forwarded
+import http/h2
+import http/hpack
+import http/http1
+import observe/log
+import tls/tls13
+
+# The connection to a client: reading from it and writing to it, whether it is encrypted, plain or one stream of
+# HTTP/2. Sockets don't block; every wait is a poll with a time limit. And what is known about its request at hand.
+
+# A client's connection. buf holds what it sent and nobody has used yet, decrypted.
+struct Client {
+    conn: net::TcpConn,
+    tls:  bool,
+    # Its listener: see Version.
+    door: int,
+    # That listener is gone, so the connection ends after the next answer.
+    leaving: bool,
+    link:    tls13::Server,
+    buf:     list<byte>,
+    # What the backend is told about it.
+    about: list<byte>,
+    # It may be sending what nobody is going to read.
+    unread: bool,
+    # For picking backends. Not for secrets.
+    dice: int,
+    ip:   list<byte>,
+    # Who is at the other end of the connection, as text and as addresses.pleb has it. ip is somebody else if that is a proxy
+    # which we trust, for as long as renamed says so, and said is how the client came to the proxy.
+    peer:      list<byte>,
+    peer_bits: list<byte>,
+    renamed:   bool,
+    said:      int,
+    # What came together with the introduction by a proxy.
+    early: list<byte>,
+    # Lines that this request gets on its way to the backend, and its answer on the way back.
+    extra: list<byte>,
+    tells: list<byte>,
+    # The answer may be compressed.
+    packs: bool,
+    # It has sent something.
+    heard: bool,
+
+    # Requests that are not in the book yet, by how many microseconds they took. They all have the same key and went
+    # to the same endpoint, and since is when the first of them ended. One entry for several costs less.
+    unbooked: list<int>,
+    key:      int,
+    slot:     int,
+    end_slot: int,
+    since:    int,
+
+    # From here on it is about the request at hand, for the metrics and the log. start is when its first byte was
+    # there, in microseconds.
+    start:  int,
+    status: int,
+    # The place of its rule, or -1.
+    rule: int,
+    # Where it went last: a service and one of its endpoints, or -1.
+    service:  int,
+    endpoint: int,
+    # When a WebSocket was opened, or 0.
+    opened: int,
+    # The endpoint gave no proper answer.
+    failed: bool,
+    # What went wrong: see problems.pleb.
+    problem: int,
+    # The rest is only kept if there is a log: bytes both ways, attempts, and what request_part() in log.pleb
+    # says, or nothing if the request was not even read.
+    logged:   bool,
+    received: int,
+    sent:     int,
+    attempts: int,
+    words:    list<byte>,
+    # Lines that the thread does not have yet. They go along with unbooked.
+    page: log::Page,
+    # How a line starts, and the key that this was made for.
+    log_start: list<byte>,
+    log_key:   int,
+
+    # With HTTP/2 this stands for one stream of the connection, and conn and link are not to be touched. headed says that
+    # the head of the answer is out, and final that what goes out next is the last of it.
+    stream: list<h2::Flow>,
+    headed: bool,
+    final:  bool,
+    # Whoever carries the body of the request to the backend leaves word here.
+    busy: list<channel<UploadResult>>,
+}
+
+# What a task that carries a request's body leaves behind: 0 if all of it went, 413 if it is too large, and what it wrote with.
+struct UploadResult {
+    code: int,
+    wire: wire::Wire,
+}
+
+# What became of waiting for a peer.
+func ready() int { return 0 }
+func ended() int { return 1 }
+func late() int { return 2 }
+func broken() int { return 3 }
+
+# Forgets what the next request may not say anew. In a loop over many requests that are alike nothing changes here,
+# and that is on purpose: writing to c costs more than looking at it.
+func reset_request(c: &mut Client, logged: bool) {
+    if c.failed { c.failed = false }
+    if c.problem != 0 { c.problem = 0 }
+    if c.extra.len() > 0 { c.extra = [] }
+    if c.tells.len() > 0 { c.tells = [] }
+    if c.packs { c.packs = false }
+    if logged || c.logged {
+        c.logged = logged
+        c.received = 0
+        c.sent = 0
+        c.attempts = 0
+        c.words = []
+    }
+}
+
+func note_status(c: &mut Client, status: int) {
+    if c.status != status { c.status = status }
+}
+
+# Notes that no rule was found, and no endpoint.
+func forget_destination(c: &mut Client) {
+    c.rule = -1
+    note_endpoint(c, 0, -1)
+}
+
+# Notes where the request went: -1 for no endpoint.
+func note_endpoint(c: &mut Client, service: int, endpoint: int) {
+    if c.service != service { c.service = service }
+    if c.endpoint != endpoint { c.endpoint = endpoint }
+}
+
+func max_head() int { return 65536 }
+
+# Returns how long to wait, given the usual time and the moment to be done by, which is 0 for none.
+func time_left(wait: int, until: int) int {
+    if until == 0 { return wait }
+    left := until - upstream::now_ms()
+    if left <= 0 { return 0 }
+    return if left < wait { left } else { wait }
+}
+
+func is_past(until: int) bool { return until > 0 && upstream::now_ms() >= until }
+
+# Reads what a client has sent, starting with what came along with its introduction.
+func receive(c: &mut Client, limit: int) (list<byte>, int) {
+    if c.early.len() == 0 { return sock::receive(&c.conn, limit) }
+    data := c.early.clone()
+    c.early = []
+    return data, ready()
+}
+
+# Adds what the client sends next to its buffer, if that comes within limit milliseconds. Answers the TLS
+# handshake along the way.
+func read_more(c: &mut Client, limit: int, wait: int) int {
+    if !c.tls {
+        data, got := receive(c, limit.clone())
+        if got != ready() { return got }
+        if c.logged { c.received = c.received + data.len() }
+        if c.buf.len() == 0 { c.buf = data } else { http1::append_all(&mut c.buf, &data) }
+        return ready()
+    }
+    # Records that carry no data don't hold off the deadline.
+    deadline := upstream::now_ms() + limit
+    left     := limit
+    for {
+        data, got := receive(c, left.clone())
+        if got != ready() { return got }
+        c.heard = true
+        out, plain, problem := tls13::feed(&mut c.link, &mut data)
+        failed := problem != noerr
+        if out.len() > 0 {
+            e1 := sock::send(&c.conn, &out, wait.clone())
+            if e1 != noerr { return broken() }
+        }
+        if failed { return broken() }
+        if plain.len() > 0 {
+            if c.logged { c.received = c.received + plain.len() }
+            if c.buf.len() == 0 { c.buf = plain } else { http1::append_all(&mut c.buf, &plain) }
+            return ready()
+        }
+        if tls13::peer_closed(&c.link) { return ended() }
+        left = deadline - upstream::now_ms()
+        if left <= 0 { return late() }
+    }
+}
+
+func send(c: &mut Client, data: list<byte>, wait: int) err {
+    if c.stream.len() > 0 {
+        nothing: list<byte>
+        return send_on_stream(c, &data, &nothing, 0, 0, wait)
+    }
+    if c.logged { c.sent = c.sent + data.len() }
+    if !c.tls { return sock::send(&c.conn, &data, wait.clone()) }
+    none: list<byte>
+    if c.logged { c.sent = c.sent - data.len() }
+    return send_both(c, &none, &data, 0, data.len(), wait.clone())
+}
+
+# Sends first and then data[from..to] to the client.
+func send_both(
+    c:     &mut Client,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    if c.stream.len() > 0 { return send_on_stream(c, first, data, from, to, wait) }
+    if c.logged { c.sent = c.sent + first.len() + to - from }
+    if !c.tls { return sock::send_both(&c.conn, first, data, from.clone(), to.clone(), wait.clone()) }
+    out, problem := tls13::write(&mut c.link, first, data, from.clone(), to.clone())
+    if problem != noerr { return problem }
+    return sock::send(&c.conn, &out, wait.clone())
+}
+
+# Sends first and then data[from..to] on a stream. The first of it is the head of the answer, in HTTP/1.1 and whole.
+func send_on_stream(
+    c:     &mut Client,
+    first: &list<byte>,
+    data:  &list<byte>,
+    from:  int,
+    to:    int,
+    wait:  int
+) err {
+    gone := error("the client has given up")
+    if c.logged { c.sent = c.sent + first.len() + to - from }
+    if c.headed {
+        if !h2::send_data(&c.stream[0], first, data, from, to, c.final.clone(), wait) { return gone }
+        return noerr
+    }
+    end := wire::head_size(first)
+    if end < 0 { return error("no head") }
+    line    := c.stream[0].line[0].clone()
+    block   := hpack::pack_answer(&line.fixed[0], first, end.clone())
+    interim := first[9] == 0x31
+    alone   := first.len() == end && from == to
+    if c.final && !alone && !interim {
+        body := first.slice(end.clone(), first.len())
+        sent := h2::send_all(&c.stream[0], &block, &body, data, from.clone(), to.clone())
+        if sent < 0 { return gone }
+        if sent > 0 {
+            c.headed = true
+            return noerr
+        }
+    }
+    if !h2::send_head(&c.stream[0], &block, alone && c.final && !interim) { return gone }
+    if interim { return noerr }
+    c.headed = true
+    if alone { return noerr }
+    rest := first.slice(end, first.len())
+    if !h2::send_data(&c.stream[0], &rest, data, from, to, c.final.clone(), wait) { return gone }
+    return noerr
+}
+
+# Ends an answer on a stream, with these lines as trailers if there are any.
+func end_stream(c: &mut Client, trailers: &list<byte>) bool {
+    if trailers.len() == 0 { return h2::send_end(&c.stream[0]) }
+    block: list<byte>
+    line := c.stream[0].line[0].clone()
+    hpack::put_lines(&mut block, &line.fixed[0], trailers, 0, trailers.len())
+    return h2::send_head(&c.stream[0], &block, true)
+}
+
+# The same, with the trailers that the backend sent.
+func end_stream_like(c: &mut Client, backend: &mut wire::Wire) bool {
+    trailers: list<byte>
+    if backend.two.len() > 0 { trailers = backend.two[0].trailers.clone() }
+    return end_stream(c, &trailers)
+}
+
+# Says goodbye. Closing with unread bytes from the client would reset the connection, and could cost it our last
+# answer, so it gets a second to read that if it may still be sending.
+func close(c: &mut Client) {
+    if c.tls && tls13::established(&c.link) {
+        bye, e1 := tls13::close_notify(&mut c.link)
+        if e1 != noerr { return }
+        e2 := sock::send(&c.conn, &bye, 1000)
+        if e2 != noerr { return }
+    }
+    if !c.unread && c.buf.len() == 0 { return }
+    e3 := net::tcp_shutdown(&c.conn, net::shut_wr())
+    if e3 != noerr { return }
+    deadline := upstream::now_ms() + 1000
+    for {
+        left := deadline - upstream::now_ms()
+        if left <= 0 { return }
+        data, got := sock::receive(&c.conn, left.clone())
+        if got != ready() { return }
+    }
+}
+
+# The next number of a sequence that looks random (xorshift).
+func next_random(c: &mut Client) int {
+    x := c.dice.clone()
+    if x == 0 {
+        seed, problem := rand::u32()
+        x = if problem == noerr { seed + 1 } else { 1 }
+    }
+    x = bits::bit_xor(x.clone(), bits::bit_and(bits::shl(x.clone(), 13), 4294967295))
+    x = bits::bit_xor(x.clone(), bits::shr(x.clone(), 17))
+    x = bits::bit_xor(x.clone(), bits::bit_and(bits::shl(x.clone(), 5), 4294967295))
+    c.dice = x.clone()
+    return x.clone()
+}
+
+# Ends an answer that is not whole, so that the client can tell.
+func abort_answer(c: &mut Client) {
+    if c.stream.len() > 0 {
+        h2::release(&c.stream[0], h2::code_internal())
+        return
+    }
+    e := net::tcp_shutdown(&c.conn, net::shut_rdwr())
+    if e != noerr { return }
+}
+
+# Whether the client uses HTTPS, with us or with the proxy in front.
+func is_secure(c: &mut Client) bool {
+    return if c.said == forwarded::said_nothing() { c.tls.clone() } else { c.said == forwarded::said_https() }
+}

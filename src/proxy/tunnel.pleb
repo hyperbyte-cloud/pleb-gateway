@@ -1,0 +1,132 @@
+import std/net
+
+import backends/wire
+import base/sock
+import http/http1
+import proxy/client
+import proxy/state
+import tls/tls13
+
+# WebSockets: once both sides agree, bytes go both ways as they come.
+
+# Passes bytes both ways until both sides are done, one of them fails, nothing has come for idle milliseconds, or
+# the program is to stop. down is what the backend has sent already.
+#
+# One task looks after both directions, so it never waits for only one of them: two peers that both send first and
+# read later would hold each other up.
+func tunnel(
+    c:       &mut client::Client,
+    backend: &mut wire::Wire,
+    down:    list<byte>,
+    idle:    int,
+    shared:  &state::Shared
+) {
+    # What is on its way to the backend, and what is on its way to the client, encrypted if need be.
+    up, e9 := wire::sealed(backend, c.buf.clone())
+    if e9 != noerr { return }
+    c.buf = []
+    none: list<byte>
+    if c.logged { c.sent = c.sent + down.len() }
+    if c.tls && down.len() > 0 {
+        sealed, e1 := tls13::write(&mut c.link, &none, &down, 0, down.len())
+        if e1 != noerr { return }
+        down = sealed
+    }
+    # Whether a side has said that it will send no more, and whether the other side has been told.
+    client_done  := false
+    backend_done := false
+    client_told  := false
+    backend_told := false
+    quiet        := 0
+    for {
+        if up.len() > 0 {
+            sent, full, e2 := net::tcp_write_nb(&backend.tcp, up.clone())
+            if e2 != noerr { return }
+            up = up.slice(sent, up.len())
+        }
+        if down.len() > 0 {
+            sent, full, e3 := net::tcp_write_nb(&c.conn, down.clone())
+            if e3 != noerr { return }
+            down = down.slice(sent, down.len())
+        }
+        if client_done && up.len() == 0 && !backend_told {
+            backend_told = true
+            bye, e4 := wire::finish_sending(backend)
+            if e4 != noerr { return }
+            up = bye
+            if up.len() > 0 { continue }
+        }
+        if backend_done && down.len() == 0 && !client_told {
+            client_told = true
+            if c.tls {
+                bye, e5 := tls13::close_notify(&mut c.link)
+                if e5 != noerr { return }
+                down = bye
+                continue
+            }
+            e6 := net::tcp_shutdown(&c.conn, net::shut_wr())
+            if e6 != noerr { return }
+        }
+        if backend_told && client_told && down.len() == 0 && up.len() == 0 { return }
+        # Only look at what can be acted on. Each side is read once its last bytes are gone, so that no more than one
+        # piece waits in each direction.
+        fds: list<int>
+        events: list<int>
+        client_fd := (if up.len() == 0 && !client_done { net::poll_in() } else { 0 }) +
+                (if down.len() > 0 { net::poll_out() } else { 0 })
+        if client_fd > 0 {
+            fds.push(c.conn.fd.clone())
+            events.push(client_fd.clone())
+        }
+        other := (if down.len() == 0 && !backend_done { net::poll_in() } else { 0 }) +
+                (if up.len() > 0 { net::poll_out() } else { 0 })
+        if other > 0 {
+            fds.push(backend.tcp.fd.clone())
+            events.push(other.clone())
+        }
+        calm := if idle - quiet < 1000 { idle - quiet } else { 1000 }
+        if calm <= 0 || !shared.going.open() || fds.len() == 0 { return }
+        seen, e7 := net::poll_many(fds, events, calm.clone())
+        if e7 != noerr { return }
+        some := false
+        for s in seen.clone() {
+            if s != 0 { some = true }
+        }
+        if !some {
+            quiet = quiet + calm
+            continue
+        }
+        quiet = 0
+        if up.len() == 0 && !client_done && seen[0] != 0 && client_fd > 0 {
+            data, got := sock::receive(&c.conn, 0)
+            if got == client::broken() { return }
+            if got == client::ended() { client_done = true }
+            if got == client::ready() {
+                if c.tls {
+                    out, plain, bad := tls13::feed(&mut c.link, &mut data)
+                    if out.len() > 0 { http1::append_all(&mut down, &out) }
+                    if bad != noerr { return }
+                    up = plain
+                    if tls13::peer_closed(&c.link) { client_done = true }
+                } else { up = data }
+                if c.logged { c.received = c.received + up.len() }
+                hidden, e10 := wire::sealed(backend, up)
+                if e10 != noerr { return }
+                up = hidden
+            }
+        }
+        if down.len() == 0 && !backend_done && seen[seen.len() - 1] != 0 && other > 0 {
+            data, got := wire::receive(backend, 0)
+            if got == client::broken() { return }
+            if got == client::ended() { backend_done = true }
+            if got == client::ready() {
+                if c.logged { c.sent = c.sent + data.len() }
+                if c.tls {
+                    sealed, e8 := tls13::write(&mut c.link, &none, &data, 0, data.len())
+                    if e8 != noerr { return }
+                    down = sealed
+                } else { down = data }
+            }
+        }
+    }
+}

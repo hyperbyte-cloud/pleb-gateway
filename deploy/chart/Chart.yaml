@@ -2,8 +2,8 @@ apiVersion: v2
 name: pleb-gateway
 description: A Kubernetes ingress and Gateway API implementation written in Pleb
 type: application
-version: 0.8.0
-appVersion: 0.8.0
+version: 0.8.1
+appVersion: 0.8.1
 kubeVersion: ">=1.25.0-0"
 home: https://pleb-gateway.hyperbyte.cloud
 sources: ["https://github.com/hyperbyte-cloud/pleb-gateway"]

@@ -1,0 +1,172 @@
+import std/str
+
+import base/addresses
+import http/http1
+import rules/change
+import rules/cors
+import rules/limits
+import rules/route
+import rules/sticky
+import tls/keys
+import tls/x509
+
+# What the settings say once they are read: listeners, certificates, services and rules.
+
+struct Listener {
+    name: str,
+    # What was configured, and what that means.
+    address: str,
+    host:    str,
+    port:    int,
+    tls:     bool,
+    # Clients may use HTTP/2.
+    http2: bool,
+    # Every connection starts with what a proxy says of the client.
+    introduced: bool,
+}
+
+struct Endpoint {
+    # An address. name is the name that it was found under, if it was given as one. Until names.pleb has looked it up
+    # both are that name.
+    host:   str,
+    name:   str,
+    port:   int,
+    weight: int,
+    # It speaks HTTP/2.
+    http2: bool,
+}
+
+# How often to ask the endpoints of a service whether they work, and how long to wait for each. Without a path a
+# connection is enough.
+struct Health {
+    on:       bool,
+    path:     str,
+    interval: int,
+    timeout:  int,
+}
+
+# Who a backend has to be, and who may say so.
+struct Backing {
+    # Empty for the host name or the address of each endpoint.
+    name:  str,
+    trust: x509::Trust,
+    # Different for every other backing, so that a reload can tell.
+    mark: str,
+}
+
+struct Service {
+    name:      str,
+    endpoints: list<Endpoint>,
+    health:    Health,
+    # For TLS, or nothing for plain HTTP.
+    tls: list<Backing>,
+    # The cookie that keeps a client with one endpoint, if there is one.
+    sticky: list<sticky::Sticky>,
+    # There is no such thing, and whoever asks for it gets a 500.
+    missing: bool,
+}
+
+# Where a rule sends its requests: a service, by its place in the list, and its share of them.
+struct Target {
+    service: int,
+    weight:  int,
+}
+
+# A service that is asked whether a request may come in.
+struct Login {
+    service: int,
+    path:    list<byte>,
+    # What of its answer goes on to the backend, by names in lower case.
+    headers: list<list<byte>>,
+    # Where clients have to sign in, up to where their own address goes, or nothing.
+    signin: list<byte>,
+}
+
+struct Rule {
+    # The place of its route in route_names.
+    route:   int,
+    targets: list<Target>,
+    # The weights of targets again, for route::order.
+    weights:  list<int>,
+    request:  http1::Changes,
+    response: http1::Changes,
+    rewrite:  change::Rewrite,
+    redirect: change::Redirect,
+    # How often to try again, and after which statuses.
+    retries:  int,
+    retry_on: list<int>,
+    # Milliseconds for the whole request and for each attempt, or 0 for no limit.
+    request_limit: int,
+    attempt_limit: int,
+    # Who may come in: everybody if allow is empty, but for those in deny. Then there is one of each of the others, or
+    # nothing. guarded says that there is any of this.
+    guarded:  bool,
+    allow:    list<addresses::Net>,
+    deny:     list<addresses::Net>,
+    rate:     list<limits::Rate>,
+    password: list<limits::Password>,
+    login:    list<Login>,
+    # Which other sites may use the answers, or nothing.
+    cors: list<cors::Cors>,
+    # Whether to compress text.
+    compress: bool,
+    # The largest body, or 0 for any.
+    body_limit: int,
+}
+
+struct Config {
+    listeners: list<Listener>,
+    certs:     list<keys::KeyPair>,
+    # For each certificate the places of the listeners that it is for, or nothing for all.
+    certs_at:    list<list<int>>,
+    services:    list<Service>,
+    route_names: list<str>,
+    rules:       list<Rule>,
+    table:       route::Table,
+    # The address for metrics and readiness, or an empty one.
+    admin:       str,
+    access_log:  bool,
+    connections: int,
+    waits:       Waits,
+    # Proxies that we believe about their clients, and what a request counts as coming to that one of them got over
+    # HTTP or HTTPS: the place of a listener, or -1.
+    proxies: list<addresses::Net>,
+    plain:   int,
+    secure:  int,
+}
+
+# How many milliseconds to wait: for a whole request head, for the next request on an open connection, for a
+# backend to accept a connection, and for a body or a backend to make any progress.
+struct Waits {
+    connect:  int,
+    head:     int,
+    idle:     int,
+    progress: int,
+    # For a WebSocket that nothing comes over.
+    tunnel: int,
+    # How long to go on taking new connections once the program is told to stop.
+    drain: int,
+}
+
+func no_rule() Rule {
+    return Rule{route: 0, targets: [], weights: [], request: http1::no_changes(),
+            response: http1::no_changes(), rewrite: change::no_rewrite(),
+            redirect: change::no_redirect(), retries: 0, retry_on: [], request_limit: 0,
+            attempt_limit: 0, guarded: false, allow: [], deny: [], rate: [], password: [],
+            login: [], cors: [], compress: false, body_limit: 0}
+}
+
+func empty() Config {
+    return Config{listeners: [], certs: [], certs_at: [], services: [], route_names: [], rules: [],
+            table: route::table_new(), admin: "", access_log: true, connections: 0,
+            waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0, drain: 0},
+            proxies: [], plain: -1, secure: -1}
+}
+
+# Writes an address and a port the way that address() reads them.
+func address_text(host: str, port: int) str {
+    return (if str::contains(host.clone(), ":") { "[" + host.clone() + "]" } else { host.clone() }) + ":" + port.to_str()
+}
+
+# Who an endpoint is.
+func endpoint_name(e: &Endpoint) str { return if e.name != "" { e.name.clone() } else { e.host.clone() } }

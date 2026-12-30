@@ -1,0 +1,123 @@
+import observe/log
+import observe/metrics
+import proxy/client
+import proxy/state
+
+# Writing down what became of a request, for the metrics and the access log.
+
+# Books an attempt at the endpoint with this slot, for one that the request did not end with.
+func count_attempt(shared: &state::Shared, slot: int, failed: bool, retried: bool) {
+    book, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    metrics::add_attempts(&mut book, slot.clone(), 1, failed)
+    if retried { metrics::add_retry(&mut book, slot) }
+    e2 := shared.book.send(book)
+    if e2 != noerr { return }
+}
+
+func count_event(shared: &state::Shared, which: int, n: int) {
+    book, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    metrics::add_plain(&mut book, which, n)
+    e2 := shared.book.send(book)
+    if e2 != noerr { return }
+}
+
+# Counts and logs a request that is over. now is the time in microseconds.
+func record_request(c: &mut client::Client, shared: &state::Shared, v: &state::Version, now: int) {
+    us     := now - c.start
+    number := -1
+    slot   := -1
+    route  := -1
+    if c.rule >= 0 {
+        route = v.settings.rules[c.rule.clone()].route.clone()
+        number = v.numbers.routes[route.clone()].clone()
+        slot = v.numbers.route_slots[route.clone()].clone()
+    }
+    key := metrics::request_key(v.numbers.listeners[v.doors[c.door.clone()].clone()].clone(),
+            number,
+            c.status.clone())
+    end_slot := -1
+    if c.endpoint >= 0 { end_slot = v.numbers.endpoint_slots[c.service.clone()][c.endpoint.clone()].clone() }
+    if c.unbooked.len() > 0 {
+        if key != c.key || end_slot != c.end_slot || c.failed || now - c.since > 200000 ||
+                c.unbooked.len() >= 64 {
+            flush_counts(c, shared, false)
+        }
+    }
+    if c.unbooked.len() == 0 {
+        c.key = key
+        c.slot = slot
+        c.end_slot = end_slot
+        c.since = now.clone()
+    }
+    # The time of a WebSocket is the time that it took to open it.
+    c.unbooked.push(if c.opened > 0 { c.opened - c.start } else { us.clone() })
+    if c.logged { write_line(c, shared, v, route, us, now) }
+    if c.failed { flush_counts(c, shared, false) }
+}
+
+# Puts the requests that have been waiting for it in the book, and the end of the connection if closing.
+func flush_counts(c: &mut client::Client, shared: &state::Shared, closing: bool) {
+    if c.page.count > 0 { hand_over_log(c, shared) }
+    if c.unbooked.len() == 0 && !closing { return }
+    b, e1 := shared.book.recv()
+    if e1 != noerr { return }
+    if c.unbooked.len() > 0 {
+        metrics::add_requests(&mut b, c.key.clone(), c.slot.clone(), &c.unbooked)
+        if c.end_slot >= 0 {
+            metrics::add_attempts(&mut b, c.end_slot.clone(), c.unbooked.len(), c.failed.clone())
+        }
+    }
+    if closing { metrics::add_plain(&mut b, metrics::connections(), -1) }
+    e2 := shared.book.send(b)
+    c.unbooked = []
+    if e2 != noerr { return }
+}
+
+func write_line(
+    c:      &mut client::Client,
+    shared: &state::Shared,
+    v:      &state::Version,
+    route:  int,
+    us:     int,
+    now:    int
+) {
+    # A new connection does not know the time of day.
+    if c.page.offset == 0 { hand_over_log(c, shared) }
+    # The first problem is none, and its text is empty.
+    if c.log_key != c.key || c.log_start.len() == 0 {
+        door := v.doors[c.door.clone()].clone()
+        name := if route < 0 { shared.problems[0].clone() } else { v.numbers.route_names[route].clone() }
+        c.log_start = log::start_part(&c.ip, &v.numbers.listener_names[door], &name, &shared.parts)
+        c.log_key = c.key.clone()
+    }
+    end := shared.problems[0].clone()
+    if c.endpoint >= 0 && c.attempts == 1 && c.problem == 0 {
+        # The usual end is ready made.
+        end = v.numbers.endpoint_ends[c.service.clone()][c.endpoint.clone()].clone()
+    } else {
+        endpoint := if c.endpoint < 0 { end } else { v.numbers.endpoint_names[c.service.clone()][c.endpoint.clone()].clone() }
+        end = log::end_part(&endpoint, c.attempts.clone(), &shared.problems[c.problem.clone()],
+                &shared.parts)
+    }
+    start    := c.log_start.clone()
+    words    := c.words.clone()
+    status   := c.status.clone()
+    received := c.received.clone()
+    sent     := c.sent.clone()
+    log::line(&mut c.page, &start, &words, status, received, sent, us, &end, now, &shared.parts)
+    # Long lines don't wait for others.
+    if c.page.lines.len() > 8192 { hand_over_log(c, shared) }
+}
+
+# Moves the lines of a connection to the page of the thread.
+func hand_over_log(c: &mut client::Client, shared: &state::Shared) {
+    page, e1 := shared.page.recv()
+    if e1 != noerr { return }
+    log::collect(&mut page, &mut c.page)
+    lost := if page.lines.len() >= log::enough() { log::hand_over(&mut page, &shared.pieces) } else { 0 }
+    e2 := shared.page.send(page)
+    if e2 != noerr { return }
+    if lost > 0 { count_event(shared, metrics::lost(), lost) }
+}
