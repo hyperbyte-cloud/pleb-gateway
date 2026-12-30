@@ -7,7 +7,7 @@ import rules/cors
 import rules/limits
 import rules/route
 import rules/sticky
-import tls/keys
+import tls/key_pairs
 import tls/x509
 
 # What the settings say once they are read: listeners, certificates, services and rules.
@@ -116,7 +116,7 @@ struct Rule {
 
 struct Config {
     listeners: list<Listener>,
-    certs:     list<keys::KeyPair>,
+    certs:     list<key_pairs::KeyPair>,
     # For each certificate the places of the listeners that it is for, or nothing for all.
     certs_at:    list<list<int>>,
     services:    list<Service>,

@@ -1,5 +1,6 @@
 import std/bytes
 import std/crypto/aes
+import std/crypto/chacha20
 import std/crypto/hmac
 import std/crypto/p256
 import std/crypto/rand
@@ -11,8 +12,7 @@ import std/math/bits
 import std/str
 
 import base/ascii
-import tls/aead
-import tls/keys
+import tls/key_pairs
 import tls/tlsmsg
 
 # A TLS 1.3 server (RFC 8446) that turns bytes in into bytes out and never touches a socket.
@@ -45,7 +45,7 @@ struct Traffic {
 
 # Certificates, and which of them are for each name, in lower case. A wildcard is under its name with the star.
 struct Shelf {
-    pairs: list<keys::KeyPair>,
+    pairs: list<key_pairs::KeyPair>,
     names: map<str, list<int>>,
 }
 
@@ -77,7 +77,7 @@ func no_traffic() Traffic {
 }
 
 # Starts a connection. The first of certs is for clients that name no host, or one that none is for.
-func new(certs: list<keys::KeyPair>) Server {
+func new(certs: list<key_pairs::KeyPair>) Server {
     return Server{certs: shelf(certs), stage: Stage.hello, inbox: [], handshake: [],
             transcript: sha256::new(), suite: 0,
             asked: 0, reading: no_traffic(), writing: no_traffic(), next_read: [], flight_hash: [],
@@ -281,7 +281,7 @@ func seal(
             continue
         }
         inner := out.slice(start.clone(), out.len())
-        body, problem := aead::seal(&t.chacha, &n, &head, &inner)
+        body, problem := chacha20::seal(&t.chacha, &n, &inner, &head)
         if problem != noerr { return problem }
         for i := 0; i < inner.len(); i = i + 1 { out[start + i] = body[i].clone() }
         bytes::append(out, &body, inner.len(), body.len())
@@ -306,7 +306,7 @@ func fail(s: &mut Server, alert: int, why: str) (list<byte>, err) {
     return out, error("tls: %s", why)
 }
 
-func shelf(pairs: list<keys::KeyPair>) Shelf {
+func shelf(pairs: list<key_pairs::KeyPair>) Shelf {
     names := map<str, list<int>>{}
     for i := 0; i < pairs.len(); i = i + 1 {
         for host in pairs[i.clone()].hosts.clone() {
@@ -322,7 +322,7 @@ func shelf(pairs: list<keys::KeyPair>) Shelf {
 }
 
 # Whether the client accepts what a certificate's key signs.
-func suits(pair: &keys::KeyPair, h: &tlsmsg::Hello) bool {
+func suits(pair: &key_pairs::KeyPair, h: &tlsmsg::Hello) bool {
     return if pair.key.len() > 0 { h.ecdsa.clone() } else { h.rsa.clone() }
 }
 
@@ -598,7 +598,7 @@ func on_record(
             if wrong != noerr { return refuse(s, 20, "record does not decrypt") }
         } else {
             body := buf.slice(from.clone(), end.clone())
-            data, wrong := aead::open(&s.reading.chacha, &n, &head, &body)
+            data, wrong := chacha20::open(&s.reading.chacha, &n, &body, &head)
             if wrong != noerr { return refuse(s, 20, "record does not decrypt") }
             for i := 0; i < data.len(); i = i + 1 { buf[from + i] = data[i].clone() }
         }

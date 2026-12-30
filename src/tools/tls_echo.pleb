@@ -5,12 +5,12 @@ import std/os
 import std/strconv
 import std/sync
 
-import tls/keys
+import tls/key_pairs
 import tls/tls13
 
 # A TLS echo server for e2e.py: tls_echo PORT. Serves the certificates that testdata.py makes.
 
-func echo(conn: net::TcpConn, certs: list<keys::KeyPair>) err {
+func echo(conn: net::TcpConn, certs: list<key_pairs::KeyPair>) err {
     s := tls13::new(certs)
     for {
         data, e1 := net::tcp_read(&conn, 65536)
@@ -35,13 +35,13 @@ func echo(conn: net::TcpConn, certs: list<keys::KeyPair>) err {
     return net::tcp_close(&mut conn)
 }
 
-func load(name: str, host: str) (keys::KeyPair, err) {
-    none := keys::no_pair()
+func load(name: str, host: str) (key_pairs::KeyPair, err) {
+    none := key_pairs::no_pair()
     cert, e1 := os::read_file("testdata/" + name.clone() + ".pem")
     if e1 != noerr { return none, e1 }
     key, e2 := os::read_file("testdata/" + name + ".key.pem")
     if e2 != noerr { return none, e2 }
-    return keys::load(cert, key, [host], p256::tables())
+    return key_pairs::load(cert, key, [host], p256::tables())
 }
 
 func main() err {
@@ -50,7 +50,7 @@ func main() err {
     if argv.len() < 1 { return error("usage: tls_echo PORT") }
     port, e2 := strconv::atoi(argv[0].clone())
     if e2 != noerr { return e2 }
-    certs: list<keys::KeyPair>
+    certs: list<key_pairs::KeyPair>
     for item in [("default", "localhost"), ("a", "a.test"), ("wild", "*.wild.test"), ("exact",
             "x.wild.test"), ("rsa", "rsa.test"), ("rsa3072", "rsa3072.test"), ("rsa", "both.test"),
             ("a", "both.test")] {

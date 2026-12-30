@@ -10,7 +10,6 @@ import base/ascii
 import kube/cluster_api
 import kube/ingress
 import settings/rule_reader
-import tls/keys
 
 # Turns the objects of the Kubernetes Gateway API into settings, and says in their status what came of them.
 #

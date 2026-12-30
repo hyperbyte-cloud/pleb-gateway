@@ -1,6 +1,6 @@
 # pleb-gateway
 
-An HTTP gateway and Kubernetes ingress written entirely in [Pleb](https://pleblang.github.io/pleb/), down to its own TLS 1.3. It routes HTTP/1.1, HTTP/2, gRPC and WebSockets to your backends, and has no third-party dependencies.
+An HTTP gateway and Kubernetes ingress written entirely in [Pleb](https://pleblang.github.io/pleb/). It routes HTTP/1.1, HTTP/2, gRPC and WebSockets to your backends over TLS 1.3 or plain connections, and has no third-party dependencies.
 
 **[Documentation](https://pleb-gateway.hyperbyte.cloud/docs.html)** · [Website](https://pleb-gateway.hyperbyte.cloud) · [Releases](https://github.com/hyperbyte-cloud/pleb-gateway/releases)
 

@@ -79,7 +79,7 @@ idx=idx[:a]+'<!-- charts -->\n<div class="charts">'+'\n'.join(chart(t) for t in 
 a,b=idx.index('<!-- cost -->'),idx.index('<!-- /cost -->')
 idx=idx[:a]+'<!-- cost -->\n'+cost()+'\n'+idx[b:]
 open('site/index.html','w').write(idx)
-head=idx[:idx.index('<body>')].replace('<title>pleb-gateway: an HTTP gateway written in Pleb</title>','<title>pleb-gateway docs</title>').replace('An HTTP gateway written entirely in Pleb, with routing, health checks, retries, metrics and its own TLS 1.3 server.','How to install, configure and run pleb-gateway.')
+head=idx[:idx.index('<body>')].replace('<title>pleb-gateway: an HTTP gateway written in Pleb</title>','<title>pleb-gateway docs</title>').replace('An HTTP gateway and Kubernetes ingress written entirely in Pleb, with routing, health checks, retries, metrics and TLS 1.3.','How to install, configure and run pleb-gateway.')
 top=idx[idx.index('<body>'):idx.index('<main')].replace('href="docs.html"','href="docs.html" aria-current="page"').replace('#speed','index.html#speed')
 foot=idx[idx.index('<footer>'):]
 open('site/docs.html','w').write(head+top+'<div class="wrap docs">\n<aside class="side"><nav aria-label="Docs">\n'+'\n'.join(nav)+'\n</nav></aside>\n<main class="text" id="main">\n'+'\n'.join(body)+'\n</main>\n</div>\n\n'+foot)

@@ -9,7 +9,7 @@ import settings/config
 import settings/rule_reader
 import settings/service_reader
 import settings/values
-import tls/keys
+import tls/key_pairs
 import tls/x509
 
 # Reads the settings file: TOML, or JSON of the same shape. See example.toml.
@@ -42,14 +42,14 @@ func read_listener(value: json, where: str) (config::Listener, err) {
             noerr
 }
 
-# known has pairs that were read before, by keys::mark(), and saves reading and checking them again.
+# known has pairs that were read before, by key_pairs::mark(), and saves reading and checking them again.
 func read_certificate(
     value: json,
     table: p256::Tables,
-    known: &map<str, keys::KeyPair>,
+    known: &map<str, key_pairs::KeyPair>,
     where: str
-) (keys::KeyPair, err) {
-    none := keys::no_pair()
+) (key_pairs::KeyPair, err) {
+    none := key_pairs::no_pair()
     e1   := values::check_known(value.clone(), ["hosts", "cert", "key", "listeners"], where.clone())
     if e1 != noerr { return none, e1 }
     cert, e2 := values::text(value.clone(), "cert", "", where.clone())
@@ -69,13 +69,13 @@ func read_certificate(
     if e5 != noerr { return none, values::wrong(where + "cert", "cannot read " + cert) }
     key_pem, e6 := os::read_file(key.clone())
     if e6 != noerr { return none, values::wrong(where + "key", "cannot read " + key) }
-    before := known.get(keys::mark(&cert_pem, &key_pem))
+    before := known.get(key_pairs::mark(&cert_pem, &key_pem))
     if before.is_some {
         same := before.value
         same.hosts = hosts
         return same, noerr
     }
-    pair, e7 := keys::load(cert_pem, key_pem, hosts, table)
+    pair, e7 := key_pairs::load(cert_pem, key_pem, hosts, table)
     if e7 != noerr { return none, values::wrong(str::trim_suffix(where, "."), e7.to_str()) }
     return pair, noerr
 }
@@ -171,13 +171,13 @@ func read_certificates(
     c:     &mut config::Config,
     doc:   json,
     doors: &map<str, int>,
-    old:   &list<keys::KeyPair>
+    old:   &list<key_pairs::KeyPair>
 ) err {
     certs, e10 := values::items(doc.clone(), "certificates", "")
     if e10 != noerr { return e10 }
     table := p256::Tables{native: [], plain: []}
     if certs.len() > 0 { table = if old.len() > 0 { old[0].table.clone() } else { p256::tables() } }
-    known := map<str, keys::KeyPair>{}
+    known := map<str, key_pairs::KeyPair>{}
     for pair in old.clone() { known.put(pair.mark.clone(), pair) }
     for i := 0; i < certs.len(); i = i + 1 {
         pair, e := read_certificate(certs[i.clone()].clone(), table.clone(), &known,
@@ -208,7 +208,7 @@ func read_certificates(
 }
 
 # Reads everything in doc into c.
-func read(c: &mut config::Config, doc: json, old: &list<keys::KeyPair>) err {
+func read(c: &mut config::Config, doc: json, old: &list<key_pairs::KeyPair>) err {
     e1 := values::check_known(doc.clone(), ["listeners", "certificates", "services", "routes",
             "limits",
             "timeouts", "admin", "log", "clients"], "")
@@ -258,7 +258,7 @@ func read(c: &mut config::Config, doc: json, old: &list<keys::KeyPair>) err {
 func parse(source: str, is_toml: bool) (config::Config, err) { return parse_after(source, is_toml, []) }
 
 # The same, after a configuration that had these certificates.
-func parse_after(source: str, is_toml: bool, old: list<keys::KeyPair>) (config::Config, err) {
+func parse_after(source: str, is_toml: bool, old: list<key_pairs::KeyPair>) (config::Config, err) {
     doc := json.jnull
     if is_toml {
         got, problem := toml::parse(source)
@@ -276,7 +276,7 @@ func parse_after(source: str, is_toml: bool, old: list<keys::KeyPair>) (config::
 }
 
 # Reads a file after a configuration that had these certificates. Its name says what is in it.
-func load(path: str, old: list<keys::KeyPair>) (config::Config, err) {
+func load(path: str, old: list<key_pairs::KeyPair>) (config::Config, err) {
     is_toml := str::ends_with(path.clone(), ".toml")
     if !is_toml && !str::ends_with(path.clone(), ".json") {
         return config::empty(), error("config: %s: want a .toml or .json file", path)

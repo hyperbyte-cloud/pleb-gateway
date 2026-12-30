@@ -23,7 +23,7 @@ import rules/limits
 import settings/config
 import settings/loader
 import settings/values
-import tls/keys
+import tls/key_pairs
 import tls/tls13
 
 # pleb-gateway: an HTTP/1.x and HTTPS gateway. Usage: pleb-gateway [serve | check] --config FILE [--watch]
@@ -228,9 +228,9 @@ func number_all(
 # Puts settings into use: opens what has to be opened, gives every thread the new version, and closes what is no
 # longer there. If something can't be opened, nothing changes.
 # The certificates for a listener: its own first, and then those for all.
-func certs_of(settings: &config::Config, place: int) list<keys::KeyPair> {
-    own: list<keys::KeyPair>
-    all: list<keys::KeyPair>
+func certs_of(settings: &config::Config, place: int) list<key_pairs::KeyPair> {
+    own: list<key_pairs::KeyPair>
+    all: list<key_pairs::KeyPair>
     for pair, i in settings.certs.clone() {
         at := settings.certs_at[i].clone()
         if at.len() == 0 { all.push(pair) } else if at.contains(place.clone()) { own.push(pair) }

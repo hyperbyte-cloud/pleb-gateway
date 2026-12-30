@@ -14,7 +14,7 @@ import settings/config
 import settings/rule_reader
 import settings/service_reader
 import settings/values
-import tls/keys
+import tls/key_pairs
 import tls/x509
 
 # From the objects of a cluster to the settings of the gateway. Nothing here talks to anybody.
@@ -470,7 +470,7 @@ func certificates(
         }
         p := Pair{cert: "", key: "", ca: ""}
         if found.is_some { p = found.value }
-        mark := keys::mark(&p.cert, &p.key)
+        mark := key_pairs::mark(&p.cert, &p.key)
         why  := checked.get(mark.clone())
         said := ""
         if why.is_some { said = why.value } else {
@@ -519,7 +519,7 @@ func one_certificate(
     found := w.pairs.get(secret.clone())
     p     := Pair{cert: "", key: "", ca: ""}
     if found.is_some { p = found.value } else { return json.jnull, "there is no TLS secret " + secret }
-    mark := keys::mark(&p.cert, &p.key)
+    mark := key_pairs::mark(&p.cert, &p.key)
     why  := checked.get(mark.clone())
     said := ""
     if why.is_some { said = why.value } else {
@@ -539,14 +539,14 @@ func one_certificate(
 }
 
 func check_pair(p: &Pair) str {
-    pair, e := keys::load(p.cert.clone(), p.key.clone(), [], keys::table())
+    pair, e := key_pairs::load(p.cert.clone(), p.key.clone(), [], key_pairs::table())
     if e != noerr { return e.to_str() }
     return ""
 }
 
 # The names in a certificate.
 func names_in(p: &Pair) list<str> {
-    chain, e1 := keys::certificates(p.cert.clone())
+    chain, e1 := key_pairs::certificates(p.cert.clone())
     if e1 != noerr { return [] }
     c, e2 := x509::parse(chain[0].clone())
     if e2 != noerr { return [] }

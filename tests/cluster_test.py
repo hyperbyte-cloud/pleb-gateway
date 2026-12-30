@@ -306,14 +306,14 @@ def main():
         step("an app that speaks HTTPS itself")
         apply(SAFE)
         kubectl("wait", "deployment", "safe", "--for=condition=Available", "--timeout=180s")
-        soon(lambda: site.ask(host="safe.test")[0] == 200)
+        soon(lambda: all(site.ask(host="safe.test")[0] == 200 for _ in range(20)))
         assert site.ask(host="safe.test")[2].startswith("safe-")
 
         step("an app that speaks gRPC")
         apply(CALLS)
         kubectl("wait", "deployment", "calls", "--for=condition=Available", "--timeout=180s")
-        # The message says "serving".
-        soon(lambda: call(site)[1] == bytes([0, 0, 0, 0, 2, 8, 1]))
+        # The message says "serving". Each pod of the gateway learns of the app by itself, so one good answer is not enough.
+        soon(lambda: all(call(site)[1] == bytes([0, 0, 0, 0, 2, 8, 1]) for _ in range(20)))
         version, _, heads = call(site)
         assert version == "2" and "grpc-status: 0" in heads.lower(), (version, heads)
 

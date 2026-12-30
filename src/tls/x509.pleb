@@ -1,5 +1,6 @@
 import std/bytes
 import std/crypto/ecdsa
+import std/crypto/keys
 import std/crypto/p256
 import std/crypto/rsa
 import std/crypto/sha256
@@ -12,7 +13,7 @@ import std/time
 
 import base/addresses
 import base/ascii
-import tls/keys
+import tls/key_pairs
 
 # Checking a server's certificate against certificates that we trust (RFC 5280), for connections that we open.
 # Signatures may be RSA or ECDSA, on P-256 or P-384, with SHA-256, SHA-384 or SHA-512.
@@ -184,10 +185,10 @@ func parse(raw: list<byte>) (Certificate, err) {
     kind := piece(&raw, info[0].clone())
     key  := raw.slice(info[1].1.clone() + 1, info[1].2.clone())
     # Of another kind it stays empty, and checks nothing.
-    if kind == keys::p256_algorithm() || kind == keys::p384_algorithm() {
+    if kind == key_pairs::p256_algorithm() || kind == key_pairs::p384_algorithm() {
         c.point = key
-    } else if kind == keys::rsa_algorithm() {
-        public, e8 := keys::rsa_public(&key)
+    } else if kind == key_pairs::rsa_algorithm() {
+        public, e8 := key_pairs::rsa_public(&key)
         if e8 == noerr { c.rsa = public }
     }
     for f in fields.slice(7, fields.len()) {
@@ -219,7 +220,7 @@ func parse(raw: list<byte>) (Certificate, err) {
 
 # Reads all certificates in a PEM file. Those that can't be read are left out, as long as there are others.
 func roots(pem: str) (list<Certificate>, err) {
-    all, e1 := keys::certificates(pem)
+    all, e1 := key_pairs::certificates(pem)
     if e1 != noerr { return [], e1 }
     out: list<Certificate>
     for raw in all {

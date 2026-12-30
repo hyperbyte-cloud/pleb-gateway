@@ -1,5 +1,6 @@
 import std/bytes
 import std/crypto/aes
+import std/crypto/chacha20
 import std/crypto/hmac
 import std/crypto/p256
 import std/crypto/rand
@@ -11,7 +12,6 @@ import std/math/bits
 import std/net
 import std/time
 
-import tls/aead
 import tls/tls13
 import tls/tlsmsg
 import tls/x509
@@ -110,7 +110,7 @@ func record(c: &mut Conn, wait: int) (int, list<byte>, err) {
         if e != noerr { return 0, [], wrong("a record from the server does not decrypt") }
         body = body.slice(0, size - 16)
     } else {
-        data, e := aead::open(&c.reading.chacha, &n, &head, &body)
+        data, e := chacha20::open(&c.reading.chacha, &n, &body, &head)
         if e != noerr { return 0, [], wrong("a record from the server does not decrypt") }
         body = data
     }
