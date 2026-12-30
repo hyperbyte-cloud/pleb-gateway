@@ -178,7 +178,7 @@ To try it out, make a certificate of your own:
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 \
   -keyout example.key -out example.pem -subj /CN=localhost -addext subjectAltName=DNS:localhost
 ```
-Certificates can be RSA, of 2048 to 4096 bits, or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.
+Certificates can be RSA, of 2048 to 4096 bits, or ECDSA P-256. ECDSA is the better choice, as each new connection costs about a sixth of the processor time. With cert-manager, set `privateKey.algorithm: ECDSA`. Clients need TLS 1.3 with AES-128-GCM or ChaCha20-Poly1305, and X25519 or P-256. Current browsers, curl and OpenSSL all have that.
 ## Services
 A service is a group of endpoints that do the same job.
 ```toml
@@ -363,6 +363,7 @@ access = "json"           # or "off"
 | `/metrics` | Metrics for Prometheus: requests, durations, attempts, health, connections, handshakes and reloads |
 | `/healthz` | 200 as long as the program runs |
 | `/readyz` | 200 while it takes traffic, and 503 once it is stopping |
+The numbers may be up to a fifth of a second behind, and longer for a connection that is busy with one long request.
 ! **Keep the admin address private.** It asks for no password. It is off unless you set it.
 The access log goes to standard output, one line for each request. Queries are left out, as they often hold secrets. If nobody reads the log in time, lines are dropped and counted, and requests don't wait.
 ```json
