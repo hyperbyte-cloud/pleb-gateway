@@ -106,6 +106,9 @@ spec:
         {{- with .Values.loginServices }}
         - --login-services={{ join "," . }}
         {{- end }}
+        {{- if not .Values.gatewayApi }}
+        - --gateway-api=false
+        {{- end }}
         {{- if .Values.proxyProtocol }}
         - --proxy-protocol
         {{- end }}

@@ -1,0 +1,949 @@
+import std/crypto/sha256
+import std/encoding/hex
+import std/encoding/json
+import std/math/bits
+import std/sort
+import std/str
+import std/strconv
+
+# Turns the objects of the Kubernetes Gateway API into settings, and says in their status what came of them.
+#
+# All Gateways are served by the same pods. Each has a Service of its own, which leads to ports on the pods that only it
+# has. So each has its own address, and what two of them say about the same host does not mix.
+
+import ascii
+import config
+import ingress
+import keys
+import kubeapi
+
+# What there is to do: settings to add, and requests to the API as a method, a path and a body.
+struct Part {
+    listeners: list<json>,
+    certs:     list<json>,
+    services:  list<(str, json)>,
+    routes:    list<json>,
+    files:     list<(str, str)>,
+    calls:     list<(str, str, str)>,
+    problems:  list<str>,
+    # How many Gateways are ours.
+    count: int,
+}
+
+# A listener of a Gateway as far as it is of use, and what its status is to say.
+struct Door {
+    name: str,
+    # What it is called in the settings, which is the same for all listeners of a Gateway with one port.
+    title: str,
+    host:  str,
+    port:  int,
+    tls:   bool,
+    spec:  json,
+    kinds: list<str>,
+    # Whether it takes routes, and serves them.
+    accepted:   bool,
+    working:    bool,
+    conditions: list<(str, bool, str, str)>,
+    attached:   int,
+}
+
+struct Gate {
+    key:     str,
+    item:    json,
+    doors:   list<Door>,
+    address: list<(str, str)>,
+    ready:   bool,
+}
+
+# ---- Routes
+
+struct Rules {
+    list: list<json>,
+    # What the route's status says of its backends, and of what it asks for.
+    resolved: (str, bool, str, str),
+    accepted: (str, bool, str, str),
+}
+
+func group() str { return "gateway.networking.k8s.io" }
+
+# What the Service of a Gateway has as a label, with the Gateway as "namespace.name" in an annotation.
+func label() str { return "pleb-gateway.hyperbyte.cloud/gateway" }
+
+# The ports on the pods for Gateways.
+func first_port() int { return 20000 }
+func last_port() int { return 29999 }
+
+func meta(item: &json, name: str) str { return kubeapi::text_at(item.clone(), ["metadata", name]) }
+
+func generation(item: &json) int { return kubeapi::number_at(item.clone(), ["metadata", "generation"]) }
+
+# The keys of a map, the oldest object first, as those win.
+func by_age(all: &map<str, json>) list<str> {
+    dated: list<str>
+    for key in all.keys() {
+        found := all.get(key.clone())
+        if found.is_some {
+            item := found.value
+            dated.push(meta(&item, "creationTimestamp") + " " + key)
+        }
+    }
+    out: list<str>
+    for text in sort::strs(dated) { out.push(text.slice(ascii::find(text.clone(), " ") + 1, text.len())) }
+    return out
+}
+
+# The names in an object, in order.
+func names_of(value: json) list<str> {
+    all := json::as_obj(value)
+    if all.is_some { return sort::strs(all.value.keys()) }
+    return []
+}
+
+func or_else(text: str, usual: str) str { return if text == "" { usual } else { text } }
+
+# ---- Conditions
+
+# Builds conditions, with the time of the last change from what is there already, and leaves those of others alone.
+func conditions(
+    before:     list<json>,
+    wanted:     &list<(str, bool, str, str)>,
+    generation: int,
+    now:        str
+) json {
+    out: list<json>
+    ours := map<str, bool>{}
+    for c in wanted.clone() { ours.put(c.0, true) }
+    for b in before.clone() {
+        if !ours.get(kubeapi::text_at(b.clone(), ["type"])).is_some { out.push(b) }
+    }
+    for c in wanted.clone() {
+        status := if c.1 { "True" } else { "False" }
+        since  := now.clone()
+        for b in before.clone() {
+            if kubeapi::text_at(b.clone(), ["type"]) == c.0 && kubeapi::text_at(b.clone(), ["status"]) == status { since = or_else(kubeapi::text_at(b, ["lastTransitionTime"]), since) }
+        }
+        out.push(ingress::object([("type", json.jstr(c.0)), ("status", json.jstr(status)),
+                ("reason", json.jstr(c.2)), ("message", json.jstr(c.3)),
+                ("observedGeneration", json::from_int(generation.clone())), ("lastTransitionTime",
+                json.jstr(since))]))
+    }
+    return json.jarr(out)
+}
+
+func text_of(value: json) str {
+    out, e := json::stringify(value)
+    return if e == noerr { out } else { "" }
+}
+
+# Whether two values are the same. The order of the names in an object doesn't count, as the API has its own.
+func same_as(a: json, b: json) bool {
+    left  := [a]
+    right := [b]
+    for i := 0; i < left.len(); i = i + 1 {
+        x    := left[i.clone()].clone()
+        y    := right[i.clone()].clone()
+        in_x := json::as_obj(x.clone())
+        in_y := json::as_obj(y.clone())
+        if in_x.is_some != in_y.is_some { return false }
+        if in_x.is_some {
+            names := names_of(x.clone())
+            if names != names_of(y.clone()) { return false }
+            for name in names {
+                left.push(kubeapi::at(x.clone(), [name.clone()]))
+                right.push(kubeapi::at(y.clone(), [name]))
+            }
+            continue
+        }
+        list_x := json::as_arr(x.clone())
+        list_y := json::as_arr(y.clone())
+        if list_x.is_some != list_y.is_some { return false }
+        if list_x.is_some {
+            these := kubeapi::list_at(x, [])
+            those := kubeapi::list_at(y, [])
+            if these.len() != those.len() { return false }
+            left = left + these
+            right = right + those
+            continue
+        }
+        if text_of(x) != text_of(y) { return false }
+    }
+    return true
+}
+
+# Adds a request that brings a status up to date, if it is not. The version makes sure that nobody else has changed it
+# meanwhile.
+func set_status(p: &mut Part, path: str, item: &json, status: json) {
+    old  := kubeapi::at(item.clone(), ["status"])
+    same := true
+    for key in names_of(status.clone()) {
+        # Older versions of the Gateway API don't keep this. It must not be sent for ever.
+        if key == "supportedFeatures" && kubeapi::list_at(old.clone(), [key.clone()]).len() == 0 { continue }
+        if !same_as(kubeapi::at(old.clone(), [key.clone()]), kubeapi::at(status.clone(), [key])) { same = false }
+    }
+    if same { return }
+    body := text_of(ingress::object([("metadata", ingress::object([("resourceVersion",
+            json.jstr(meta(item, "resourceVersion")))])), ("status", status)]))
+    p.calls.push(("PATCH", "/apis/" + group() + "/v1/" + path + "/status", body))
+}
+
+# ---- Hosts
+
+# What two hosts have in common, of which each can be empty for all or start with "*.". Returns whether there is
+# anything, and what.
+func common(a: str, b: str) (bool, str) {
+    if a == "" { return true, b }
+    if b == "" || a == b { return true, a }
+    wild_a := str::starts_with(a.clone(), "*.")
+    wild_b := str::starts_with(b.clone(), "*.")
+    if wild_a && str::ends_with(b.clone(), a.slice(1, a.len())) { return true, b }
+    if wild_b && str::ends_with(a.clone(), b.slice(1, b.len())) { return true, a }
+    return false, ""
+}
+
+# ---- Who may point to what
+
+# Whether something in one namespace may refer to something in another one.
+func granted(
+    w:        &ingress::World,
+    kind:     str,
+    space:    str,
+    to_kind:  str,
+    to_space: str,
+    to_name:  str
+) bool {
+    if space == to_space { return true }
+    for key in w.grants.keys() {
+        if !str::starts_with(key.clone(), to_space.clone() + "/") { continue }
+        found := w.grants.get(key)
+        item  := json.jnull
+        if found.is_some { item = found.value }
+        from := false
+        for f in kubeapi::list_at(item.clone(), ["spec", "from"]) {
+            if kubeapi::text_at(f.clone(), ["group"]) == group() && kubeapi::text_at(f.clone(), ["kind"]) == kind && kubeapi::text_at(f, ["namespace"]) == space { from = true }
+        }
+        if !from { continue }
+        for t in kubeapi::list_at(item, ["spec", "to"]) {
+            name := kubeapi::text_at(t.clone(), ["name"])
+            if kubeapi::text_at(t.clone(), ["group"]) == "" && kubeapi::text_at(t, ["kind"]) == to_kind && (name == "" || name == to_name) { return true }
+        }
+    }
+    return false
+}
+
+# Whether labels are what a selector asks for.
+func selects(selector: json, labels: json) bool {
+    want := kubeapi::at(selector.clone(), ["matchLabels"])
+    for key in names_of(want.clone()) {
+        if kubeapi::text_at(want.clone(), [key.clone()]) != kubeapi::text_at(labels.clone(), [key.clone()]) || !json::obj_get(labels.clone(), key).is_some { return false }
+    }
+    for e in kubeapi::list_at(selector, ["matchExpressions"]) {
+        key   := kubeapi::text_at(e.clone(), ["key"])
+        how   := kubeapi::text_at(e.clone(), ["operator"])
+        there := json::obj_get(labels.clone(), key.clone()).is_some
+        one   := false
+        for v in kubeapi::list_at(e, ["values"]) {
+            text := json::as_str(v)
+            if text.is_some {
+                if text.value == kubeapi::text_at(labels.clone(), [key.clone()]) { one = true }
+            }
+        }
+        if how == "In" && !(there && one) { return false }
+        if how == "NotIn" && there && one { return false }
+        if how == "Exists" && !there { return false }
+        if how == "DoesNotExist" && there { return false }
+    }
+    return true
+}
+
+# ---- Gateways
+
+# The name of the Service of a Gateway.
+func service_name(key: str) str {
+    sum := sha256::sum_str(key)
+    return "gateway-" + hex::encode(&sum).slice(0, 20)
+}
+
+func read_door(
+    w:       &ingress::World,
+    wishes:  &ingress::Wishes,
+    key:     str,
+    space:   str,
+    spec:    json,
+    checked: &mut map<str, str>,
+    p:       &mut Part
+) Door {
+    protocol := kubeapi::text_at(spec.clone(), ["protocol"])
+    port     := kubeapi::number_at(spec.clone(), ["port"])
+    d        := Door{name: kubeapi::text_at(spec.clone(), ["name"]), title: key.clone() + " " +
+            port.to_str(), host: ascii::lower(kubeapi::text_at(spec.clone(), ["hostname"])),
+            port: port,
+            tls: protocol == "HTTPS", spec: spec.clone(), kinds: [], accepted: true, working: true,
+            conditions: [], attached: 0}
+    if protocol != "HTTP" && protocol != "HTTPS" {
+        d.accepted = false
+        d.working = false
+        d.conditions = [("Accepted", false, "UnsupportedProtocol", "only HTTP and HTTPS"),
+                ("Programmed", false, "Invalid", "only HTTP and HTTPS"), ("ResolvedRefs", true,
+                "ResolvedRefs", "")]
+        return d
+    }
+    resolved := ("ResolvedRefs", true, "ResolvedRefs", "")
+    asked    := kubeapi::list_at(spec.clone(), ["allowedRoutes", "kinds"])
+    if asked.len() == 0 { d.kinds = ["HTTPRoute", "GRPCRoute"] }
+    for k in asked {
+        kind := kubeapi::text_at(k.clone(), ["kind"])
+        if or_else(kubeapi::text_at(k, ["group"]), group()) == group() && (kind == "HTTPRoute" || kind == "GRPCRoute") { d.kinds.push(kind) } else { resolved = ("ResolvedRefs", false, "InvalidRouteKinds", "only HTTPRoute and GRPCRoute") }
+    }
+    if d.tls {
+        good := 0
+        refs := kubeapi::list_at(spec.clone(), ["tls", "certificateRefs"])
+        why  := ("ResolvedRefs", false, "InvalidCertificateRef", "there is no certificate")
+        if kubeapi::text_at(spec.clone(), ["tls", "mode"]) == "Passthrough" {
+            why = ("ResolvedRefs", false, "InvalidCertificateRef",
+                    "tls.mode Passthrough is not supported")
+            refs = []
+        }
+        failed := refs.len() == 0
+        for r in refs {
+            name  := kubeapi::text_at(r.clone(), ["name"])
+            where := or_else(kubeapi::text_at(r.clone(), ["namespace"]), space.clone())
+            if kubeapi::text_at(r.clone(), ["group"]) != "" || or_else(kubeapi::text_at(r,
+                    ["kind"]), "Secret") != "Secret" {
+                why = ("ResolvedRefs", false, "InvalidCertificateRef", "want a Secret")
+                failed = true
+                continue
+            }
+            if !granted(w, "Gateway", space.clone(), "Secret", where.clone(), name.clone()) {
+                why = ("ResolvedRefs", false, "RefNotPermitted",
+                        "no ReferenceGrant allows secret " + where + "/" + name)
+                failed = true
+                continue
+            }
+            entry, trouble := ingress::one_certificate(w, wishes, where.clone() + "/" + name,
+                    d.host.clone(), d.title.clone(), checked, &mut p.files)
+            if trouble != "" {
+                why = ("ResolvedRefs", false, "InvalidCertificateRef", trouble)
+                failed = true
+                continue
+            }
+            p.certs.push(entry)
+            good = good + 1
+        }
+        if failed { resolved = why }
+        if good == 0 { d.working = false }
+    }
+    d.conditions = [("Accepted", true, "Accepted", ""), resolved]
+    return d
+}
+
+# Finds listeners of a Gateway that can't be told from each other.
+func find_conflicts(doors: &mut list<Door>) {
+    marks: list<str>
+    for i := 0; i < doors.len(); i = i + 1 {
+        why := ""
+        for k := 0; k < doors.len(); k = k + 1 {
+            if i == k || !doors[i.clone()].accepted || doors[i.clone()].port != doors[k.clone()].port { continue }
+            other := kubeapi::text_at(doors[k.clone()].spec.clone(), ["protocol"])
+            if other != "HTTP" && other != "HTTPS" { continue }
+            if doors[i.clone()].tls != doors[k.clone()].tls { why = "ProtocolConflict" } else if doors[i.clone()].host == doors[k].host && why == "" { why = "HostnameConflict" }
+        }
+        marks.push(why)
+    }
+    for i := 0; i < doors.len(); i = i + 1 {
+        why := marks[i.clone()].clone()
+        if why == "" {
+            doors[i].conditions.push(("Conflicted", false, "NoConflicts", ""))
+            continue
+        }
+        doors[i.clone()].accepted = false
+        doors[i.clone()].working = false
+        kept: list<(str, bool, str, str)>
+        for c in doors[i.clone()].conditions.clone() {
+            if c.0 != "Accepted" { kept.push(c) }
+        }
+        kept.push(("Accepted", false, why.clone(), "another listener has the same port"))
+        kept.push(("Conflicted", true, why, "another listener has the same port"))
+        doors[i].conditions = kept
+    }
+}
+
+# Finds the ports on the pods for a Gateway in its Service, or asks for a Service that has them.
+func find_ports(
+    w:      &ingress::World,
+    wishes: &ingress::Wishes,
+    g:      &Gate,
+    taken:  &mut map<int, bool>,
+    p:      &mut Part
+) map<int, int> {
+    out   := map<int, int>{}
+    home  := wishes.home.slice(0, ascii::find(wishes.home.clone(), "/"))
+    name  := service_name(g.key.clone())
+    old   := w.services.get(home.clone() + "/" + name.clone())
+    there := false
+    spec  := json.jnull
+    if old.is_some {
+        there = true
+        spec = old.value.spec
+    }
+    for x in kubeapi::list_at(spec.clone(), ["ports"]) { out.put(kubeapi::number_at(x.clone(), ["port"]), kubeapi::number_at(x, ["targetPort"])) }
+    ports: list<json>
+    right := there.clone()
+    seen  := map<int, bool>{}
+    for d in g.doors.clone() {
+        if !d.accepted || seen.get(d.port.clone()).is_some { continue }
+        seen.put(d.port.clone(), true)
+        known := out.get(d.port.clone())
+        at    := 0
+        if known.is_some { at = known.value } else {
+            right = false
+            at = first_port()
+            for at < last_port() && taken.get(at.clone()).is_some { at = at + 1 }
+            taken.put(at.clone(), true)
+        }
+        ports.push(ingress::object([("name", json.jstr("p" + d.port.to_str())), ("port",
+                json::from_int(d.port)), ("targetPort", json::from_int(at)), ("protocol",
+                json.jstr("TCP"))]))
+    }
+    if out.len() != ports.len() { right = false }
+    if right || ports.len() == 0 { return out }
+    # Everything else is as with the Service for Ingresses.
+    model := json.jnull
+    main  := w.services.get(wishes.home.clone())
+    if main.is_some { model = main.value.spec }
+    if !json::obj_get(model.clone(), "selector").is_some { return map<int, int>{} }
+    new: list<(str, json)> = [("ports", json.jarr(ports))]
+    for field in ["selector", "type", "externalTrafficPolicy", "loadBalancerClass"] {
+        found := json::obj_get(model.clone(), field.clone())
+        if found.is_some { new.push((field, found.value)) }
+    }
+    split := ascii::find(g.key.clone(), "/")
+    about := ingress::object([("name", json.jstr(name.clone())), ("labels",
+            ingress::object([(label(), json.jstr("true")), (group() + "/gateway-name",
+            json.jstr(short(g.key.slice(split + 1, g.key.len()))))])),
+            ("annotations", ingress::object([(label(), json.jstr(g.key.clone()))]))])
+    body := text_of(ingress::object([("apiVersion", json.jstr("v1")), ("kind",
+            json.jstr("Service")), ("metadata", about), ("spec", ingress::object(new))]))
+    path := "/api/v1/namespaces/" + home + "/services"
+    if there { p.calls.push(("PATCH", path + "/" + name, body)) } else { p.calls.push(("POST", path, body)) }
+    # Only what the Service says counts, as other pods read it too.
+    return out
+}
+
+# What fits into a label.
+func short(name: str) str { return if name.len() > 63 { name.slice(0, 63) } else { name } }
+
+# Reads a time such as 1h2m3.5s or 500ms as milliseconds, or returns -1.
+func duration(text: str) int {
+    total := 0
+    n     := 0
+    any   := false
+    i     := 0
+    data  := text.bytes()
+    for i < data.len() {
+        b := data[i.clone()].clone()
+        if b >= 0x30 && b <= 0x39 {
+            n = n * 10 + strconv::digit_value(bits::byte_to_int(b))
+            any = true
+            i = i + 1
+            continue
+        }
+        if !any { return -1 }
+        if b == 0x6d && i + 1 < data.len() {
+            if data[i + 1] == 0x73 {
+                total = total + n
+                n = 0
+                any = false
+                i = i + 2
+                continue
+            }
+        }
+        unit := if b == 0x68 { 3600000 } else { if b == 0x6d { 60000 } else { if b == 0x73 { 1000 } else { 0 } } }
+        if unit == 0 { return -1 }
+        total = total + n * unit
+        n = 0
+        any = false
+        i = i + 1
+    }
+    return if any { -1 } else { total }
+}
+
+# Reads what a filter does with headers.
+func header_changes(f: json) json {
+    out: list<(str, json)>
+    for how in ["set", "add"] {
+        all := map<str, json>{}
+        for h in kubeapi::list_at(f.clone(), [how.clone()]) { all.put(kubeapi::text_at(h.clone(), ["name"]), json.jstr(kubeapi::text_at(h, ["value"]))) }
+        if all.len() > 0 { out.push((how, json.jobj(all))) }
+    }
+    gone := kubeapi::list_at(f, ["remove"])
+    if gone.len() > 0 { out.push(("remove", json.jarr(gone))) }
+    return ingress::object(out)
+}
+
+# Reads what replaces a path.
+func path_change(spec: json, out: &mut list<(str, json)>) {
+    kind := kubeapi::text_at(spec.clone(), ["type"])
+    if kind == "ReplaceFullPath" { out.push(("path", json.jstr(or_else(kubeapi::text_at(spec, ["replaceFullPath"]), "/")))) } else if kind == "ReplacePrefixMatch" { out.push(("prefix", json.jstr(or_else(kubeapi::text_at(spec, ["replacePrefixMatch"]), "/")))) }
+}
+
+func unsupported(what: str) (str, bool, str, str) { return "Accepted", false, "UnsupportedValue", what + " is not supported" }
+
+# Reads pairs of names and exact values. Returns whether it can.
+func pairs_of(all: list<json>) (json, bool) {
+    out := map<str, json>{}
+    for x in all {
+        if or_else(kubeapi::text_at(x.clone(), ["type"]), "Exact") != "Exact" { return json.jnull, false }
+        name := kubeapi::text_at(x.clone(), ["name"])
+        # Of several the first one counts.
+        if !out.get(name.clone()).is_some { out.put(name, json.jstr(kubeapi::text_at(x, ["value"]))) }
+    }
+    return json.jobj(out), true
+}
+
+func read_match(m: json, grpc: bool) (json, str) {
+    out: list<(str, json)>
+    if grpc {
+        service := kubeapi::text_at(m.clone(), ["method", "service"])
+        method  := kubeapi::text_at(m.clone(), ["method", "method"])
+        if or_else(kubeapi::text_at(m.clone(), ["method", "type"]), "Exact") != "Exact" { return json.jnull, "a method by regular expression" }
+        if service == "" && method != "" { return json.jnull, "a method without a service" }
+        if method != "" { out.push(("path_exact", json.jstr("/" + service + "/" + method))) } else if service != "" { out.push(("path", json.jstr("/" + service))) }
+    } else {
+        kind := or_else(kubeapi::text_at(m.clone(), ["path", "type"]), "PathPrefix")
+        path := or_else(kubeapi::text_at(m.clone(), ["path", "value"]), "/")
+        if kind == "Exact" { out.push(("path_exact", json.jstr(path))) } else if kind == "PathPrefix" {
+            if path != "/" { out.push(("path", json.jstr(path))) }
+        } else { return json.jnull, "a path by regular expression" }
+        method := kubeapi::text_at(m.clone(), ["method"])
+        if method != "" { out.push(("method", json.jstr(method))) }
+        query, good := pairs_of(kubeapi::list_at(m.clone(), ["queryParams"]))
+        if !good { return json.jnull, "a query by regular expression" }
+        if names_of(query.clone()).len() > 0 { out.push(("query", query)) }
+    }
+    headers, fine := pairs_of(kubeapi::list_at(m, ["headers"]))
+    if !fine { return json.jnull, "a header by regular expression" }
+    if names_of(headers.clone()).len() > 0 { out.push(("headers", headers)) }
+    return ingress::object(out), ""
+}
+
+# Reads the rules of a route. Services that it needs go into the settings.
+func read_rules(
+    w:      &ingress::World,
+    places: &map<str, list<str>>,
+    kind:   str,
+    item:   &json,
+    p:      &mut Part
+) Rules {
+    space := meta(item, "namespace")
+    grpc  := kind == "GRPCRoute"
+    r     := Rules{list: [], resolved: ("ResolvedRefs", true, "ResolvedRefs", ""),
+            accepted: ("Accepted", true, "Accepted", "")}
+    for rule in kubeapi::list_at(item.clone(), ["spec", "rules"]) {
+        out: list<(str, json)>
+        matches: list<json>
+        for m in kubeapi::list_at(rule.clone(), ["matches"]) {
+            read, why := read_match(m, grpc.clone())
+            if why != "" { r.accepted = unsupported(why) } else { matches.push(read) }
+        }
+        if matches.len() == 0 && kubeapi::list_at(rule.clone(), ["matches"]).len() > 0 { continue }
+        out.push(("matches", json.jarr(matches)))
+        turned := false
+        for f in kubeapi::list_at(rule.clone(), ["filters"]) {
+            what := kubeapi::text_at(f.clone(), ["type"])
+            if what == "RequestHeaderModifier" { out.push(("request_headers", header_changes(kubeapi::at(f, ["requestHeaderModifier"])))) } else if what == "ResponseHeaderModifier" { out.push(("response_headers", header_changes(kubeapi::at(f, ["responseHeaderModifier"])))) } else if what == "RequestRedirect" {
+                spec := kubeapi::at(f, ["requestRedirect"])
+                turn: list<(str, json)>
+                scheme := kubeapi::text_at(spec.clone(), ["scheme"])
+                if scheme != "" { turn.push(("scheme", json.jstr(scheme))) }
+                host := kubeapi::text_at(spec.clone(), ["hostname"])
+                if host != "" { turn.push(("host", json.jstr(host))) }
+                port := kubeapi::number_at(spec.clone(), ["port"])
+                if port > 0 { turn.push(("port", json::from_int(port))) }
+                path_change(kubeapi::at(spec.clone(), ["path"]), &mut turn)
+                status := kubeapi::number_at(spec, ["statusCode"])
+                turn.push(("status", json::from_int(if status > 0 { status } else { 302 })))
+                out.push(("redirect", ingress::object(turn)))
+                turned = true
+            } else if what == "URLRewrite" {
+                spec := kubeapi::at(f, ["urlRewrite"])
+                new: list<(str, json)>
+                host := kubeapi::text_at(spec.clone(), ["hostname"])
+                if host != "" { new.push(("host", json.jstr(host))) }
+                path_change(kubeapi::at(spec, ["path"]), &mut new)
+                out.push(("rewrite", ingress::object(new)))
+            } else if what == "CORS" {
+                spec := kubeapi::at(f, ["cors"])
+                cors: list<(str, json)>
+                for name in [("allowOrigins", "origins"), ("allowMethods", "methods"),
+                        ("allowHeaders", "headers"), ("exposeHeaders", "expose")] {
+                    list: list<str>
+                    for x in kubeapi::list_at(spec.clone(), [name.0]) {
+                        text := json::as_str(x)
+                        if text.is_some { list.push(text.value) }
+                    }
+                    # These a browser may always use.
+                    if list.len() == 0 && name.1 == "methods" { list = ["GET", "HEAD", "POST"] }
+                    cors.push((name.1, ingress::words(list)))
+                }
+                trusted := json::as_bool(kubeapi::at(spec.clone(), ["allowCredentials"]))
+                if trusted.is_some { cors.push(("credentials", json.jbool(trusted.value))) }
+                # The Gateway API has it that every site may be trusted.
+                cors.push(("trust_every_site", json.jbool(true)))
+                age := kubeapi::number_at(spec, ["maxAge"])
+                cors.push(("max_age_s", json::from_int(if age <= 0 { 5 } else { if age > 86400 { 86400 } else { age } })))
+                out.push(("cors", ingress::object(cors)))
+            } else { r.accepted = unsupported("the filter " + what) }
+        }
+        backends: list<json>
+        total := 0
+        for b in kubeapi::list_at(rule.clone(), ["backendRefs"]) {
+            weight := json::as_int(kubeapi::at(b.clone(), ["weight"]))
+            share  := 1
+            if weight.is_some { share = weight.value }
+            total = total + share
+            if kubeapi::list_at(b.clone(), ["filters"]).len() > 0 { r.accepted = unsupported("a filter for one backend") }
+            title, why, says := read_backend(w, places, kind.clone(), space.clone(), b,
+                    grpc.clone(), p)
+            if why != "" { r.resolved = ("ResolvedRefs", false, why, says) }
+            backends.push(ingress::object([("service", json.jstr(title)), ("weight",
+                    json::from_int(share))]))
+        }
+        if !turned && total > 0 { out.push(("backends", json.jarr(backends))) }
+        times: list<(str, json)>
+        for name in [("request", "request_ms"), ("backendRequest", "backend_ms")] {
+            text := kubeapi::text_at(rule.clone(), ["timeouts", name.0])
+            if text == "" { continue }
+            ms := duration(text)
+            if ms > 0 { times.push((name.1, json::from_int(ms))) }
+        }
+        if times.len() > 0 { out.push(("timeouts", ingress::object(times))) }
+        attempts := json::as_int(kubeapi::at(rule.clone(), ["retry", "attempts"]))
+        if attempts.is_some {
+            retry: list<(str, json)> = [("attempts", json::from_int(if attempts.value > 10 { 10 } else { attempts.value }))]
+            codes := kubeapi::list_at(rule, ["retry", "codes"])
+            if codes.len() > 0 { retry.push(("on", json.jarr(codes))) }
+            out.push(("retry", ingress::object(retry)))
+        }
+        # What the settings can't have must not keep everybody else's from being used.
+        whole := ingress::object(out)
+        names := map<str, int>{}
+        for service in p.services.clone() { names.put(service.0, 0) }
+        nothing, wrong := config::read_rule(whole.clone(), 0, "", &names, "")
+        if wrong != noerr {
+            r.accepted = ("Accepted", false, "UnsupportedValue", str::trim_prefix(wrong.to_str(),
+                    "config: "))
+            continue
+        }
+        r.list.push(whole)
+    }
+    return r
+}
+
+# Finds the service that a rule names, and puts it into the settings. Returns what it is called there, and what is wrong.
+func read_backend(
+    w:      &ingress::World,
+    places: &map<str, list<str>>,
+    kind:   str,
+    space:  str,
+    b:      json,
+    grpc:   bool,
+    p:      &mut Part
+) (str, str, str) {
+    name  := kubeapi::text_at(b.clone(), ["name"])
+    where := or_else(kubeapi::text_at(b.clone(), ["namespace"]), space.clone())
+    port  := kubeapi::number_at(b.clone(), ["port"])
+    gone  := "gateway api: nothing"
+    p.services.push((gone.clone(), ingress::object([("missing", json.jbool(true))])))
+    if kubeapi::text_at(b.clone(), ["group"]) != "" || or_else(kubeapi::text_at(b, ["kind"]), "Service") != "Service" { return gone, "InvalidKind", "want a Service" }
+    if !granted(w, kind, space, "Service", where.clone(), name.clone()) { return gone, "RefNotPermitted", "no ReferenceGrant allows service " + where + "/" + name }
+    key   := where + "/" + name
+    found := w.services.get(key.clone())
+    ports: list<(str, int)>
+    modern: list<int>
+    if found.is_some {
+        ports = found.value.ports
+        modern = found.value.modern
+    }
+    for x in ports {
+        if x.1 != port { continue }
+        two := grpc
+        for m in modern.clone() {
+            if m == port { two = true }
+        }
+        title := "gateway api: " + key.clone() + ":" + port.to_str() + (if two { " over HTTP/2" } else { "" })
+        list: list<json>
+        there := places.get(key.clone() + " " + x.0)
+        pods: list<str>
+        if there.is_some { pods = there.value }
+        if pods.len() > 0 {
+            last := ""
+            for a in sort::strs(pods) {
+                if a != last { list.push(ingress::object([("address", json.jstr(a.clone()))])) }
+                last = a
+            }
+        }
+        p.services.push((title.clone(), ingress::object([("endpoints", json.jarr(list)), ("http2",
+                json.jbool(two))])))
+        return title, "", ""
+    }
+    return gone, "BackendNotFound", "there is no service " + key + " with a port " + port.to_str()
+}
+
+# Whether a listener takes routes of this kind from this namespace. Returns the reason if not.
+func takes(w: &ingress::World, d: &Door, home: str, kind: str, space: str) bool {
+    if !d.kinds.contains(kind) { return false }
+    from := or_else(kubeapi::text_at(d.spec.clone(), ["allowedRoutes", "namespaces", "from"]),
+            "Same")
+    if from == "All" { return true }
+    if from == "Same" { return home == space }
+    if from != "Selector" { return false }
+    found  := w.spaces.get(space)
+    labels := json.jnull
+    if found.is_some { labels = found.value }
+    return selects(kubeapi::at(d.spec.clone(), ["allowedRoutes", "namespaces", "selector"]), labels)
+}
+
+# Attaches a route to the Gateways that it names, and sets its status.
+func attach(
+    w:      &ingress::World,
+    wishes: &ingress::Wishes,
+    places: &map<str, list<str>>,
+    gates:  &mut list<Gate>,
+    kind:   str,
+    item:   &json,
+    now:    str,
+    p:      &mut Part
+) {
+    space := meta(item, "namespace")
+    name  := meta(item, "name")
+    hosts: list<str>
+    for x in kubeapi::list_at(item.clone(), ["spec", "hostnames"]) {
+        text := json::as_str(x)
+        if text.is_some { hosts.push(ascii::lower(text.value)) }
+    }
+    if hosts.len() == 0 { hosts = [""] }
+    rules := Rules{list: [], resolved: ("ResolvedRefs", true, "ResolvedRefs", ""),
+            accepted: ("Accepted", true, "Accepted", "")}
+    read := false
+    old  := kubeapi::list_at(item.clone(), ["status", "parents"])
+    parents: list<json>
+    # What others say of their Gateways stays.
+    for x in old.clone() {
+        if kubeapi::text_at(x.clone(), ["controllerName"]) != wishes.gateway_controller { parents.push(x) }
+    }
+    for ref in kubeapi::list_at(item.clone(), ["spec", "parentRefs"]) {
+        if or_else(kubeapi::text_at(ref.clone(), ["group"]), group()) != group() || or_else(kubeapi::text_at(ref.clone(), ["kind"]), "Gateway") != "Gateway" { continue }
+        home := or_else(kubeapi::text_at(ref.clone(), ["namespace"]), space.clone())
+        key  := home.clone() + "/" + kubeapi::text_at(ref.clone(), ["name"])
+        at   := -1
+        for i := 0; i < gates.len(); i = i + 1 {
+            if gates[i.clone()].key == key { at = i.clone() }
+        }
+        if at < 0 { continue }
+        if !read {
+            rules = read_rules(w, places, kind.clone(), item, p)
+            read = true
+        }
+        section := kubeapi::text_at(ref.clone(), ["sectionName"])
+        port    := kubeapi::number_at(ref.clone(), ["port"])
+        fits    := false
+        allowed := false
+        meets   := false
+        for i := 0; i < gates[at.clone()].doors.len(); i = i + 1 {
+            d := gates[at.clone()].doors[i.clone()].clone()
+            if (section != "" && section != d.name) || (port > 0 && port != d.port) { continue }
+            fits = true
+            if !takes(w, &d, home.clone(), kind.clone(), space.clone()) { continue }
+            allowed = true
+            both: list<str>
+            for h in hosts.clone() {
+                some, host := common(d.host.clone(), h)
+                if some { both.push(if host == "" { "*" } else { host }) }
+            }
+            if both.len() == 0 { continue }
+            meets = true
+            if !rules.accepted.1 { continue }
+            gates[at.clone()].doors[i.clone()].attached = d.attached + 1
+            if !d.working || rules.list.len() == 0 { continue }
+            p.routes.push(ingress::object([("name", json.jstr(kind.clone() + " " + space.clone() + "/" + name.clone() + " at " + key.clone() + " " + d.name + (if section == "" && port <= 0 { "" } else { " by name" }))),
+                    ("hosts", ingress::words(both)), ("listeners", ingress::words([d.title])),
+                    ("rules", json.jarr(rules.list.clone()))]))
+        }
+        said := rules.accepted.clone()
+        if !fits { said = ("Accepted", false, "NoMatchingParent", "the Gateway has no such listener") } else if !allowed { said = ("Accepted", false, "NotAllowedByListeners", "no listener takes this kind of route from here") } else if !meets { said = ("Accepted", false, "NoMatchingListenerHostname", "no listener has one of its hosts") }
+        before: list<json>
+        for x in old.clone() {
+            if kubeapi::text_at(x.clone(), ["controllerName"]) == wishes.gateway_controller && same_as(kubeapi::at(x.clone(), ["parentRef"]), ref.clone()) { before = kubeapi::list_at(x, ["conditions"]) }
+        }
+        news := [said, rules.resolved.clone()]
+        parents.push(ingress::object([("parentRef", ref), ("controllerName",
+                json.jstr(wishes.gateway_controller.clone())), ("conditions", conditions(before,
+                &news, generation(item), now.clone()))]))
+    }
+    if parents.len() == 0 && old.len() == 0 { return }
+    set_status(p, "namespaces/" + space + "/" + (if kind == "GRPCRoute" { "grpcroutes" } else { "httproutes" }) + "/" + name, item, ingress::object([("parents", json.jarr(parents))]))
+}
+
+# What we can do, for GatewayClasses to say.
+func features() list<str> {
+    return ["GRPCRoute", "Gateway", "GatewayPort8080", "HTTPRoute",
+            "HTTPRoute303RedirectStatusCode", "HTTPRoute307RedirectStatusCode",
+            "HTTPRoute308RedirectStatusCode",
+            "HTTPRouteBackendProtocolH2C", "HTTPRouteBackendProtocolWebSocket",
+            "HTTPRouteBackendTimeout", "HTTPRouteCORS", "HTTPRouteHostRewrite",
+            "HTTPRouteMethodMatching",
+            "HTTPRouteParentRefPort", "HTTPRoutePathRedirect", "HTTPRoutePathRewrite",
+            "HTTPRoutePortRedirect", "HTTPRouteQueryParamMatching", "HTTPRouteRequestTimeout",
+            "HTTPRouteResponseHeaderModification", "HTTPRouteSchemeRedirect", "ReferenceGrant"]
+}
+
+# Builds everything. now is the time for what changes.
+func build(
+    w:       &ingress::World,
+    wishes:  &ingress::Wishes,
+    checked: &mut map<str, str>,
+    now:     str
+) Part {
+    p := Part{listeners: [], certs: [], services: [], routes: [], files: [], calls: [],
+            problems: [], count: 0}
+    if wishes.home == "" { return p }
+    ours := map<str, bool>{}
+    for name in by_age(&w.gateway_classes) {
+        found := w.gateway_classes.get(name.clone())
+        item  := json.jnull
+        if found.is_some { item = found.value }
+        if kubeapi::text_at(item.clone(), ["spec", "controllerName"]) != wishes.gateway_controller { continue }
+        class := meta(&item, "name")
+        ours.put(class.clone(), true)
+        list: list<json>
+        for f in features() { list.push(ingress::object([("name", json.jstr(f))])) }
+        fine := [("Accepted", true, "Accepted", "")]
+        set_status(&mut p, "gatewayclasses/" + class, &item, ingress::object([("conditions",
+                conditions(kubeapi::list_at(item.clone(), ["status", "conditions"]), &fine,
+                generation(&item), now.clone())),
+                ("supportedFeatures", json.jarr(list))]))
+    }
+    places := ingress::endpoints(w)
+    # Ports that a Service has already are never given out again.
+    taken := map<int, bool>{}
+    home  := wishes.home.slice(0, ascii::find(wishes.home.clone(), "/") + 1)
+    alive := map<str, bool>{}
+    for key in w.services.keys() {
+        found := w.services.get(key.clone())
+        if !str::starts_with(key, home.clone()) { continue }
+        spec := json.jnull
+        if found.is_some { spec = found.value.spec }
+        for x in kubeapi::list_at(spec, ["ports"]) { taken.put(kubeapi::number_at(x, ["targetPort"]), true) }
+    }
+    gates: list<Gate>
+    for key in by_age(&w.gateways) {
+        found := w.gateways.get(key.clone())
+        item  := json.jnull
+        if found.is_some { item = found.value }
+        if !ours.get(kubeapi::text_at(item.clone(), ["spec", "gatewayClassName"])).is_some { continue }
+        g := Gate{key: key.clone(), item: item.clone(), doors: [], address: [], ready: true}
+        for spec in kubeapi::list_at(item.clone(), ["spec", "listeners"]) { g.doors.push(read_door(w, wishes, key.clone(), meta(&item, "namespace"), spec, checked, &mut p)) }
+        find_conflicts(&mut g.doors)
+        ports := find_ports(w, wishes, &g, &mut taken, &mut p)
+        alive.put(home.clone() + service_name(key.clone()), true)
+        service := w.services.get(home.clone() + service_name(key.clone()))
+        if service.is_some { g.address = service.value.addresses }
+        opened := map<str, bool>{}
+        for i := 0; i < g.doors.len(); i = i + 1 {
+            d := g.doors[i.clone()].clone()
+            if !d.accepted { continue }
+            at    := ports.get(d.port.clone())
+            place := 0
+            if at.is_some { place = at.value }
+            if place == 0 {
+                g.ready = false
+                g.doors[i].working = false
+                continue
+            }
+            if opened.get(d.title.clone()).is_some { continue }
+            opened.put(d.title.clone(), true)
+            entry: list<(str, json)> = [("name", json.jstr(d.title.clone())), ("address",
+                    json.jstr(wishes.every.clone() + ":" + place.to_str())), ("proxy_protocol",
+                    json.jbool(wishes.introduced.clone()))]
+            if d.tls { entry.push(("protocol", json.jstr("https"))) }
+            p.listeners.push(ingress::object(entry))
+        }
+        p.count = p.count + 1
+        gates.push(g)
+    }
+    for kind in ["HTTPRoute", "GRPCRoute"] {
+        all := if kind == "HTTPRoute" { w.http_routes.clone() } else { w.grpc_routes.clone() }
+        for key in by_age(&all) {
+            found := all.get(key)
+            item  := json.jnull
+            if found.is_some { item = found.value }
+            attach(w, wishes, &places, &mut gates, kind.clone(), &item, now.clone(), &mut p)
+        }
+    }
+    for g in gates { say_gateway(&g, now.clone(), &mut p) }
+    # Services of Gateways that are gone.
+    for key in w.services.keys() {
+        if !str::starts_with(key.clone(), home.clone() + "gateway-") || alive.get(key.clone()).is_some { continue }
+        found := w.services.get(key.clone())
+        mine  := false
+        if found.is_some { mine = found.value.is_gateway }
+        if mine { p.calls.push(("DELETE", "/api/v1/namespaces/" + str::trim_suffix(home.clone(), "/") + "/services/" + key.slice(home.len(), key.len()), "")) }
+    }
+    # Of what has no port yet nothing can go into the settings.
+    open := map<str, bool>{}
+    for l in p.listeners.clone() { open.put(kubeapi::text_at(l, ["name"]), true) }
+    certs: list<json>
+    for x in p.certs.clone() {
+        if open.get(first_listener(x.clone())).is_some { certs.push(x) }
+    }
+    p.certs = certs
+    routes: list<json>
+    for x in p.routes.clone() {
+        if open.get(first_listener(x.clone())).is_some { routes.push(x) }
+    }
+    p.routes = routes
+    return p
+}
+
+func first_listener(entry: json) str {
+    for x in kubeapi::list_at(entry, ["listeners"]) {
+        name := json::as_str(x)
+        if name.is_some { return name.value }
+    }
+    return ""
+}
+
+func say_gateway(g: &Gate, now: str, p: &mut Part) {
+    old := kubeapi::list_at(g.item.clone(), ["status", "listeners"])
+    listeners: list<json>
+    good := 0
+    for d in g.doors.clone() {
+        wanted := d.conditions.clone()
+        if d.accepted {
+            wanted.push(if d.working { ("Programmed", true, "Programmed", "") } else { if g.ready { ("Programmed", false, "Invalid", "there is no certificate that can be used") } else { ("Programmed", false, "Pending", "waiting for the service") } })
+            good = good + 1
+        } else if kubeapi::text_at(d.spec.clone(), ["protocol"]) == "HTTP" || d.tls { wanted.push(("Programmed", false, "Invalid", "another listener has the same port")) }
+        before: list<json>
+        for x in old.clone() {
+            if kubeapi::text_at(x.clone(), ["name"]) == d.name { before = kubeapi::list_at(x, ["conditions"]) }
+        }
+        kinds: list<json>
+        for k in d.kinds { kinds.push(ingress::object([("group", json.jstr(group())), ("kind", json.jstr(k))])) }
+        listeners.push(ingress::object([("name", json.jstr(d.name)), ("supportedKinds",
+                json.jarr(kinds)), ("attachedRoutes", json::from_int(d.attached)), ("conditions",
+                conditions(before, &wanted, generation(&g.item), now.clone()))]))
+    }
+    addresses: list<json>
+    for a in g.address.clone() { addresses.push(ingress::object([("type", json.jstr(if a.0 == "ip" { "IPAddress" } else { "Hostname" })), ("value", json.jstr(a.1))])) }
+    accepted := ("Accepted", true, "Accepted", "")
+    if good < g.doors.len() { accepted = ("Accepted", good > 0, "ListenersNotValid", "not all listeners can be used") }
+    programmed := ("Programmed", true, "Programmed", "")
+    if good == 0 { programmed = ("Programmed", false, "Invalid", "no listener can be used") } else if !g.ready { programmed = ("Programmed", false, "Pending", "waiting for the service") } else if g.address.len() == 0 { programmed = ("Programmed", false, "AddressNotAssigned", "its service has no address yet") }
+    both   := [accepted, programmed]
+    status := ingress::object([("addresses", json.jarr(addresses)), ("listeners",
+            json.jarr(listeners)), ("conditions", conditions(kubeapi::list_at(g.item.clone(),
+            ["status", "conditions"]), &both, generation(&g.item), now))])
+    slash := ascii::find(g.key.clone(), "/")
+    set_status(p, "namespaces/" + g.key.slice(0, slash.clone()) + "/gateways/" + g.key.slice(slash +
+            1, g.key.len()), &g.item, status)
+}

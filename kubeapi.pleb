@@ -36,6 +36,8 @@ struct Kind {
     name:  str,
     path:  str,
     query: str,
+    # Not every cluster knows these.
+    rare: bool,
 }
 
 func folder() str { return "/var/run/secrets/kubernetes.io/serviceaccount" }

@@ -11,6 +11,7 @@ import std/time
 # certificates to a folder, from where "serve --watch" takes them. It takes no traffic, and if it stops, traffic goes on.
 
 import config
+import gwapi
 import ingress
 import kubeapi
 import nets
@@ -26,17 +27,28 @@ struct News {
 
 func kinds() list<kubeapi::Kind> {
     return [kubeapi::Kind{name: "ingresses", path: "/apis/networking.k8s.io/v1/ingresses",
-            query: ""},
+            query: "", rare: false},
             kubeapi::Kind{name: "ingress classes",
-            path: "/apis/networking.k8s.io/v1/ingressclasses", query: ""},
-            kubeapi::Kind{name: "services", path: "/api/v1/services", query: ""},
+            path: "/apis/networking.k8s.io/v1/ingressclasses", query: "", rare: false},
+            kubeapi::Kind{name: "services", path: "/api/v1/services", query: "", rare: false},
             kubeapi::Kind{name: "endpoint slices", path: "/apis/discovery.k8s.io/v1/endpointslices",
-            query: ""},
+            query: "", rare: false},
             kubeapi::Kind{name: "TLS secrets", path: "/api/v1/secrets",
-            query: "&fieldSelector=type%3Dkubernetes.io%2Ftls"},
+            query: "&fieldSelector=type%3Dkubernetes.io%2Ftls", rare: false},
             # Only those that somebody marked for us.
             kubeapi::Kind{name: "secrets with passwords", path: "/api/v1/secrets",
-            query: "&labelSelector=pleb-gateway.hyperbyte.cloud%2Fpasswords%3Dtrue"}]
+            query: "&labelSelector=pleb-gateway.hyperbyte.cloud%2Fpasswords%3Dtrue", rare: false},
+            kubeapi::Kind{name: "namespaces", path: "/api/v1/namespaces", query: "", rare: true},
+            kubeapi::Kind{name: "gateway classes",
+            path: "/apis/gateway.networking.k8s.io/v1/gatewayclasses", query: "", rare: true},
+            kubeapi::Kind{name: "gateways", path: "/apis/gateway.networking.k8s.io/v1/gateways",
+            query: "", rare: true},
+            kubeapi::Kind{name: "HTTP routes",
+            path: "/apis/gateway.networking.k8s.io/v1/httproutes", query: "", rare: true},
+            kubeapi::Kind{name: "gRPC routes",
+            path: "/apis/gateway.networking.k8s.io/v1/grpcroutes", query: "", rare: true},
+            kubeapi::Kind{name: "reference grants",
+            path: "/apis/gateway.networking.k8s.io/v1beta1/referencegrants", query: "", rare: true}]
 }
 
 func say(text: str) {
@@ -115,7 +127,21 @@ func keep_up(api: kubeapi::Api, number: int, out: channel<News>) err {
         trouble := ""
         if version == "" {
             items, now, e1 := kubeapi::all(&api, &k)
-            if e1 != noerr { trouble = e1.to_str() } else {
+            if e1 != noerr { trouble = e1.to_str() }
+            # A cluster without the Gateway API has none of its objects. It may get it any time.
+            if k.rare && (str::contains(trouble.clone(), "says 404") ||
+                    str::contains(trouble.clone(), "says 403")) {
+                if str::contains(trouble.clone(), "says 403") && said == "" {
+                    say(k.name.clone() + ": " + str::trim_prefix(trouble.clone(), "kube: "))
+                    said = trouble
+                }
+                e5 := out.send(News{kind: number.clone(), what: "all", items: []})
+                if e5 != noerr { return e5 }
+                e6 := time::sleep(time::secs(30))
+                if e6 != noerr { return e6 }
+                continue
+            }
+            if trouble == "" {
                 version = now
                 e2 := out.send(News{kind: number.clone(), what: "all", items: items})
                 if e2 != noerr { return e2 }
@@ -154,6 +180,10 @@ func tick(out: channel<News>) err {
     }
 }
 
+func change(all: &mut map<str, json>, key: str, item: json, gone: bool) {
+    if gone { all.delete(key) } else { all.put(key, item) }
+}
+
 # Puts news into what we know.
 func learn(w: &mut ingress::World, n: &News) {
     if n.what == "all" {
@@ -163,9 +193,23 @@ func learn(w: &mut ingress::World, n: &News) {
         if n.kind == 3 { w.slices = map<str, ingress::Slice>{} }
         if n.kind == 4 { w.pairs = map<str, ingress::Pair>{} }
         if n.kind == 5 { w.users = map<str, str>{} }
+        if n.kind == 6 { w.spaces = map<str, json>{} }
+        if n.kind == 7 { w.gateway_classes = map<str, json>{} }
+        if n.kind == 8 { w.gateways = map<str, json>{} }
+        if n.kind == 9 { w.http_routes = map<str, json>{} }
+        if n.kind == 10 { w.grpc_routes = map<str, json>{} }
+        if n.kind == 11 { w.grants = map<str, json>{} }
     }
     for item in n.items.clone() {
         key := ingress::key_of(&item)
+        if n.kind > 5 {
+            # These have no namespace.
+            if n.kind < 8 { key = kubeapi::text_at(item.clone(), ["metadata", "name"]) }
+            if n.kind == 6 { item = kubeapi::at(item, ["metadata", "labels"]) }
+            gone := n.what == "drop"
+            if n.kind == 6 { change(&mut w.spaces, key, item, gone) } else if n.kind == 7 { change(&mut w.gateway_classes, key, item, gone) } else if n.kind == 8 { change(&mut w.gateways, key, item, gone) } else if n.kind == 9 { change(&mut w.http_routes, key, item, gone) } else if n.kind == 10 { change(&mut w.grpc_routes, key, item, gone) } else { change(&mut w.grants, key, item, gone) }
+            continue
+        }
         if n.what == "drop" {
             if n.kind == 0 { w.ingresses.delete(key) } else if n.kind == 1 { w.classes.delete(key) } else if n.kind == 2 { w.services.delete(key) } else if n.kind == 3 { w.slices.delete(key) } else if n.kind == 4 { w.pairs.delete(key) } else { w.users.delete(key) }
             continue
@@ -211,16 +255,16 @@ func publish(folder: str, b: &ingress::Built, before: &list<str>) (list<str>, er
 }
 
 # Sends the addresses that others are to find us under to the Ingresses, as they come in.
-func tell(api: kubeapi::Api, jobs: channel<list<(str, str)>>) err {
+func tell(api: kubeapi::Api, jobs: channel<list<(str, str, str)>>) err {
     said := ""
     for {
         all, e1 := jobs.recv()
         if e1 != noerr { return e1 }
         for job in all {
-            status, body, e2 := kubeapi::call(&api, "PATCH", job.0.clone(),
-                    "application/merge-patch+json", job.1)
+            status, body, e2 := kubeapi::call(&api, job.0.clone(), job.1.clone(),
+                    if job.0 == "PATCH" { "application/merge-patch+json" } else { if job.0 == "POST" { "application/json" } else { "" } }, job.2)
             why := ""
-            if e2 != noerr { why = e2.to_str() } else if status != 200 && status != 404 { why = kubeapi::refusal("writing a status", status, body) }
+            if e2 != noerr { why = e2.to_str() } else if status != 200 && status != 201 && status != 404 && status != 409 { why = kubeapi::refusal(job.0 + " " + job.1, status, body) }
             if why != "" && why != said { say(why.clone()) }
             said = why
         }
@@ -228,8 +272,12 @@ func tell(api: kubeapi::Api, jobs: channel<list<(str, str)>>) err {
 }
 
 # Returns the requests that bring the status of our Ingresses up to date.
-func statuses(w: &ingress::World, ours: &list<str>, addresses: &list<(str, str)>) list<(str, str)> {
-    out: list<(str, str)>
+func statuses(
+    w:         &ingress::World,
+    ours:      &list<str>,
+    addresses: &list<(str, str)>
+) list<(str, str, str)> {
+    out: list<(str, str, str)>
     list: list<json>
     for a in addresses.clone() { list.push(ingress::object([(a.0, json.jstr(a.1))])) }
     body, e := json::stringify(ingress::object([("status", ingress::object([("loadBalancer",
@@ -240,7 +288,8 @@ func statuses(w: &ingress::World, ours: &list<str>, addresses: &list<(str, str)>
         if found.is_some {
             i := found.value
             if i.addresses != addresses.clone() {
-                out.push(("/apis/networking.k8s.io/v1/namespaces/" + i.space + "/ingresses/" +
+                out.push(("PATCH", "/apis/networking.k8s.io/v1/namespaces/" + i.space +
+                        "/ingresses/" +
                         i.name + "/status", body.clone()))
             }
         }
@@ -267,6 +316,10 @@ func run(argv: list<str>) err {
             "allow services of type ExternalName, which can point anywhere")
     flag::define_str(&mut flags, "publish-service", "",
             "namespace/name of the service whose addresses go into the status of ingresses")
+    flag::define_bool(&mut flags, "gateway-api", true,
+            "serve the Gateway API too, if the cluster has it and publish-service says which service is ours")
+    flag::define_str(&mut flags, "gateway-controller", "pleb-gateway.hyperbyte.cloud/gateway",
+            "the controller of our gateway classes")
     flag::define_str(&mut flags, "publish-address", "",
             "addresses for that instead, with commas in between")
     flag::define_str(&mut flags, "proxies", "",
@@ -296,7 +349,10 @@ func run(argv: list<str>) err {
         proxies.push(text)
     }
     if flag::get_bool(&flags, "proxy-protocol") && proxies.len() == 0 { return error("--proxy-protocol needs --proxies, the addresses that it may come from") }
-    wishes := ingress::Wishes{controller: flag::get_str(&flags, "controller"),
+    service := flag::get_str(&flags, "publish-service")
+    wishes := ingress::Wishes{home: if flag::get_bool(&flags, "gateway-api") { service.clone() } else { "" },
+            every: every.clone(), gateway_controller: flag::get_str(&flags, "gateway-controller"),
+            controller: flag::get_str(&flags, "controller"),
             http: flag::get_str(&flags, "http"),
             https: flag::get_str(&flags, "https"), admin: flag::get_str(&flags, "admin"),
             access_log: flag::get_bool(&flags, "access-log"),
@@ -306,7 +362,6 @@ func run(argv: list<str>) err {
             "",
             logins: logins, proxies: proxies, introduced: flag::get_bool(&flags, "proxy-protocol"),
             folder: folder.clone()}
-    service := flag::get_str(&flags, "publish-service")
     given: list<(str, str)>
     if flag::get_str(&flags, "publish-address") != "" {
         for text in flag::get_str(&flags, "publish-address").split(",") {
@@ -319,7 +374,7 @@ func run(argv: list<str>) err {
     news := sync::channel<News>(1024)
     for i := 0; i < kinds().len(); i = i + 1 { watcher := sync::spawn(keep_up, api.clone(), i.clone(), news.clone()) }
     clock   := sync::spawn(tick, news.clone())
-    jobs    := sync::channel<list<(str, str)>>(1)
+    jobs    := sync::channel<list<(str, str, str)>>(1)
     voice   := sync::spawn(tell, api, jobs.clone())
     w       := ingress::world_new()
     checked := map<str, str>{}
@@ -354,7 +409,12 @@ func run(argv: list<str>) err {
         for k in known.clone() { ready = ready && k }
         # Half the picture would take away what works.
         if !ready { continue }
-        b, e6 := ingress::build(&w, &wishes, &mut checked)
+        moment, e9 := time::now()
+        if e9 != noerr { return e9 }
+        g := gwapi::build(&w, &wishes, &mut checked, time::format_rfc3339(time::from_unix(moment)))
+        more := ingress::More{listeners: g.listeners.clone(), certs: g.certs.clone(),
+                services: g.services.clone(), routes: g.routes.clone(), files: g.files.clone()}
+        b, e6 := ingress::build(&w, &wishes, &more, &mut checked)
         if e6 != noerr { return e6 }
         now := map<str, bool>{}
         for p in b.problems.clone() {
@@ -370,15 +430,16 @@ func run(argv: list<str>) err {
             }
             names = wrote
             last = b.settings.clone()
-            say("wrote settings for " + b.ours.len().to_str() + " ingresses")
+            say("wrote settings for " + b.ours.len().to_str() + " ingresses" + (if g.count > 0 { " and " + g.count.to_str() + " gateways" } else { "" }))
         }
         addresses := given.clone()
         if service != "" && given.len() == 0 {
             found := w.services.get(service.clone())
             if found.is_some { addresses = found.value.addresses }
         }
-        if jobs.len() == 0 && (addresses.len() > 0 || service != "") {
-            todo := statuses(&w, &b.ours, &addresses)
+        if jobs.len() == 0 {
+            todo := g.calls.clone()
+            if addresses.len() > 0 || service != "" { todo = todo + statuses(&w, &b.ours, &addresses) }
             if todo.len() > 0 {
                 e8 := jobs.send(todo)
                 if e8 != noerr { return e8 }

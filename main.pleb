@@ -222,6 +222,17 @@ func number_all(
 
 # Puts settings into use: opens what has to be opened, gives every thread the new version, and closes what is no
 # longer there. If something can't be opened, nothing changes.
+# The certificates for a listener: its own first, and then those for all.
+func certs_of(settings: &config::Config, place: int) list<keys::KeyPair> {
+    own: list<keys::KeyPair>
+    all: list<keys::KeyPair>
+    for pair, i in settings.certs.clone() {
+        at := settings.certs_at[i].clone()
+        if at.len() == 0 { all.push(pair) } else if at.contains(place.clone()) { own.push(pair) }
+    }
+    return own + all
+}
+
 func apply(s: &mut Server, settings: config::Config) err {
     called, e4 := names::ready(&s.book, names::names_in(&settings))
     if e4 != noerr { return e4 }
@@ -249,8 +260,17 @@ func apply(s: &mut Server, settings: config::Config) err {
         s.doors.push(door)
         places.push(i.clone())
     }
-    fresh := tls13::new(settings.certs.clone())
-    e1    := start_checks(s, &settings)
+    # Listeners with the same certificates share what is made of them.
+    common := tls13::new(certs_of(&settings, -1))
+    fresh: list<tls13::Server>
+    for i := 0; i < settings.listeners.len(); i = i + 1 {
+        own := false
+        for at in settings.certs_at.clone() {
+            if at.contains(i.clone()) { own = true }
+        }
+        fresh.push(if own { tls13::new(certs_of(&settings, i.clone())) } else { common.clone() })
+    }
+    e1 := start_checks(s, &settings)
     if e1 != noerr { return e1 }
     names, e2 := s.names.recv()
     if e2 != noerr { return e2 }

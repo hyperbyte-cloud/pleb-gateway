@@ -75,7 +75,8 @@ struct Version {
     # The connections kept for each endpoint, by service.
     pools: list<list<upstream::Pool>>,
     # What the TLS side of a connection starts as. A copy costs nothing until it changes.
-    fresh: tls13::Server,
+    # There is one for each listener.
+    fresh: list<tls13::Server>,
     # Closed once there is a newer version. Looking at it is cheap.
     valid: channel<bool>,
     # For each listener that was ever open its place in the settings, or -1 if it is no longer there.
@@ -301,7 +302,7 @@ func shared_new(
 func renew(
     shared:   &Shared,
     settings: config::Config,
-    fresh:    tls13::Server,
+    fresh:    list<tls13::Server>,
     doors:    list<int>,
     marks:    &map<str, channel<bool>>,
     names:    &metrics::Names,
@@ -1743,6 +1744,11 @@ func follow(
         if picks.len() == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
         s = rule.targets[picks[0]].service.clone()
     } else if rule.weights[0] == 0 { return nowhere(c, h.is_head.clone(), keep, wait) }
+    if v.settings.services[s.clone()].missing {
+        note_endpoint(c, 0, -1)
+        c.problem = no_backends
+        return refuse(c, 500, h.is_head.clone(), keep, wait)
+    }
     return deliver(c, shared, s.clone(), &v.settings.waits, patient, rule,
             &v.settings.services[s].endpoints,
             &v.pools[s], &v.settings.services[s].tls, &v.settings.services[s].sticky, &before,
@@ -2211,7 +2217,7 @@ func serve(conn: net::TcpConn, door: int, shared: &Shared, v: list<Version>) (li
     host  := conn.peer_host.bytes()
     about := http1::about_client(&host, tls.clone(), &shared.words)
     c     := Client{conn: conn, tls: tls, door: door.clone(), leaving: v[0].last.clone(),
-            link: v[0].fresh.clone(), buf: [], about: about, unread: false, dice: 0,
+            link: v[0].fresh[place.clone()].clone(), buf: [], about: about, unread: false, dice: 0,
             ip: host.clone(),
             peer: host, peer_bits: [], renamed: false, said: 0, early: [], extra: [], tells: [],
             packs: false,

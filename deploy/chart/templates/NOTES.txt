@@ -1,4 +1,7 @@
 pleb-gateway serves every Ingress with ingressClassName: {{ .Values.ingressClass.name }}
+{{- if and .Values.gatewayApi (.Capabilities.APIVersions.Has "gateway.networking.k8s.io/v1") }}
+and every Gateway with gatewayClassName: {{ .Values.gatewayClass.name }}
+{{- end }}
 
 Its address: kubectl -n {{ .Release.Namespace }} get service {{ include "name" . }}
 

@@ -17,8 +17,9 @@ struct Cors {
     # Lines for every answer, and for an answer to the question that browsers ask first.
     always: list<byte>,
     first:  list<byte>,
-    # Any header may come if nobody said which.
+    # Any header may come, or any method.
     any_header: bool,
+    any_method: bool,
     # The answer is the same for every site.
     same: bool,
 }
@@ -105,10 +106,14 @@ func lines_for(
         http1::append_all(&mut out, &c.always)
     }
     options := "OPTIONS".bytes()
-    asks, nothing := value_of(data, h, "access-control-request-method", w)
+    asks, asked := value_of(data, h, "access-control-request-method", w)
     if asks < 0 || data.slice(0, h.method_end.clone()) != options { return out, false, more }
     if good {
         http1::append_all(&mut more, &c.first)
+        if c.any_method {
+            method := data.slice(asks, asked)
+            add_line(&mut more, "Access-Control-Allow-Methods", &method)
+        }
         a, b := value_of(data, h, "access-control-request-headers", w)
         if c.any_header && a >= 0 {
             wanted := data.slice(a, b)

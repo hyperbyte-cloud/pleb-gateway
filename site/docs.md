@@ -35,7 +35,7 @@ backends = [{ service = "app" }]
 curl http://127.0.0.1:8080/
 ```
 ## Kubernetes
-It serves the Ingress objects of a cluster, from Kubernetes 1.25 on. Install it with Helm:
+It serves the Ingress objects of a cluster, from Kubernetes 1.25 on, and the Gateway API. Install it with Helm:
 ```sh
 helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway \
   --namespace pleb-gateway --create-namespace
@@ -87,11 +87,54 @@ Certificates come from Secrets of type `kubernetes.io/tls`, so cert-manager work
 | `pleb-gateway.hyperbyte.cloud/sticky-cookie`, `pleb-gateway.hyperbyte.cloud/sticky-max-age` | The name of a cookie that keeps a client with one pod, see [One endpoint for each client](#sites) | |
 | `pleb-gateway.hyperbyte.cloud/compress` | Whether to compress text, see [Compression](#sites) | `"false"` |
 A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc` gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with `externalNames=true`, as whoever can create one can then make the gateway connect to anything that it can reach.
+### Gateway API
+If the cluster has the [Gateway API](https://gateway-api.sigs.k8s.io), from version 1.0 on, `Gateway`, `HTTPRoute`, `GRPCRoute` (from 1.1 on) and `ReferenceGrant` objects are served too, next to Ingresses. It passes the [conformance tests](https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/compliance/gateway-api-v1.7.0.yaml) of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.
+The chart makes a GatewayClass called `pleb` if the cluster has the Gateway API when you install it. If you add that later, run `helm upgrade`. Without Helm, make it yourself:
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: pleb
+spec:
+  controllerName: pleb-gateway.hyperbyte.cloud/gateway
+```
+Then:
+```yaml gateway.yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+spec:
+  gatewayClassName: pleb
+  listeners:
+  - {name: http, port: 80, protocol: HTTP}
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls:
+      certificateRefs: [{name: shop-tls}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+spec:
+  parentRefs: [{name: web}]
+  hostnames: [shop.example.com]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    backendRefs: [{name: shop, port: 80}]
+```
+Each Gateway gets a Service in the namespace of pleb-gateway, of the same type as its own and with an address of its own. All of them are served by the same pods. Ingresses can't be reached at the addresses of Gateways, nor the other way round.
+Routes can match hosts, paths, methods, headers and query parameters, share requests out by weight, change headers, rewrite, redirect, set time limits and, if your version of the Gateway API has it, [CORS](#sites).
+**What it doesn't have:** regular expressions, mirrored requests, filters for a single backend, TLS to backends (`BackendTLSPolicy`), `ListenerSet`, TCP, TLS and UDP routes, and addresses that you pick. A route that needs one of the first three is not served, and its status says so.
+### Settings of the chart
 | Value of the chart | Meaning | Default |
 |---|---|---|
 | `replicas` | How many pods | 2 |
 | `ingressClass.name`, `ingressClass.default` | The class, and whether Ingresses without one are for it | `pleb`, `false` |
-| `service.type`, `service.annotations` | How traffic gets in | `LoadBalancer` |
+| `gatewayApi`, `gatewayClass.name` | Whether to serve the Gateway API too, and its class | `true`, `pleb` |
+| `service.type`, `service.annotations` | How traffic gets in, also for Gateways | `LoadBalancer` |
 | `service.externalTrafficPolicy` | `Local` keeps the addresses of clients. `Cluster` takes traffic on every node | `Local` |
 | `publishAddresses` | What to put into the status of Ingresses, if not the addresses of the service | |
 | `proxies` | Load balancers and CDNs in front, such as `{10.0.0.0/8}`. See [the client's address](#client-address) | |
@@ -108,7 +151,7 @@ A port of a Service with `appProtocol: kubernetes.io/h2c` or `appProtocol: grpc`
 - **Pods are locked down.** They run as a normal user with a read-only file system and no capabilities, and fit the "restricted" pod security standard.
 - **Updates drop nothing.** A pod that has to stop says that it is not ready, goes on for ten seconds, and asks clients to go elsewhere.
 ### If something doesn't work
-This says what is wrong with which Ingress. A mistake in one leaves out only that part.
+This says what is wrong with which Ingress. What is wrong with a Gateway or a route is in its status. A mistake in one leaves out only that part.
 ```sh
 kubectl -n pleb-gateway logs deploy/pleb-gateway -c kube
 ```
@@ -259,7 +302,7 @@ If the service gives no answer, nobody gets in.
 ```toml
 cors = { origins = ["https://app.example.com", "https://*.example.org"], credentials = true }
 ```
-Pages of these sites may use the answers. Besides `origins`, which can also be `*`, there are `methods`, `headers`, `expose`, `credentials` and `max_age_s` (600). Without `headers` any may come. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.
+Pages of these sites may use the answers. Besides `origins`, which can also be `*`, there are `methods`, `headers`, `expose`, `credentials` and `max_age_s` (600). Without `headers` any may come, and `*` stands for all methods or headers. `credentials` with the origin `*` lets every site act for your visitors, so it also needs `trust_every_site = true`. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.
 ### One endpoint for each client
 ```toml
 [services.shop]

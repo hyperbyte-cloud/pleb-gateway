@@ -63,6 +63,8 @@ struct Service {
     tls: list<wire::Backing>,
     # The cookie that keeps a client with one endpoint, if there is one.
     sticky: list<share::Sticky>,
+    # There is no such thing, and whoever asks for it gets a 500.
+    missing: bool,
 }
 
 # Where a rule sends its requests: a service, by its place in the list, and its share of them.
@@ -114,8 +116,10 @@ struct Rule {
 }
 
 struct Config {
-    listeners:   list<Listener>,
-    certs:       list<keys::KeyPair>,
+    listeners: list<Listener>,
+    certs:     list<keys::KeyPair>,
+    # For each certificate the places of the listeners that it is for, or nothing for all.
+    certs_at:    list<list<int>>,
     services:    list<Service>,
     route_names: list<str>,
     rules:       list<Rule>,
@@ -154,7 +158,7 @@ func no_rule() Rule {
 }
 
 func nothing() Config {
-    return Config{listeners: [], certs: [], services: [], route_names: [], rules: [],
+    return Config{listeners: [], certs: [], certs_at: [], services: [], route_names: [], rules: [],
             table: route::table_new(), admin: "", access_log: true, connections: 0,
             waits: Waits{connect: 0, head: 0, idle: 0, progress: 0, tunnel: 0, drain: 0},
             proxies: [], plain: -1, secure: -1}
@@ -470,8 +474,9 @@ func read_service(
     where:  str
 ) (Service, err) {
     none := Service{name: "", endpoints: [], health: Health{on: false, path: "", interval: 0,
-            timeout: 0}, tls: [], sticky: []}
-    e1 := only(value.clone(), ["endpoints", "health", "tls", "http2", "sticky"], where.clone())
+            timeout: 0}, tls: [], sticky: [], missing: false}
+    e1 := only(value.clone(), ["endpoints", "health", "tls", "http2", "sticky", "missing"],
+            where.clone())
     if e1 != noerr { return none, e1 }
     list, e2 := items(value.clone(), "endpoints", where.clone())
     if e2 != noerr { return none, e2 }
@@ -499,10 +504,12 @@ func read_service(
     if e8 != noerr { return none, e8 }
     sticky, e11 := read_sticky(value.clone(), where.clone())
     if e11 != noerr { return none, e11 }
+    missing, e12 := flag(value.clone(), "missing", where.clone())
+    if e12 != noerr { return none, e12 }
     backing, e9 := read_backing(value, trusts, where)
     if e9 != noerr { return none, e9 }
     return Service{name: name, endpoints: endpoints, health: health, tls: backing,
-            sticky: sticky}, noerr
+            sticky: sticky, missing: missing}, noerr
 }
 
 # Tells whether text is a method or a header name (RFC 9110 section 5.6.2).
@@ -787,25 +794,29 @@ func said(value: json, name: str, usual: str, where: str) (str, err) {
 
 func read_cors(value: json, where: str) (list<share::Cors>, err) {
     if !json::obj_get(value.clone(), "cors").is_some { return [], noerr }
-    all := part(value, "cors")
-    here := where + "cors."
-    e1 := only(all.clone(), ["origins", "methods", "headers", "expose", "credentials", "max_age_s"],
+    all   := part(value, "cors")
+    whole := all.clone()
+    here  := where + "cors."
+    e1 := only(all.clone(), ["origins", "methods", "headers", "expose", "credentials", "max_age_s",
+            "trust_every_site"],
             here.clone())
     if e1 != noerr { return [], e1 }
     given, e2 := texts(all.clone(), "origins", [], here.clone())
     if e2 != noerr { return [], e2 }
     if given.len() == 0 { return [], wrong(here + "origins", "want at least one, such as https://app.example.com") }
     out := share::Cors{any: false, origins: [], starts: [], ends: [], always: [], first: [],
-            any_header: false, same: false}
+            any_header: false, any_method: false, same: false}
     for origin in given {
         low := ascii::lower(origin.clone())
         if low == "*" {
             out.any = true
             continue
         }
+        # Browsers don't say the usual port.
+        if str::starts_with(low.clone(), "https://") { low = str::trim_suffix(low, ":443") } else if str::starts_with(low.clone(), "http://") { low = str::trim_suffix(low, ":80") }
         at   := str::index_of(low.clone(), "://")
         host := if at > 0 { low.slice(at + 3, low.len()) } else { "" }
-        if host == "" || !is_visible(low.clone()) || str::contains(host.clone(), "/") || str::count(low.clone(), "*") > 1 || (str::contains(low.clone(), "*") && !str::starts_with(host.clone(), "*.")) { return [], wrong(here + "origins", "\"" + origin + "\" is no origin, such as https://app.example.com or https://*.example.com") }
+        if host == "" || !is_visible(low.clone()) || str::contains(host.clone(), "/") || str::count(low.clone(), "*") > 1 || (str::contains(low.clone(), "*") && !str::starts_with(host.clone(), "*.") && host != "*" && !str::starts_with(host.clone(), "*:")) { return [], wrong(here + "origins", "\"" + origin + "\" is no origin, such as https://app.example.com or https://*.example.com") }
         star := str::index_of(low.clone(), "*")
         if star < 0 { out.origins.push(low.bytes()) } else {
             out.starts.push(low.slice(0, star.clone()).bytes())
@@ -814,8 +825,10 @@ func read_cors(value: json, where: str) (list<share::Cors>, err) {
     }
     trusted, e3 := flag(all.clone(), "credentials", here.clone())
     if e3 != noerr { return [], e3 }
-    if trusted && out.any { return [], wrong(here + "credentials", "not together with the origin *, as then every site could act for its visitors") }
-    out.same = out.any.clone()
+    every, e8 := flag(all.clone(), "trust_every_site", here.clone())
+    if e8 != noerr { return [], e8 }
+    if trusted && out.any && !every { return [], wrong(here + "credentials", "not together with the origin *, as then every site could act for its visitors") }
+    out.same = out.any && !trusted
     methods, e4 := said(all.clone(), "methods", "GET, HEAD, POST, PUT, PATCH, DELETE", here.clone())
     if e4 != noerr { return [], e4 }
     headers, e5 := said(all.clone(), "headers", "", here.clone())
@@ -825,9 +838,13 @@ func read_cors(value: json, where: str) (list<share::Cors>, err) {
     age, e7 := number(all, "max_age_s", 600, 0, 86400, "from 0 to 86400", here)
     if e7 != noerr { return [], e7 }
     nl := http1::crlf()
-    out.any_header = headers == ""
+    out.any_method = methods == "*"
+    out.any_header = headers == "*" || !json::obj_get(whole, "headers").is_some
+    if headers == "*" { headers = "" }
+    # Together with credentials browsers take the star for a name.
+    if expose == "*" && trusted { expose = "" }
     out.always = ((if trusted { "Access-Control-Allow-Credentials: true" + nl } else { "" }) + (if expose == "" { "" } else { "Access-Control-Expose-Headers: " + expose + nl })).bytes()
-    out.first = ("Access-Control-Allow-Methods: " + methods + nl + "Access-Control-Max-Age: " + age.to_str() + nl + (if headers == "" { "" } else { "Access-Control-Allow-Headers: " + headers + nl })).bytes()
+    out.first = ((if out.any_method { "" } else { "Access-Control-Allow-Methods: " + methods + nl }) + "Access-Control-Max-Age: " + age.to_str() + nl + (if headers == "" { "" } else { "Access-Control-Allow-Headers: " + headers + nl })).bytes()
     return [out], noerr
 }
 
@@ -1026,7 +1043,7 @@ func read_certificate(
     where: str
 ) (keys::KeyPair, err) {
     none := keys::no_pair()
-    e1   := only(value.clone(), ["hosts", "cert", "key"], where.clone())
+    e1   := only(value.clone(), ["hosts", "cert", "key", "listeners"], where.clone())
     if e1 != noerr { return none, e1 }
     cert, e2 := text(value.clone(), "cert", "", where.clone())
     if e2 != noerr { return none, e2 }
@@ -1144,6 +1161,16 @@ func read(c: &mut Config, doc: json, old: &list<keys::KeyPair>) err {
                 i.to_str() + "].")
         if e != noerr { return e }
         c.certs.push(pair)
+        named, f := texts(certs[i.clone()].clone(), "listeners", [], "certificates[" + i.to_str() +
+                "].")
+        if f != noerr { return f }
+        at: list<int>
+        for name in named {
+            door := place_of(&doors, name.clone())
+            if door < 0 { return wrong("certificates[" + i.to_str() + "].listeners", "there is no listener \"" + name + "\"") }
+            at.push(door)
+        }
+        c.certs_at.push(at)
     }
     # An empty list says that there are none for now, and refuses every handshake.
     if secure && c.certs.len() == 0 && !json::obj_get(doc.clone(), "certificates").is_some { return wrong("certificates", "https needs at least one") }

@@ -15,6 +15,13 @@ ingressClass:
   default: false
   controller: pleb-gateway.hyperbyte.cloud/ingress
 
+# Whether to serve the Gateway API too, if the cluster has it. Each Gateway gets a Service like the one below, and with it
+# an address of its own.
+gatewayApi: true
+gatewayClass:
+  # What Gateways have in spec.gatewayClassName. It is only made if the cluster has the Gateway API when this is installed.
+  name: pleb
+
 service:
   type: LoadBalancer
   annotations: {}

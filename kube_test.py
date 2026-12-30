@@ -496,6 +496,142 @@ def everyday_annotations():
         C.delete("ingress", name)
 
 
+def gw_object(kind, name, spec, space="default", **meta):
+    version = "v1beta1" if kind == "ReferenceGrant" else "v1"
+    return {"apiVersion": f"gateway.networking.k8s.io/{version}", "kind": kind, "metadata": {"name": name} | ({} if kind == "GatewayClass" else {"namespace": space}) | meta, "spec": spec}
+
+
+@test
+def gateways():
+    crds = DIR / "bin" / "gateway-api.yaml"
+    if not crds.exists():
+        print("      no bin/gateway-api.yaml, so it is left out")
+        return
+    get = lambda kind, name, space="default": json.loads(C.kubectl("-n", space, "get", kind, name, "-o", "json").stdout)
+    said = lambda conditions: {c["type"]: (c["status"] == "True", c["reason"]) for c in conditions}
+    # Ingresses are served before there is any of this, and all the while.
+    C.apply(ingress("beside", [("beside.test", "/", "Prefix", "one", 80)]))
+    soon(lambda: GW.pod("beside.test") == PODS[0])
+    C.kubectl("apply", "--server-side", "-f", crds)
+    C.kubectl("wait", "--for=condition=Established", "crd", "--all", "--timeout=30s")
+    C.kubectl("label", "namespace", "default", "team=a", "--overwrite")
+    if C.kubectl("get", "namespace", "other", check=False).returncode:
+        C.kubectl("create", "namespace", "other")
+    has_cors = '"cors"' in C.kubectl("get", "crd", "httproutes.gateway.networking.k8s.io", "-o", "json").stdout
+    has_grpc = not C.kubectl("get", "crd", "grpcroutes.gateway.networking.k8s.io", check=False).returncode
+    sites = lambda *filters: [{"type": "CORS", "cors": f} for f in filters if has_cors]
+    http, https = {"name": "http", "port": 80, "protocol": "HTTP"}, {"name": "https", "port": 443, "protocol": "HTTPS", "hostname": "a.test", "tls": {"certificateRefs": [{"name": "a"}]}}
+    match = lambda path: [{"path": {"type": "PathPrefix", "value": path}}]
+    route = lambda name, gates, rules, hosts=(), space="default", kind="HTTPRoute": gw_object(kind, name, {"parentRefs": [g if isinstance(g, dict) else {"name": g, "namespace": "default"} for g in gates], "rules": rules} | ({"hostnames": list(hosts)} if hosts else {}), space)
+    back = lambda name, port=80, **more: {"name": name, "port": port} | more
+    C.apply(gw_object("GatewayClass", "pleb", {"controllerName": "pleb-gateway.hyperbyte.cloud/gateway"}), gw_object("GatewayClass", "foreign", {"controllerName": "else.where/x"}),
+            gw_object("Gateway", "first", {"gatewayClassName": "pleb", "listeners": [http, https]}), gw_object("Gateway", "second", {"gatewayClassName": "pleb", "listeners": [http | {"allowedRoutes": {"namespaces": {"from": "Selector", "selector": {"matchLabels": {"team": "a"}}}}}]}),
+            gw_object("Gateway", "not-ours", {"gatewayClassName": "foreign", "listeners": [http]}),
+            gw_object("Gateway", "poor", {"gatewayClassName": "pleb", "listeners": [http, https | {"name": "twin", "port": 80}, {"name": "tcp", "port": 9, "protocol": "TCP"}, https | {"name": "none", "port": 8443, "tls": {"certificateRefs": [{"name": "nowhere"}]}}, http | {"name": "odd", "port": 81, "allowedRoutes": {"kinds": [{"kind": "TLSRoute"}]}}]}),
+            route("one", ["first"], [{"backendRefs": [back("one")]}, {"matches": match("/two"), "backendRefs": [back("two", 8000)], "filters": [{"type": "URLRewrite", "urlRewrite": {"path": {"type": "ReplacePrefixMatch", "replacePrefixMatch": "/new"}}}, {"type": "RequestHeaderModifier", "requestHeaderModifier": {"set": [{"name": "X-Set", "value": "1"}], "remove": ["X-Gone"]}}]},
+                                       {"matches": match("/away"), "filters": [{"type": "RequestRedirect", "requestRedirect": {"scheme": "https", "statusCode": 301}}]}, {"matches": match("/nothing"), "backendRefs": [back("missing")]},
+                                       {"matches": match("/share"), "backendRefs": [back("one", weight=1), back("two", 8000, weight=1)]}, {"matches": [{"method": "GET", "path": {"type": "Exact", "value": "/exact"}, "headers": [{"name": "X-A", "value": "b"}], "queryParams": [{"name": "q", "value": "1"}]}], "backendRefs": [back("two", 8000)]}], ["a.test"]),
+            route("two", ["second", "not-ours"], [{"backendRefs": [back("two", 8000)]}], ["a.test"]), route("elsewhere", ["second"], [{"backendRefs": [back("one")]}], space="other"),
+            route("lost", [{"name": "first", "sectionName": "nope"}], [{"backendRefs": [back("one")]}]), route("wrong-host", [{"name": "first", "sectionName": "https"}], [{"backendRefs": [back("one")]}], ["b.test"]),
+            route("regex", ["first"], [{"matches": [{"path": {"type": "RegularExpression", "value": "/x.*"}}], "backendRefs": [back("one")]}], ["regex.test"]),
+            route("sites", ["first"], [{"matches": match("/every"), "backendRefs": [back("one")], "filters": sites({"allowOrigins": ["*"], "allowMethods": ["*"], "allowCredentials": True})}, {"matches": match("/one"), "backendRefs": [back("one")], "filters": sites({"allowOrigins": ["https://*.good.test:443"]})}], ["sites.test"]),
+            # What the settings can't have is refused by itself.
+            route("own-header", ["first"], [{"backendRefs": [back("one")], "filters": [{"type": "RequestHeaderModifier", "requestHeaderModifier": {"set": [{"name": "Content-Length", "value": "1"}]}}]}], ["own.test"]))
+    # Each Gateway has a Service with ports of its own, which nothing is ready before.
+    ours = lambda: {s["metadata"]["annotations"]["pleb-gateway.hyperbyte.cloud/gateway"]: s for s in json.loads(C.kubectl("-n", CA, "get", "services", "-l", "pleb-gateway.hyperbyte.cloud/gateway=true", "-o", "json").stdout)["items"]}
+    soon(lambda: set(ours()) == {"default/first", "default/second", "default/poor"}, 45)
+    at = lambda gate, port: next(p["targetPort"] for p in ours()[f"default/{gate}"]["spec"]["ports"] if p["port"] == port)
+    ports = [p["targetPort"] for s in ours().values() for p in s["spec"]["ports"]]
+    assert len(set(ports)) == len(ports) == 5 and all(20000 <= p < 30000 for p in ports), ports
+    main = json.loads(C.kubectl("-n", CA, "get", "service", "pleb-gateway", "-o", "json").stdout)["spec"]
+    assert ours()["default/first"]["spec"]["selector"] == main["selector"] and ours()["default/first"]["spec"]["type"] == main["type"]
+    assert said(get("gatewayclass", "pleb")["status"]["conditions"])["Accepted"][0] and "HTTPRoute" in str(get("gatewayclass", "pleb")["status"].get("supportedFeatures", "HTTPRoute"))
+
+    def ask(gate, port, host, path="/", headers={}):
+        kept = GW.http, GW.https
+        GW.http, GW.https = at(gate, port), at(gate, port) if port == 443 else 0
+        try:
+            return GW.ask(host, path, tls=port == 443, headers=headers)
+        finally:
+            GW.http, GW.https = kept
+    pod = lambda *a, **k: (lambda r: r[2]["pod"] if r[0] == 200 else r[0])(ask(*a, **k))
+    # The same host is something else at another Gateway.
+    soon(lambda: pod("first", 80, "a.test") == PODS[0] and pod("second", 80, "a.test") == PODS[1] and pod("first", 443, "a.test") == PODS[0])
+    assert pod("first", 80, "b.test") == 404 and GW.pod("beside.test") == PODS[0] and pod("first", 80, "beside.test") == 404
+    status, _, body = ask("first", 80, "a.test", "/two/x", {"X-Gone": "1"})
+    assert body["pod"] == PODS[1] and body["path"] == "/new/x" and body["headers"]["X-Set"] == "1" and "X-Gone" not in body["headers"], body
+    status, heads, _ = ask("first", 80, "a.test", "/away?x")
+    assert status == 301 and heads["Location"] == "https://a.test/away?x"
+    assert pod("first", 80, "a.test", "/nothing") == 500 and {pod("first", 80, "a.test", "/share") for _ in range(30)} == set(PODS[:2])
+    assert pod("first", 80, "a.test", "/exact?q=1", {"X-A": "b"}) == PODS[1] and pod("first", 80, "a.test", "/exact?q=1") == PODS[0]
+    if has_cors:
+        heads = ask("first", 80, "sites.test", "/every", {"Origin": "https://any.test"})[1]
+        assert heads["Access-Control-Allow-Origin"] == "https://any.test" and heads["Access-Control-Allow-Credentials"] == "true", heads
+        allowed = lambda origin: ask("first", 80, "sites.test", "/one", {"Origin": origin})[1].get("Access-Control-Allow-Origin")
+        assert allowed("https://a.good.test") == "https://a.good.test" and allowed("https://evil.test") is None
+    # What each of them is told.
+    parents = lambda name, space="default": {p["parentRef"]["name"]: said(p["conditions"]) for p in get("httproute", name, space)["status"]["parents"]}
+    assert parents("one")["first"] == {"Accepted": (True, "Accepted"), "ResolvedRefs": (False, "BackendNotFound")}, parents("one")
+    assert parents("two") == {"second": {"Accepted": (True, "Accepted"), "ResolvedRefs": (True, "ResolvedRefs")}}, parents("two")
+    assert parents("elsewhere", "other")["second"]["Accepted"] == (False, "NotAllowedByListeners") and parents("lost")["first"]["Accepted"] == (False, "NoMatchingParent")
+    assert parents("wrong-host")["first"]["Accepted"] == (False, "NoMatchingListenerHostname") and parents("regex")["first"]["Accepted"] == parents("own-header")["first"]["Accepted"] == (False, "UnsupportedValue")
+    listeners = lambda name: {x["name"]: (x["attachedRoutes"], said(x["conditions"])) for x in get("gateway", name)["status"]["listeners"]}
+    first, poor = listeners("first"), listeners("poor")
+    assert first["http"][0] == 2 and first["https"][0] == 1 and first["https"][1]["Programmed"][0] and first["https"][1]["ResolvedRefs"][0], first
+    assert poor["http"][1]["Conflicted"] == poor["twin"][1]["Conflicted"] == (True, "ProtocolConflict") and poor["tcp"][1]["Accepted"] == (False, "UnsupportedProtocol") and poor["none"][1]["ResolvedRefs"] == (False, "InvalidCertificateRef") \
+        and not poor["none"][1]["Programmed"][0] and poor["odd"][1]["ResolvedRefs"] == (False, "InvalidRouteKinds"), poor
+    assert "status" not in get("gateway", "not-ours") or not get("gateway", "not-ours")["status"].get("listeners")
+    # It has no address until its Service has one.
+    assert said(get("gateway", "first")["status"]["conditions"])["Programmed"] == (False, "AddressNotAssigned")
+    C.kubectl("-n", CA, "patch", "service", ours()["default/first"]["metadata"]["name"], "--subresource=status", "--type=merge", "-p", json.dumps({"status": {"loadBalancer": {"ingress": [{"ip": "203.0.113.9"}]}}}))
+    soon(lambda: said(get("gateway", "first")["status"]["conditions"])["Programmed"][0] and get("gateway", "first")["status"]["addresses"] == [{"type": "IPAddress", "value": "203.0.113.9"}])
+    # Another namespace has to agree.
+    C.apply(service("far", ("", 80), space="other"), slice_of("far", PODS[2:3], space="other"), route("across", ["first"], [{"backendRefs": [back("far", namespace="other")]}], ["a.test"]), )
+    C.apply(route("across", ["second"], [{"matches": match("/far"), "backendRefs": [back("far", namespace="other")]}], ["a.test"]))
+    soon(lambda: pod("second", 80, "a.test", "/far") == 500 and parents("across")["second"]["ResolvedRefs"] == (False, "RefNotPermitted"))
+    C.apply(gw_object("ReferenceGrant", "far", {"from": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "namespace": "default"}], "to": [{"group": "", "kind": "Service"}]}, "other"))
+    soon(lambda: pod("second", 80, "a.test", "/far") == PODS[2] and parents("across")["second"]["ResolvedRefs"][0])
+    # gRPC.
+    interop = DIR / "bin" / "interop"
+    if interop.exists() and has_grpc:
+        server = subprocess.Popen([interop, "server", f"{PODS[3]}:50051"])
+        try:
+            C.apply(service("calls", ("", 50051)), slice_of("calls", PODS[3:4], port=50051), gw_object("Gateway", "calls", {"gatewayClassName": "pleb", "listeners": [http]}), route("calls", ["calls"], [{"backendRefs": [back("calls", 50051)]}], kind="GRPCRoute"))
+            soon(lambda: "default/calls" in ours())
+            soon(lambda: subprocess.run([interop, "client", f"127.0.0.1:{at('calls', 80)}"], capture_output=True, text=True, timeout=60).returncode == 0, 60)
+        finally:
+            server.kill()
+    # Nothing is written twice, nor sent for nothing.
+    time.sleep(1)
+    sent = lambda: sum(float(line.split()[-1]) for line in C.kubectl("get", "--raw", "/metrics").stdout.splitlines()
+                       if line.startswith("apiserver_request_total{") and 'group="gateway.networking.k8s.io"' in line and 'subresource="status"' in line and 'verb="PATCH"' in line)
+    sent_before = sent()
+    assert sent_before > 3
+    before = [get(*x)["metadata"]["resourceVersion"] for x in (("gateway", "first"), ("gateway", "poor"), ("httproute", "one"), ("gatewayclass", "pleb"))]
+    C.apply(ingress("beside", [("beside.test", "/", "Prefix", "two", 8000)]))
+    soon(lambda: GW.pod("beside.test") == PODS[1])
+    time.sleep(1)
+    assert sent() == sent_before, (sent_before, sent())
+    assert before == [get(*x)["metadata"]["resourceVersion"] for x in (("gateway", "first"), ("gateway", "poor"), ("httproute", "one"), ("gatewayclass", "pleb"))]
+    # A Gateway that goes takes its Service and its port with it.
+    port = at("second", 80)
+    C.delete("gateway", "second")
+    soon(lambda: "default/second" not in ours())
+
+    def closed():
+        try:
+            socket.create_connection(("127.0.0.1", port), 1).close()
+        except OSError:
+            return True
+    soon(closed)
+    assert pod("first", 80, "a.test") == PODS[0]
+    for name in ("first", "poor", "not-ours", "calls"):
+        C.kubectl("delete", "gateway", name, "--ignore-not-found", "--wait=false")
+    soon(lambda: not ours())
+    C.delete("ingress", "beside")
+    assert "says" not in GW.log().split("wrote settings")[-1], GW.log()[-1500:]
+
+
 @test
 def tls_to_backends_and_services_outside():
     p = "pleb-gateway.hyperbyte.cloud/"

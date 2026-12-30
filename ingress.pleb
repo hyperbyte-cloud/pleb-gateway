@@ -63,6 +63,9 @@ struct Service {
     # The name that one of type ExternalName stands for.
     outside:   str,
     addresses: list<(str, str)>,
+    # All that it is meant to be, and whether we made it for a Gateway.
+    spec:       json,
+    is_gateway: bool,
 }
 
 # Part of the endpoints of a Service: the ports by name, and the addresses that are ready.
@@ -88,6 +91,13 @@ struct World {
     pairs:     map<str, Pair>,
     # What is in the Secrets with passwords.
     users: map<str, str>,
+    # The objects of the Gateway API as they are, and the labels of namespaces.
+    gateway_classes: map<str, json>,
+    gateways:        map<str, json>,
+    http_routes:     map<str, json>,
+    grpc_routes:     map<str, json>,
+    grants:          map<str, json>,
+    spaces:          map<str, json>,
 }
 
 struct Wishes {
@@ -109,8 +119,22 @@ struct Wishes {
     introduced: bool,
     # Services that every Ingress may ask about logins, as "namespace/name". Those of its own namespace it always may.
     logins: list<str>,
+    # Our own Service as "namespace/name", or nothing if there are to be no Gateways. Then the address that stands for all
+    # of this machine, and what the classes for Gateways have as their controller.
+    home:               str,
+    every:              str,
+    gateway_controller: str,
     # Where the certificates go.
     folder: str,
+}
+
+# What else goes into the settings, next to what Ingresses ask for.
+struct More {
+    listeners: list<json>,
+    certs:     list<json>,
+    services:  list<(str, json)>,
+    routes:    list<json>,
+    files:     list<(str, str)>,
 }
 
 struct Built {
@@ -157,7 +181,9 @@ func nobody() Ingress {
 func world_new() World {
     return World{ingresses: map<str, Ingress>{}, classes: map<str, Class>{},
             services: map<str, Service>{}, slices: map<str, Slice>{}, pairs: map<str, Pair>{},
-            users: map<str, str>{}}
+            users: map<str, str>{}, gateway_classes: map<str, json>{}, gateways: map<str, json>{},
+            http_routes: map<str, json>{}, grpc_routes: map<str, json>{}, grants: map<str, json>{},
+            spaces: map<str, json>{}}
 }
 
 func notes_known() list<str> {
@@ -255,7 +281,11 @@ func read_class(value: &json) Class {
 }
 
 func read_service(value: &json) Service {
-    out := Service{ports: [], modern: [], outside: "", addresses: read_addresses(value)}
+    out := Service{ports: [], modern: [], outside: "", addresses: read_addresses(value),
+            spec: json.jnull, is_gateway: false}
+    out.spec = kubeapi::at(value.clone(), ["spec"])
+    out.is_gateway = kubeapi::text_at(value.clone(), ["metadata", "labels", prefix() +
+            "gateway"]) == "true"
     if kubeapi::text_at(value.clone(), ["spec", "type"]) == "ExternalName" {
         out.outside = str::trim_suffix(kubeapi::text_at(value.clone(), ["spec", "externalName"]),
                 ".")
@@ -462,6 +492,38 @@ func certificates(
 }
 
 # Says what is wrong with a certificate and its key, if anything.
+# Makes the settings for the certificate in a Secret, for one listener and one host, or the hosts in it if that is empty.
+# Returns them, and what is wrong with it if anything.
+func one_certificate(
+    w:        &World,
+    wishes:   &Wishes,
+    secret:   str,
+    host:     str,
+    listener: str,
+    checked:  &mut map<str, str>,
+    files:    &mut list<(str, str)>
+) (json, str) {
+    found := w.pairs.get(secret.clone())
+    p     := Pair{cert: "", key: "", ca: ""}
+    if found.is_some { p = found.value } else { return json.jnull, "there is no TLS secret " + secret }
+    mark := keys::mark(&p.cert, &p.key)
+    why  := checked.get(mark.clone())
+    said := ""
+    if why.is_some { said = why.value } else {
+        said = check_pair(&p)
+        checked.put(mark.clone(), said.clone())
+    }
+    if said != "" { return json.jnull, "secret " + secret + ": " + said }
+    name  := mark.slice(0, 32)
+    hosts := if host != "" { [host] } else { names_in(&p) }
+    files.push((name.clone() + ".crt", p.cert.clone()))
+    files.push((name.clone() + ".key", p.key.clone()))
+    return object([("hosts", words(hosts)), ("cert", json.jstr(wishes.folder.clone() + "/" +
+            name.clone() + ".crt")),
+            ("key", json.jstr(wishes.folder.clone() + "/" + name + ".key")), ("listeners",
+            words([listener]))]), ""
+}
+
 func check_pair(p: &Pair) str {
     pair, e := keys::load(p.cert.clone(), p.key.clone(), [], keys::table())
     if e != noerr { return e.to_str() }
@@ -699,7 +761,8 @@ func service_for(
     known   := false
     number  := b.number.clone()
     s       := w.services.get(place.clone())
-    service := Service{ports: [], modern: [], outside: "", addresses: []}
+    service := Service{ports: [], modern: [], outside: "", addresses: [], spec: json.jnull,
+            is_gateway: false}
     if s.is_some { service = s.value }
     if !s.is_some { out.problems.push(who.clone() + ": there is no service " + place.clone()) } else if service.outside != "" && !wishes.outside {
         out.problems.push(who.clone() + ": service " + place.clone() +
@@ -890,7 +953,7 @@ func read_extras(i: &Ingress, who: str, out: &mut Built) Extras {
 }
 
 # Builds the settings for what is in the cluster. checked remembers which certificates are good.
-func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err) {
+func build(w: &World, wishes: &Wishes, more: &More, checked: &mut map<str, str>) (Built, err) {
     out   := Built{settings: "", files: [], problems: [], ours: ours(w, wishes.controller.clone())}
     order := out.ours.clone()
     certs, secure := certificates(w, &order, wishes, checked, &mut out)
@@ -993,12 +1056,18 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
             route: list<(str, json)> = [("name", json.jstr(title.clone())), ("hosts",
                     words([host.clone()])), ("one_label", json.jbool(true)), ("rules",
                     json.jarr(all_rules))]
-            more := turns.get(host.clone())
-            if more.is_some {
+            turned := turns.get(host.clone())
+            if turned.is_some {
                 route.push(("listeners", words(["https"])))
                 routes.push(object([("name", json.jstr(title + " to https")), ("hosts",
                         words([host])), ("one_label", json.jbool(true)),
-                        ("listeners", words(["http"])), ("rules", json.jarr(more.value))]))
+                        ("listeners", words(["http"])), ("rules", json.jarr(turned.value))]))
+            } else if more.listeners.len() > 0 {
+                # Not over the addresses of Gateways.
+                own: list<str>
+                if wishes.http != "" { own.push("http") }
+                if wishes.https != "" { own.push("https") }
+                route.push(("listeners", words(own)))
             }
             routes.push(object(route))
         }
@@ -1014,6 +1083,11 @@ func build(w: &World, wishes: &Wishes, checked: &mut map<str, str>) (Built, err)
                 json.jstr(wishes.https.clone())), ("protocol", json.jstr("https")),
                 ("proxy_protocol", json.jbool(wishes.introduced.clone()))]))
     }
+    for x in more.listeners.clone() { listeners.push(x) }
+    for x in more.certs.clone() { certs.push(x) }
+    for x in more.services.clone() { services.put(x.0, x.1) }
+    for x in more.routes.clone() { routes.push(x) }
+    for x in more.files.clone() { out.files.push(x) }
     settings: list<(str, json)> = [("listeners", json.jarr(listeners)), ("certificates",
             json.jarr(certs)), ("services", json.jobj(services)), ("routes", json.jarr(routes)),
             ("admin", object([("address", json.jstr(wishes.admin.clone()))])),

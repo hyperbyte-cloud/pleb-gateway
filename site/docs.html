@@ -72,7 +72,7 @@ backends = [{ service = "app" }]</code></pre></div>
 ./pleb-gateway --config gateway.toml
 curl http://127.0.0.1:8080/</code></pre></div>
 <h2 id="kubernetes">Kubernetes</h2>
-<p>It serves the Ingress objects of a cluster, from Kubernetes 1.25 on. Install it with Helm:</p>
+<p>It serves the Ingress objects of a cluster, from Kubernetes 1.25 on, and the Gateway API. Install it with Helm:</p>
 <div class="panel"><pre><code class="sh">helm install pleb-gateway oci://ghcr.io/hyperbyte-cloud/charts/pleb-gateway \
   --namespace pleb-gateway --create-namespace</code></pre></div>
 <p>Or without Helm:</p>
@@ -118,10 +118,49 @@ spec:
 <tr><td><code>pleb-gateway.hyperbyte.cloud/compress</code></td><td>Whether to compress text, see <a class="link" href="#sites">Compression</a></td><td><code>"false"</code></td></tr>
 </tbody></table></div>
 <p>A port of a Service with <code>appProtocol: kubernetes.io/h2c</code> or <code>appProtocol: grpc</code> gets HTTP/2 without the annotation. Annotations of other ingresses are ignored. Services of type ExternalName only work with <code>externalNames=true</code>, as whoever can create one can then make the gateway connect to anything that it can reach.</p>
+<h3>Gateway API</h3>
+<p>If the cluster has the <a class="link" href="https://gateway-api.sigs.k8s.io">Gateway API</a>, from version 1.0 on, <code>Gateway</code>, <code>HTTPRoute</code>, <code>GRPCRoute</code> (from 1.1 on) and <code>ReferenceGrant</code> objects are served too, next to Ingresses. It passes the <a class="link" href="https://github.com/hyperbyte-cloud/pleb-gateway/blob/main/compliance/gateway-api-v1.7.0.yaml">conformance tests</a> of version 1.7.0 for the profiles GATEWAY-HTTP and GATEWAY-GRPC.</p>
+<p>The chart makes a GatewayClass called <code>pleb</code> if the cluster has the Gateway API when you install it. If you add that later, run <code>helm upgrade</code>. Without Helm, make it yourself:</p>
+<div class="panel"><pre><code class="yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: pleb
+spec:
+  controllerName: pleb-gateway.hyperbyte.cloud/gateway</code></pre></div>
+<p>Then:</p>
+<div class="panel"><div class="bar"><span>gateway.yaml</span></div><pre><code class="yaml">apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web
+spec:
+  gatewayClassName: pleb
+  listeners:
+  - {name: http, port: 80, protocol: HTTP}
+  - name: https
+    port: 443
+    protocol: HTTPS
+    tls:
+      certificateRefs: [{name: shop-tls}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop
+spec:
+  parentRefs: [{name: web}]
+  hostnames: [shop.example.com]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    backendRefs: [{name: shop, port: 80}]</code></pre></div>
+<p>Each Gateway gets a Service in the namespace of pleb-gateway, of the same type as its own and with an address of its own. All of them are served by the same pods. Ingresses can't be reached at the addresses of Gateways, nor the other way round.</p>
+<p>Routes can match hosts, paths, methods, headers and query parameters, share requests out by weight, change headers, rewrite, redirect, set time limits and, if your version of the Gateway API has it, <a class="link" href="#sites">CORS</a>.</p>
+<p><strong>What it doesn't have:</strong> regular expressions, mirrored requests, filters for a single backend, TLS to backends (<code>BackendTLSPolicy</code>), <code>ListenerSet</code>, TCP, TLS and UDP routes, and addresses that you pick. A route that needs one of the first three is not served, and its status says so.</p>
+<h3>Settings of the chart</h3>
 <div class="table"><table><thead><tr><th>Value of the chart</th><th>Meaning</th><th>Default</th></tr></thead><tbody>
 <tr><td><code>replicas</code></td><td>How many pods</td><td>2</td></tr>
 <tr><td><code>ingressClass.name</code>, <code>ingressClass.default</code></td><td>The class, and whether Ingresses without one are for it</td><td><code>pleb</code>, <code>false</code></td></tr>
-<tr><td><code>service.type</code>, <code>service.annotations</code></td><td>How traffic gets in</td><td><code>LoadBalancer</code></td></tr>
+<tr><td><code>gatewayApi</code>, <code>gatewayClass.name</code></td><td>Whether to serve the Gateway API too, and its class</td><td><code>true</code>, <code>pleb</code></td></tr>
+<tr><td><code>service.type</code>, <code>service.annotations</code></td><td>How traffic gets in, also for Gateways</td><td><code>LoadBalancer</code></td></tr>
 <tr><td><code>service.externalTrafficPolicy</code></td><td><code>Local</code> keeps the addresses of clients. <code>Cluster</code> takes traffic on every node</td><td><code>Local</code></td></tr>
 <tr><td><code>publishAddresses</code></td><td>What to put into the status of Ingresses, if not the addresses of the service</td><td></td></tr>
 <tr><td><code>proxies</code></td><td>Load balancers and CDNs in front, such as <code>{10.0.0.0/8}</code>. See <a class="link" href="#client-address">the client's address</a></td><td></td></tr>
@@ -141,7 +180,7 @@ spec:
 <li><strong>Updates drop nothing.</strong> A pod that has to stop says that it is not ready, goes on for ten seconds, and asks clients to go elsewhere.</li>
 </ul>
 <h3>If something doesn't work</h3>
-<p>This says what is wrong with which Ingress. A mistake in one leaves out only that part.</p>
+<p>This says what is wrong with which Ingress. What is wrong with a Gateway or a route is in its status. A mistake in one leaves out only that part.</p>
 <div class="panel"><pre><code class="sh">kubectl -n pleb-gateway logs deploy/pleb-gateway -c kube</code></pre></div>
 <p>A 404 means that no rule fits, and a 503 that the service has no ready endpoints.</p>
 <h2 id="settings-file">The settings file</h2>
@@ -265,7 +304,7 @@ backends = [{ service = "app" }]</code></pre></div>
 <h2 id="sites">Other sites, cookies and compression</h2>
 <h3>Other sites (CORS)</h3>
 <div class="panel"><pre><code class="toml">cors = { origins = ["https://app.example.com", "https://*.example.org"], credentials = true }</code></pre></div>
-<p>Pages of these sites may use the answers. Besides <code>origins</code>, which can also be <code>*</code>, there are <code>methods</code>, <code>headers</code>, <code>expose</code>, <code>credentials</code> and <code>max_age_s</code> (600). Without <code>headers</code> any may come. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.</p>
+<p>Pages of these sites may use the answers. Besides <code>origins</code>, which can also be <code>*</code>, there are <code>methods</code>, <code>headers</code>, <code>expose</code>, <code>credentials</code> and <code>max_age_s</code> (600). Without <code>headers</code> any may come, and <code>*</code> stands for all methods or headers. <code>credentials</code> with the origin <code>*</code> lets every site act for your visitors, so it also needs <code>trust_every_site = true</code>. The gateway answers the question that browsers ask first by itself, also where a password is needed, and drops what the backend says about it.</p>
 <h3>One endpoint for each client</h3>
 <div class="panel"><pre><code class="toml">[services.shop]
 endpoints = [{ address = "10.0.0.1:9000" }, { address = "10.0.0.2:9000" }]
