@@ -44,6 +44,7 @@ def ipv6_from_end_to_end(scheme):
         assert {e["client"] for e in log_lines(g)} == {"::1", "127.0.0.1"} and {e["endpoint"] for e in log_lines(g)} == {f"[::1]:{a.port}", ""}
         a.sick = "yes"
         soon(lambda: g.ask().status == 503)
+    a.close()  # Others mean 127.0.0.1 when they say localhost.
 
 
 @test("gateway")

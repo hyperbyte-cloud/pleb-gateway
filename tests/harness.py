@@ -74,6 +74,13 @@ def context(alpn=None):
     return c
 
 
+def https(port, timeout=10):
+    """A client for https://localhost. It asks 127.0.0.1, as another server may have the same port of ::1."""
+    c = http.client.HTTPSConnection("localhost", port, timeout=timeout, context=context())
+    c._create_connection = lambda address, *more: socket.create_connection(("127.0.0.1", address[1]), *more)
+    return c
+
+
 def read_exactly(s, n):
     out = b""
     while len(out) < n:
@@ -98,9 +105,17 @@ class Backend:
 
     def run(self):
         while True:
-            c, _ = self.sock.accept()
+            try:
+                c, _ = self.sock.accept()
+            except OSError:  # See close().
+                self.sock.close()
+                return
             self.connections += 1
             threading.Thread(target=self.serve, args=(c,), daemon=True).start()
+
+    def close(self):
+        """Takes no more connections, and gives its port back."""
+        self.sock.shutdown(socket.SHUT_RDWR)
 
     def serve(self, c):
         try:
@@ -288,7 +303,7 @@ def lb():
 def client(scheme):
     if scheme == "http":
         return http.client.HTTPConnection("127.0.0.1", lb().http, timeout=10)
-    c = http.client.HTTPSConnection("localhost", lb().https, timeout=10, context=context())
+    c = https(lb().https)
     return c
 
 
@@ -373,7 +388,7 @@ class Gateway:
     def client(self, scheme="http", timeout=10):
         if scheme == "http":
             return http.client.HTTPConnection("127.0.0.1", self.http, timeout=timeout)
-        return http.client.HTTPSConnection("localhost", self.https, timeout=timeout, context=context())
+        return https(self.https, timeout)
 
     def ask(self, method="GET", path="/", scheme="http", host="localhost", body=None, headers=None, c=None):
         """Returns the answer, with its body in .body."""

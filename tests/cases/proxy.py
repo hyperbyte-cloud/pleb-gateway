@@ -13,7 +13,7 @@ import ssl
 import subprocess
 import time
 
-from harness import BIG, Balancer, DATA, Skip, ask, bodies, client, context, lb, raw, test
+from harness import BIG, Balancer, DATA, Skip, ask, bodies, client, context, https, lb, raw, test
 
 
 def both(f):
@@ -267,7 +267,7 @@ def stop(path, sig):
     b = Balancer(idle_ms=60000, head_ms=60000, progress_ms=60000)
     try:
         new = socket.create_connection(("127.0.0.1", b.http), 5)
-        used = http.client.HTTPSConnection("localhost", b.https, context=context(), timeout=5)
+        used = https(b.https, 5)
         used.request("GET", "/")
         assert used.getresponse().read() == b"backend-a"
         answer = b""
