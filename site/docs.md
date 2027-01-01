@@ -393,7 +393,8 @@ These are our own tests of RFC 9110, 9112 and 8446, in `tests/compliance`. pleb-
 ## Limits
 - **The cryptography as a whole has had no independent review.** It agrees with OpenSSL on thousands of cases.
 - The arithmetic for X25519, P-256, P-384 and RSA is machine code of AWS's [s2n-bignum](https://github.com/awslabs/s2n-bignum). What it computes is formally proven. For most of it there is also a proof that its timing does not depend on secrets. For some parts there is none, among them RSA, and X25519 on ARM64.
-- AES-GCM, ChaCha20-Poly1305, SHA-2 and everything around them are our own or Pleb's. They are written so that their timing should not depend on secrets, but that has not been proven.
+- AES-GCM and SHA-256 are AWS's code too. On ARM64, the routines that encrypt and decrypt are from s2n-bignum and proven, for both results and timing. The others are from [AWS-LC](https://github.com/aws/aws-lc), which is widely used, but has no proof that covers this use. x86-64 processors without AVX get our own AES-GCM.
+- ChaCha20-Poly1305, the other parts of SHA-2 and everything around them are our own or Pleb's. They are written so that their timing should not depend on secrets, but that has not been proven.
 - HTTP/2 has no server push and no `Upgrade: h2c`, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.
 - A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.
 - Each thread keeps about 1 MB of memory for reuse.
