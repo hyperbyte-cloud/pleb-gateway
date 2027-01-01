@@ -4,7 +4,7 @@ An HTTP gateway and Kubernetes ingress written in [Pleb](https://pleblang.github
 
 **[Documentation](https://pleb-gateway.hyperbyte.cloud/docs.html)** · [Website](https://pleb-gateway.hyperbyte.cloud) · [Releases](https://github.com/hyperbyte-cloud/pleb-gateway/releases)
 
-> **Don't use it with real keys or on the internet yet.** Nobody independent has reviewed the cryptography as a whole. The arithmetic for public keys is AWS's [s2n-bignum](https://github.com/awslabs/s2n-bignum), which is formally proven. The rest is new.
+> **Don't use it with real keys or on the internet yet.** Nobody independent has reviewed the cryptography as a whole. The arithmetic for public keys is AWS's [s2n-bignum](https://github.com/awslabs/s2n-bignum), which is formally proven. AES-GCM and SHA-256 are AWS's too. The rest is new.
 
 ## What it does
 

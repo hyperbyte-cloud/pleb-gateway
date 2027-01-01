@@ -44,6 +44,7 @@ jobs:
             .compiler/pleb build src/$path.pleb -O2 --no-cache -o built/amd64/$program
             .compiler/pleb linux-aarch64 src/$path.pleb built/arm64/$program -O2
           done
+          cp LICENSE THIRD_PARTY.txt built/
       - uses: actions/upload-artifact@v4
         with: {name: built, path: built}
 

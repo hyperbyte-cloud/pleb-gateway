@@ -6,7 +6,7 @@ aarch64="$(realpath "$2")"
 cd "$(dirname "$0")"
 rm -rf dist
 mkdir -p dist/pleb-gateway
-cp LICENSE README.md example.toml dist/pleb-gateway/
+cp LICENSE THIRD_PARTY.txt README.md example.toml dist/pleb-gateway/
 for arch in x86_64 aarch64; do
     [ $arch = x86_64 ] && cp "$x86_64" dist/pleb-gateway/pleb-gateway || cp "$aarch64" dist/pleb-gateway/pleb-gateway
     chmod 755 dist/pleb-gateway/pleb-gateway

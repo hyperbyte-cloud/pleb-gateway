@@ -7,6 +7,7 @@ LABEL org.opencontainers.image.source=https://github.com/hyperbyte-cloud/pleb-ga
 LABEL org.opencontainers.image.description="A Kubernetes ingress and HTTP gateway written in Pleb"
 LABEL org.opencontainers.image.licenses=MIT
 COPY --from=authorities /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY LICENSE THIRD_PARTY.txt /licenses/
 COPY --chmod=755 ${TARGETARCH}/main /pleb-gateway
 USER 65532:65532
 ENTRYPOINT ["/pleb-gateway"]
