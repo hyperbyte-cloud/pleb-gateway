@@ -5,4 +5,4 @@ and every Gateway with gatewayClassName: {{ .Values.gatewayClass.name }}
 
 Its address: kubectl -n {{ .Release.Namespace }} get service {{ include "name" . }}
 
-Before you use it with real keys: nobody independent has reviewed its cryptography yet.
+Before you use it with real keys: nobody independent has reviewed its cryptography as a whole yet.

@@ -1,10 +1,10 @@
 # pleb-gateway
 
-An HTTP gateway and Kubernetes ingress written entirely in [Pleb](https://pleblang.github.io/pleb/). It routes HTTP/1.1, HTTP/2, gRPC and WebSockets to your backends over TLS 1.3 or plain connections, and has no third-party dependencies.
+An HTTP gateway and Kubernetes ingress written in [Pleb](https://pleblang.github.io/pleb/). It routes HTTP/1.1, HTTP/2, gRPC and WebSockets to your backends over TLS 1.3 or plain connections. It is one file, with nothing else to install.
 
 **[Documentation](https://pleb-gateway.hyperbyte.cloud/docs.html)** · [Website](https://pleb-gateway.hyperbyte.cloud) · [Releases](https://github.com/hyperbyte-cloud/pleb-gateway/releases)
 
-> **Don't use it with real keys or on the internet yet.** The cryptography is new, and nobody independent has reviewed it.
+> **Don't use it with real keys or on the internet yet.** Nobody independent has reviewed the cryptography as a whole. The arithmetic for public keys is AWS's [s2n-bignum](https://github.com/awslabs/s2n-bignum), which is formally proven. The rest is new.
 
 ## What it does
 

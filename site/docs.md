@@ -1,6 +1,6 @@
 # Documentation
 pleb-gateway is an HTTP gateway for Linux and a Kubernetes ingress. This page has everything there is to know to install, configure and run it.
-! **Not for real traffic yet.** Nobody independent has reviewed the cryptography. Please don't use pleb-gateway with real keys or on the internet.
+! **Not for real traffic yet.** Nobody independent has reviewed the cryptography as a whole. Please don't use pleb-gateway with real keys or on the internet.
 @@ Start
 ## Install
 It runs on Linux on x86-64 and ARM64, and needs nothing else installed.
@@ -391,7 +391,9 @@ All of it was measured on 29 December 2026 with pleb-gateway 0.4.0 on an AMD EPY
 | nginx 1.27.5 | 37 of 40 | 4 of 7 |
 These are our own tests of RFC 9110, 9112 and 8446, in `tests/compliance`. pleb-gateway lacks AES-256-GCM. nginx ran with the configuration of the benchmark.
 ## Limits
-- **The cryptography has had no independent review.** It agrees with OpenSSL on thousands of cases, and is written so that its timing should not depend on secrets, but that has not been measured or proven.
+- **The cryptography as a whole has had no independent review.** It agrees with OpenSSL on thousands of cases.
+- The arithmetic for X25519, P-256, P-384 and RSA is machine code of AWS's [s2n-bignum](https://github.com/awslabs/s2n-bignum). What it computes is formally proven. For most of it there is also a proof that its timing does not depend on secrets. For some parts there is none, among them RSA, and X25519 on ARM64.
+- AES-GCM, ChaCha20-Poly1305, SHA-2 and everything around them are our own or Pleb's. They are written so that their timing should not depend on secrets, but that has not been proven.
 - HTTP/2 has no server push and no `Upgrade: h2c`, and WebSockets need HTTP/1.1, which browsers use for them. Trailers only get through if both sides speak HTTP/2.
 - A POST can get a 502 if a backend closes a kept connection just as the request goes out. The gateway can't know whether the backend acted on it, so it doesn't send it again.
 - Each thread keeps about 1 MB of memory for reuse.
