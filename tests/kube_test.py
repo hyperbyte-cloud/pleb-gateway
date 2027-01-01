@@ -614,6 +614,22 @@ def gateways():
     time.sleep(1)
     assert sent() == sent_before, (sent_before, sent())
     assert before == [get(*x)["metadata"]["resourceVersion"] for x in (("gateway", "first"), ("gateway", "poor"), ("httproute", "one"), ("gatewayclass", "pleb"))]
+    # Gateways that come at the same moment, in an order that is not that of their names, never share a port.
+    many = [f"burst-{n:02}" for n in range(12)]
+    C.apply(*(gw_object("Gateway", name, {"gatewayClassName": "pleb", "listeners": [http]}) for name in reversed(many)), *(route(name, [name], [{"backendRefs": [back("one")]}], [name + ".test"]) for name in many))
+    targets = lambda: [p["targetPort"] for s in ours().values() for p in s["spec"]["ports"]]
+    soon(lambda: all(f"default/{name}" in ours() for name in many))
+    soon(lambda: len(set(targets())) == len(targets()), 20, "two Gateways have the same port")
+    soon(lambda: all(pod(name, 80, name + ".test") == PODS[0] for name in many), 20)
+    # And if it has happened all the same, the older one keeps the port, the other one gets a new one, and everybody is served.
+    older, newer = ours()["default/first"], ours()["default/burst-00"]
+    C.kubectl("-n", CA, "patch", "service", newer["metadata"]["name"], "--type=json", "-p", json.dumps([{"op": "replace", "path": "/spec/ports/0/targetPort", "value": at("first", 80)}]))
+    soon(lambda: len(set(targets())) == len(targets()) and at("first", 80) == older["spec"]["ports"][0]["targetPort"], 20, "the same port stays with two")
+    C.apply(route("after", ["second"], [{"backendRefs": [back("one")]}], ["after.test"]))
+    soon(lambda: pod("second", 80, "after.test") == PODS[0] and pod("burst-00", 80, "burst-00.test") == PODS[0] and pod("first", 80, "a.test") == PODS[0], 20)
+    for name in many:
+        C.kubectl("delete", "gateway", name, "--wait=false")
+    soon(lambda: not any(key.startswith("default/burst") for key in ours()))
     # A Gateway that goes takes its Service and its port with it.
     port = at("second", 80)
     C.delete("gateway", "second")

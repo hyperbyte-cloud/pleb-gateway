@@ -398,11 +398,15 @@ func find_conflicts(doors: &mut list<Listener>) {
 }
 
 # Finds the ports on the pods for a Gateway in its Service, or asks for a Service that has them.
+#
+# owner says which Gateway has a port. Two can come to have the same one if they ask at the same moment, as nobody sees
+# what was asked for before the Service is there. Then the older one keeps it, and the other one asks for another.
 func assign_ports(
     w:      &ingress::World,
     wishes: &ingress::Wishes,
     g:      &Gateway,
     taken:  &mut map<int, bool>,
+    owner:  &map<int, str>,
     p:      &mut Output
 ) map<int, int> {
     out   := map<int, int>{}
@@ -415,13 +419,22 @@ func assign_ports(
         there = true
         spec = old.value.spec
     }
+    right := there.clone()
+    used  := map<int, bool>{}
     for x in cluster_api::list_at(spec.clone(), ["ports"]) {
-        out.put(cluster_api::number_at(x.clone(), ["port"]), cluster_api::number_at(x,
-                ["targetPort"]))
+        at    := cluster_api::number_at(x.clone(), ["targetPort"])
+        whose := owner.get(at.clone())
+        mine  := false
+        if whose.is_some { mine = whose.value == g.key }
+        if !mine || used.get(at.clone()).is_some {
+            right = false
+            continue
+        }
+        used.put(at.clone(), true)
+        out.put(cluster_api::number_at(x, ["port"]), at)
     }
     ports: list<json>
-    right := there.clone()
-    seen  := map<int, bool>{}
+    seen := map<int, bool>{}
     for d in g.doors.clone() {
         if !d.accepted || seen.get(d.port.clone()).is_some { continue }
         seen.put(d.port.clone(), true)
@@ -429,8 +442,15 @@ func assign_ports(
         at    := 0
         if known.is_some { at = known.value } else {
             right = false
-            at = first_port()
-            for at < last_port() && taken.get(at.clone()).is_some { at = at + 1 }
+            # Each begins to look at a place of its own, so that two hardly ever want the same.
+            count := last_port() - first_port() + 1
+            sum   := sha256::sum_str(g.key.clone())
+            start := 256 * bits::byte_to_int(sum[0].clone()) + bits::byte_to_int(sum[1].clone())
+            for i := 0; i < count; i = i + 1 {
+                at = first_port() + start + i
+                for at > last_port() { at = at - count }
+                if !taken.get(at.clone()).is_some { break }
+            }
             taken.put(at.clone(), true)
         }
         ports.push(ingress::make_object([("name", json.jstr("p" + d.port.to_str())), ("port",
@@ -936,6 +956,16 @@ func build(
             taken.put(cluster_api::number_at(x, ["targetPort"]), true)
         }
     }
+    owner := map<int, str>{}
+    for key in oldest_first(&w.gateways) {
+        found := w.services.get(home.clone() + service_name(key.clone()))
+        spec  := json.jnull
+        if found.is_some { spec = found.value.spec }
+        for x in cluster_api::list_at(spec, ["ports"]) {
+            at := cluster_api::number_at(x, ["targetPort"])
+            if !owner.get(at.clone()).is_some { owner.put(at, key.clone()) }
+        }
+    }
     gates: list<Gateway>
     for key in oldest_first(&w.gateways) {
         found := w.gateways.get(key.clone())
@@ -948,7 +978,7 @@ func build(
                     checked, &mut p))
         }
         find_conflicts(&mut g.doors)
-        ports := assign_ports(w, wishes, &g, &mut taken, &mut p)
+        ports := assign_ports(w, wishes, &g, &mut taken, &owner, &mut p)
         alive.put(home.clone() + service_name(key.clone()), true)
         service := w.services.get(home.clone() + service_name(key.clone()))
         if service.is_some { g.address = service.value.addresses }
